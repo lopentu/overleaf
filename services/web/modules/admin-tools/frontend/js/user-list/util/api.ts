@@ -28,7 +28,10 @@ export function purgeUser(userId: string) {
 }
 
 export function getAdditionalUserInfo(userId: string) {
-  return getJSON(`/admin/user/${userId}/info`)
+  return getJSON<{
+    activationLink: string | null
+    passwordResetLink: string | null
+  }>(`/admin/user/${userId}/info`)
 }
 
 export function sendRegEmail(userId: string) {

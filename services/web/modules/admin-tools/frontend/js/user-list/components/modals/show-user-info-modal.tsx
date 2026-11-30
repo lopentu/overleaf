@@ -14,13 +14,7 @@ type ShowUserInfoModalProps = Pick<
   'users' | 'showModal' | 'handleCloseModal'
 >
 
-function InfoRow({
-  label,
-  value,
-}: {
-  label: string
-  value: React.ReactNode
-}) {
+function InfoRow({ label, value }: { label: string; value: React.ReactNode }) {
   return (
     <OLRow className="mb-2">
       <OLCol xs={4} className="fw-semibold text-muted">
@@ -41,28 +35,44 @@ function ShowUserInfoModal({
   if (users.length !== 1) return null
   const user = users[0]
 
-  const [activationLink, setActivationLink] = useState<string | null>(null)
+  const [passwordLinks, setPasswordLinks] = useState<{
+    userId: string
+    activationLink: string | null
+    passwordResetLink: string | null
+  } | null>(null)
+  const links = passwordLinks?.userId === user.id ? passwordLinks : null
+  const passwordLink = links?.passwordResetLink ?? links?.activationLink
   const [copiedId, setCopiedId] = useState(false)
-  const [copiedActivationLink, setCopiedActivationLink] = useState(false)
+  const [copiedPasswordLink, setCopiedPasswordLink] = useState(false)
 
   useEffect(() => {
+    setPasswordLinks(null)
     if (!showModal) return
 
+    let cancelled = false
     getAdditionalUserInfo(user.id)
-      .then(({ activationLink }) => {
-        setActivationLink(activationLink)
+      .then(result => {
+        if (!cancelled) setPasswordLinks({ userId: user.id, ...result })
       })
       .catch(() => {
-        setActivationLink(null)
+        if (!cancelled) setPasswordLinks(null)
       })
+    return () => {
+      cancelled = true
+    }
   }, [showModal, user.id])
 
-  const markCopied = (setter: React.Dispatch<React.SetStateAction<boolean>>) => {
+  const markCopied = (
+    setter: React.Dispatch<React.SetStateAction<boolean>>
+  ) => {
     setter(true)
     setTimeout(() => setter(false), 1500)
   }
 
-  const handleCopy = (text: string, setter: React.Dispatch<React.SetStateAction<boolean>>) => {
+  const handleCopy = (
+    text: string,
+    setter: React.Dispatch<React.SetStateAction<boolean>>
+  ) => {
     if (!text) return
 
     if (navigator.clipboard?.writeText) {
@@ -92,7 +102,7 @@ function ShowUserInfoModal({
       users={users}
     >
       <OLCard className="mb-3">
-        {(Body) => (
+        {Body => (
           <>
             <Card.Header>{t('Account')}</Card.Header>
             <Body>
@@ -105,9 +115,7 @@ function ShowUserInfoModal({
                   >
                     {user.id}
                     {copiedId && (
-                      <span className="ms-2 text-success">
-                        ({t('copied')})
-                      </span>
+                      <span className="ms-2 text-success">({t('copied')})</span>
                     )}
                   </span>
                 }
@@ -120,22 +128,26 @@ function ShowUserInfoModal({
                 <InfoRow
                   label={t('role')}
                   value={
-                    <OLBadge bg="danger">
-                      {t('user_category_admin')}
-                    </OLBadge>
+                    <OLBadge bg="danger">{t('user_category_admin')}</OLBadge>
                   }
                 />
               )}
-              {activationLink && (
+              {passwordLink && (
                 <InfoRow
-                  label={t('activation_link')}
+                  label={t(
+                    links?.passwordResetLink
+                      ? 'reset_password_sentence_case'
+                      : 'activation_link'
+                  )}
                   value={
                     <span
                       style={{ cursor: 'pointer', textDecoration: 'underline' }}
-                      onClick={() => handleCopy(activationLink, setCopiedActivationLink)}
+                      onClick={() =>
+                        handleCopy(passwordLink, setCopiedPasswordLink)
+                      }
                     >
-                      {activationLink}
-                      {copiedActivationLink && (
+                      {passwordLink}
+                      {copiedPasswordLink && (
                         <span className="ms-2 text-success">
                           ({t('copied')})
                         </span>
@@ -150,7 +162,7 @@ function ShowUserInfoModal({
       </OLCard>
 
       <OLCard>
-        {(Body) => (
+        {Body => (
           <>
             <Card.Header>{t('user_activity')}</Card.Header>
             <Body>
@@ -161,23 +173,16 @@ function ShowUserInfoModal({
               <InfoRow
                 label={t('last_logged_in')}
                 value={
-                  user.lastLoggedIn
-                    ? formatDate(user.lastLoggedIn)
-                    : t('never')
+                  user.lastLoggedIn ? formatDate(user.lastLoggedIn) : t('never')
                 }
               />
               <InfoRow
                 label={t('last_active')}
                 value={
-                  user.lastActive
-                    ? formatDate(user.lastActive)
-                    : t('never')
+                  user.lastActive ? formatDate(user.lastActive) : t('never')
                 }
               />
-              <InfoRow
-                label={t('login_count')}
-                value={user.loginCount}
-              />
+              <InfoRow label={t('login_count')} value={user.loginCount} />
             </Body>
           </>
         )}

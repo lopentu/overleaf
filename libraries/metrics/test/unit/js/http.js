@@ -1,6 +1,7 @@
 const Path = require('node:path')
 const SandboxedModule = require('sandboxed-module')
 const sinon = require('sinon')
+const accountRecoveryPrivacy = require('@overleaf/logger/account-recovery-privacy.js')
 
 const MODULE_PATH = Path.join(__dirname, '../../../http.js')
 
@@ -35,6 +36,8 @@ describe('http.monitor', function () {
     this.http = SandboxedModule.require(MODULE_PATH, {
       requires: {
         './index': this.Metrics,
+        // Use the actual helper outside sandboxed-module's restricted globals.
+        '@overleaf/logger/account-recovery-privacy.js': accountRecoveryPrivacy,
       },
     })
   })
@@ -112,6 +115,47 @@ describe('http.monitor', function () {
           this.req.url
         )
       })
+    })
+  })
+
+  describe('account recovery request privacy', function () {
+    beforeEach(function (done) {
+      const placeholder = 'SYNTHETIC_PLACEHOLDER_DO_NOT_LOG'
+      this.req.originalUrl = `/user/password/set?passwordResetToken=${placeholder}`
+      this.req.body = { password: placeholder }
+      this.req.headers.referer = `https://example.invalid/?token=${placeholder}`
+      this.res.statusCode = 400
+      this.http.monitor(this.logger)(this.req, this.res, done)
+    })
+
+    beforeEach(function () {
+      this.req.logger.setLevel('warn')
+      this.req.logger.addFields({
+        err: new Error('SYNTHETIC_PLACEHOLDER_DO_NOT_LOG'),
+        rawContext: 'SYNTHETIC_PLACEHOLDER_DO_NOT_LOG',
+      })
+    })
+
+    endRequest()
+
+    it('keeps status and timing but not query, body, referrer or error details', function () {
+      sinon.assert.calledWith(
+        this.logger.warn,
+        {
+          req: {
+            method: this.req.method,
+            url: '/user/password/set',
+            ip: this.req.ip,
+            headers: { 'user-agent': undefined, 'content-length': '123' },
+          },
+          res: { statusCode: 400 },
+          responseTimeMs: 500,
+        },
+        '%s %s',
+        this.req.method,
+        '/user/password/set'
+      )
+      sinon.assert.calledOnce(this.logger.warn)
     })
   })
 
