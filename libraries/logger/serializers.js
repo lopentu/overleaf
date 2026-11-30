@@ -1,5 +1,9 @@
 const OError = require('@overleaf/o-error')
 const { getRawReqInput } = require('@overleaf/validation-tools')
+const {
+  recoveryPath,
+  redactRecoveryUrl,
+} = require('./account-recovery-privacy')
 
 function errSerializer(err) {
   if (!err) {
@@ -27,12 +31,16 @@ function reqSerializer(req) {
     return req
   }
   const headers = req.headers || {}
+  const url = req.originalUrl || req.url
+  const sensitive = recoveryPath(url)
   const entry = {
     method: req.method,
-    url: req.originalUrl || req.url,
+    url: redactRecoveryUrl(url),
     remoteAddress: getRemoteIp(req),
     headers: {
-      referer: headers.referer || headers.referrer,
+      referer: sensitive
+        ? undefined
+        : redactRecoveryUrl(headers.referer || headers.referrer),
       'user-agent': headers['user-agent'],
       'content-length': headers['content-length'],
     },

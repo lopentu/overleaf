@@ -1,4 +1,5 @@
 import Bowser from 'bowser'
+import accountRecoveryPrivacy from '@overleaf/logger/account-recovery-privacy.js'
 import Settings from '@overleaf/settings'
 import Url from 'node:url'
 import UrlHelper from '../Features/Helpers/UrlHelper.mjs'
@@ -45,7 +46,12 @@ function unsupportedBrowserMiddleware(req, res, next) {
     return res.redirect(
       Url.format({
         pathname: '/unsupported-browser',
-        query: { fromURL: req.originalUrl },
+        // Do not copy an account recovery query into another URL/log route.
+        query: {
+          fromURL:
+            accountRecoveryPrivacy.recoveryPath(req.originalUrl) ||
+            req.originalUrl,
+        },
       })
     )
   }
@@ -61,7 +67,9 @@ function renderUnsupportedBrowserPage(req, res) {
   if (typeof query.fromURL === 'string') {
     try {
       fromURL = Settings.siteUrl + (getSafeRedirectPath(query.fromURL) || '/')
-    } catch (e) {}
+    } catch {
+      // Invalid or unsupported destinations are omitted.
+    }
   }
   res.render('general/unsupported-browser', { fromURL })
 }

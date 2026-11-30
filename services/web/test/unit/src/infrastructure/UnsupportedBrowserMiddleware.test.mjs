@@ -31,6 +31,27 @@ describe('UnsupportedBrowserMiddleware', function () {
   })
 
   describe('unsupportedBrowserMiddleware', function () {
+    it('does not copy the account recovery query into the unsupported-browser URL', function (ctx) {
+      ctx.req.path = '/user/password/set'
+      ctx.req.originalUrl =
+        '/user/password/set?passwordResetToken=SYNTHETIC_PLACEHOLDER_DO_NOT_LOG'
+      ctx.req.headers = {
+        'user-agent':
+          'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/49.0.2623.112 Safari/537.36',
+      }
+      ctx.UnsupportedBrowserMiddleware.unsupportedBrowserMiddleware(
+        ctx.req,
+        ctx.res,
+        ctx.next
+      )
+      const redirect = new URL(ctx.res.redirectedTo, ctx.settings.siteUrl)
+      expect(redirect.pathname).to.equal('/unsupported-browser')
+      expect(redirect.searchParams.get('fromURL')).to.equal(
+        '/user/password/set'
+      )
+      sinon.assert.notCalled(ctx.next)
+    })
+
     describe('request validation', function () {
       beforeEach(function (ctx) {
         setReqValidationModeForTests('enforce')

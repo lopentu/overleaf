@@ -23,30 +23,34 @@ import HttpErrorHandler from '../../../../app/src/Features/Errors/HttpErrorHandl
 import ErrorController from '../../../../app/src/Features/Errors/ErrorController.mjs'
 import Errors, { OError } from '../../../../app/src/Features/Errors/Errors.js'
 import { db } from '../../../../app/src/infrastructure/mongodb.mjs'
+import { getExistingPasswordLinks } from './PasswordLink.mjs'
 
 const __dirname = Path.dirname(fileURLToPath(import.meta.url))
 
-const externalAuth = process.env.EXTERNAL_AUTH ?
-                     process.env.EXTERNAL_AUTH.split(/\s+/).filter(m => m && m !== 'none') : []
+const externalAuth = process.env.EXTERNAL_AUTH
+  ? process.env.EXTERNAL_AUTH.split(/\s+/).filter(m => m && m !== 'none')
+  : []
 const availableAuthMethods = ['local', ...externalAuth]
 
 const userIsAdminUpdatedOnLogin = Object.fromEntries(
   availableAuthMethods.map(m => [
     m,
-    Boolean(Settings[m]?.attAdmin) && Boolean(Settings[m]?.valAdmin)
+    Boolean(Settings[m]?.attAdmin) && Boolean(Settings[m]?.valAdmin),
   ])
 )
 const userDetailsUpdatedOnLogin = Object.fromEntries(
   availableAuthMethods.map(m => [
     m,
-    Boolean(Settings[m]?.updateUserDetailsOnLogin)
+    Boolean(Settings[m]?.updateUserDetailsOnLogin),
   ])
 )
 
 async function _sendActivationEmail(idString) {
   const user = await User.findById(idString, { email: 1, _id: 0 }).lean()
   if (!user) {
-    throw new OError('User does not exist, cannot send activation email', { userId: idString })
+    throw new OError('User does not exist, cannot send activation email', {
+      userId: idString,
+    })
   }
   const ONE_WEEK = 7 * 24 * 60 * 60 // seconds
   const token = await OneTimeTokenHandler.promises.getNewToken(
@@ -55,9 +59,13 @@ async function _sendActivationEmail(idString) {
     { expiresIn: ONE_WEEK }
   )
   const setNewPasswordUrl = `${Settings.siteUrl}/user/activate?token=${token}&user_id=${idString}`
-  await EmailHandler.promises.sendEmail('registered', { to: user.email, setNewPasswordUrl })
+  await EmailHandler.promises
+    .sendEmail('registered', { to: user.email, setNewPasswordUrl })
     .catch(error => {
-      throw new OError('Failed to send activation email', { error: error.message, email: user.email })
+      throw new OError('Failed to send activation email', {
+        error: error.message,
+        email: user.email,
+      })
     })
   return
 }
@@ -105,14 +113,18 @@ async function manageUsersPage(req, res, next) {
 async function registerNewUser(req, res, next) {
   const { email, isExternal, isAdmin } = req.body
   if (email == null || email === '') {
-    return HttpErrorHandler.unprocessableEntity(req, res, 'Email address is empty')
+    return HttpErrorHandler.unprocessableEntity(
+      req,
+      res,
+      'Email address is empty'
+    )
   }
   delete req.body.isExternal
   req.body.password = crypto.randomBytes(32).toString('hex')
   req.body.analyticsId = crypto.randomUUID()
 
- let user
- let emailIsNotSent = false
+  let user
+  let emailIsNotSent = false
   try {
     user = await UserRegistrationHandler.promises.registerNewUser(req.body)
   } catch (err) {
@@ -120,7 +132,11 @@ async function registerNewUser(req, res, next) {
       return HttpErrorHandler.conflict(req, res, 'email_already_registered')
     }
     if (err.message === 'InvalidEmailError') {
-      return HttpErrorHandler.unprocessableEntity(req, res, 'email_address_is_invalid')
+      return HttpErrorHandler.unprocessableEntity(
+        req,
+        res,
+        'email_address_is_invalid'
+      )
     }
     if (err.message === 'InvalidPasswordError') {
       return HttpErrorHandler.unprocessableEntity(req, res, 'try_again')
@@ -138,10 +154,13 @@ async function registerNewUser(req, res, next) {
       .reverse()
       .join('')
     const update = {
-      $set: { isAdmin, emails: [{ email, reversedHostname, confirmedAt: Date.now() }] },
+      $set: {
+        isAdmin,
+        emails: [{ email, reversedHostname, confirmedAt: Date.now() }],
+      },
     }
     if (isExternal) {
-      update.$unset = { hashedPassword: "" }
+      update.$unset = { hashedPassword: '' }
     }
     await User.updateOne({ _id: user._id }, update).exec()
 
@@ -162,7 +181,17 @@ async function registerNewUser(req, res, next) {
 
   const authMethods = isExternal ? [] : ['local']
   const { id, first_name, last_name, signUpDate } = user
-  const newUser = { id, email, firstName: first_name, lastName: last_name, isAdmin, signUpDate, inactive: true, deleted: false, authMethods }
+  const newUser = {
+    id,
+    email,
+    firstName: first_name,
+    lastName: last_name,
+    isAdmin,
+    signUpDate,
+    inactive: true,
+    deleted: false,
+    authMethods,
+  }
   res.json({ user: newUser, emailIsNotSent })
 }
 
@@ -172,7 +201,11 @@ async function sendActivationEmail(req, res, next) {
     await _sendActivationEmail(userId)
   } catch (err) {
     logger.warn({ err })
-    return HttpErrorHandler.unprocessableEntity(req, res, 'Error sending activation email. Please check your SMTP configuration.')
+    return HttpErrorHandler.unprocessableEntity(
+      req,
+      res,
+      'Error sending activation email. Please check your SMTP configuration.'
+    )
   }
   res.sendStatus(200)
 }
@@ -182,7 +215,6 @@ async function getUsersJson(req, res) {
   const usersPage = await _getUsers(filters, sort, page)
   res.json(usersPage)
 }
-
 
 async function activateAccountPage(req, res, next) {
   // An 'activation' is actually just a password reset on an account that
@@ -232,7 +264,7 @@ async function _getUsers(
     thirdPartyIdentifiers: 1,
     suspended: 1,
   }
-  const projectionDeleted = {};
+  const projectionDeleted = {}
   for (const key of Object.keys(projection)) {
     projectionDeleted[key] = `$user.${key}`
   }
@@ -262,9 +294,7 @@ function _formatUsers(users) {
   yearAgo.setFullYear(yearAgo.getFullYear() - 1)
 
   for (const user of users) {
-    formattedUsers.push(
-      _formatUserInfo(user, yearAgo)
-    )
+    formattedUsers.push(_formatUserInfo(user, yearAgo))
   }
 
   return formattedUsers
@@ -279,7 +309,10 @@ function _applyFilters(users, filters) {
 
 function _sortAndPaginate(users, sort, page) {
   if (
-    (sort.by && !['lastActive', 'signUpDate', 'email', 'name', 'deletedAt'].includes(sort.by)) ||
+    (sort.by &&
+      !['lastActive', 'signUpDate', 'email', 'name', 'deletedAt'].includes(
+        sort.by
+      )) ||
     (sort.order && !['asc', 'desc'].includes(sort.order))
   ) {
     throw new OError('Invalid sorting criteria', { sort })
@@ -288,18 +321,31 @@ function _sortAndPaginate(users, sort, page) {
   const LAST = '\uffff'
   const sortedUsers =
     sort.by === 'name'
-      ? [...users].sort((a, b) =>
-          (a.lastName ?? LAST).localeCompare(b.lastName ?? LAST, undefined, { sensitivity: 'base' }) ||
-          (a.firstName ?? LAST).localeCompare(b.firstName ?? LAST, undefined, { sensitivity: 'base' }) ||
-          (a.email ?? LAST).localeCompare(b.email ?? LAST, undefined, { sensitivity: 'base' })
+      ? [...users].sort(
+          (a, b) =>
+            (a.lastName ?? LAST).localeCompare(b.lastName ?? LAST, undefined, {
+              sensitivity: 'base',
+            }) ||
+            (a.firstName ?? LAST).localeCompare(
+              b.firstName ?? LAST,
+              undefined,
+              { sensitivity: 'base' }
+            ) ||
+            (a.email ?? LAST).localeCompare(b.email ?? LAST, undefined, {
+              sensitivity: 'base',
+            })
         )
       : _.orderBy(
           users,
-          [u => {
-            const key = sort.by || 'signUpDate'
-            const value = u[key]
-            return typeof value === 'string' ? (value ?? LAST).toLowerCase() : value
-          }],
+          [
+            u => {
+              const key = sort.by || 'signUpDate'
+              const value = u[key]
+              return typeof value === 'string'
+                ? (value ?? LAST).toLowerCase()
+                : value
+            },
+          ],
           [sort.order || 'desc']
         )
   return sortedUsers
@@ -307,15 +353,30 @@ function _sortAndPaginate(users, sort, page) {
 
 function _formatUserInfo(user, maxDate) {
   let authMethods = []
-  if (availableAuthMethods.includes('local') && user.hashedPassword) authMethods.push('local')
-  if (availableAuthMethods.includes('saml') && user.samlIdentifiers?.length) authMethods.push('saml')
-  if (availableAuthMethods.includes('oidc') && user.thirdPartyIdentifiers?.length) authMethods.push('oidc')
-// If none of the above, mark as LDAP
-  if (availableAuthMethods.includes('ldap') && authMethods.length === 0 && user.loginCount !== 0) authMethods.push('ldap')
+  if (availableAuthMethods.includes('local') && user.hashedPassword)
+    authMethods.push('local')
+  if (availableAuthMethods.includes('saml') && user.samlIdentifiers?.length)
+    authMethods.push('saml')
+  if (
+    availableAuthMethods.includes('oidc') &&
+    user.thirdPartyIdentifiers?.length
+  )
+    authMethods.push('oidc')
+  // If none of the above, mark as LDAP
+  if (
+    availableAuthMethods.includes('ldap') &&
+    authMethods.length === 0 &&
+    user.loginCount !== 0
+  )
+    authMethods.push('ldap')
 
-// if not all user's authentications methods update a property on login, allow admin to update that property
-  const allowUpdateDetails = authMethods.length === 0 || !authMethods.every(m => userDetailsUpdatedOnLogin[m])
-  const allowUpdateIsAdmin = authMethods.length === 0 || !authMethods.every(m => userIsAdminUpdatedOnLogin[m])
+  // if not all user's authentications methods update a property on login, allow admin to update that property
+  const allowUpdateDetails =
+    authMethods.length === 0 ||
+    !authMethods.every(m => userDetailsUpdatedOnLogin[m])
+  const allowUpdateIsAdmin =
+    authMethods.length === 0 ||
+    !authMethods.every(m => userIsAdminUpdatedOnLogin[m])
 
   return {
     id: user._id.toString(),
@@ -341,9 +402,12 @@ function _matchesFilters(user, filters) {
   if (
     filters.search?.length &&
     user.email.toLowerCase().indexOf(filters.search.toLowerCase()) === -1 &&
-    user.firstName?.toLowerCase().indexOf(filters.search.toLowerCase()) === -1 &&
+    user.firstName?.toLowerCase().indexOf(filters.search.toLowerCase()) ===
+      -1 &&
     user.lastName?.toLowerCase().indexOf(filters.search.toLowerCase()) === -1
-  ) { return false }
+  ) {
+    return false
+  }
   // Deleted users only match the 'deleted' filter
   if (user.deleted) return Boolean(filters.deleted)
   if (filters.all) return true
@@ -378,7 +442,10 @@ async function deleteUser(req, res, next) {
   const { userId } = req.params
   const { sendEmail, toUserId } = req.body
 
-  logger.debug({ deleterUserId, userId }, 'admin is trying to delete user account')
+  logger.debug(
+    { deleterUserId, userId },
+    'admin is trying to delete user account'
+  )
 
   if (toUserId) {
     try {
@@ -396,21 +463,25 @@ async function deleteUser(req, res, next) {
 
   try {
     await UserDeleter.promises.deleteUser(userId, {
-      deleterUser: { '_id': deleterUserId },
+      deleterUser: { _id: deleterUserId },
       ipAddress: req.ip,
       skipEmail: !sendEmail,
     })
   } catch (err) {
-    logger.warn({ deleterUser, userId }, err.message)
+    logger.warn({ deleterUserId, userId }, err.message)
     if (toUserId) {
-      try { // failed to delete user, try to transfer all projects back
+      try {
+        // failed to delete user, try to transfer all projects back
         await OwnershipTransferHandler.promises.transferAllProjectsToUser({
           toUserId,
           fromUserId: userId,
           ipAddress: '0.0.0.0',
         })
       } catch (e) {
-        logger.warn({ toUserId, userId }, 'Failed to transfer the projects ownership back: ' + e.message)
+        logger.warn(
+          { toUserId, userId },
+          'Failed to transfer the projects ownership back: ' + e.message
+        )
       }
     }
     const message = 'Something went wrong. Does the account still exist?'
@@ -418,7 +489,8 @@ async function deleteUser(req, res, next) {
   }
 
   const deletedUser = await DeletedUser.findOne(
-    { 'user._id': userId }, { 'deleterData.deletedAt': 1 }
+    { 'user._id': userId },
+    { 'deleterData.deletedAt': 1 }
   ).lean()
 
   res.json({ deletedAt: deletedUser.deleterData.deletedAt })
@@ -428,11 +500,14 @@ async function purgeDeletedUser(req, res, next) {
   const deleterUserId = SessionManager.getLoggedInUserId(req.session)
   const userId = req.params.userId
 
-  logger.debug({ deleterUserId, userId }, 'admin is trying to purge deleted user account')
+  logger.debug(
+    { deleterUserId, userId },
+    'admin is trying to purge deleted user account'
+  )
   try {
     await UserDeleter.promises.expireDeletedUser(userId)
   } catch (err) {
-    logger.warn({ restorerId, userId }, err.message)
+    logger.warn({ deleterUserId, userId }, err.message)
     const message = 'Something went wrong. The user is already deleted?'
     return HttpErrorHandler.unprocessableEntity(req, res, message)
   }
@@ -443,18 +518,26 @@ async function restoreDeletedUser(req, res, next) {
   const restorerId = SessionManager.getLoggedInUserId(req.session)
   const userId = req.params.userId
 
-  logger.debug({ restorerId, userId }, 'admin is trying to restore deleted user')
+  logger.debug(
+    { restorerId, userId },
+    'admin is trying to restore deleted user'
+  )
 
   let userData
   try {
-    const deletedEntry = await DeletedUser.findOne( { "user._id": userId }).lean()
+    const deletedEntry = await DeletedUser.findOne({
+      'user._id': userId,
+    }).lean()
     userData = deletedEntry?.user
     if (!userData) {
       const message = 'Something went wrong. The user is purged?'
       return HttpErrorHandler.unprocessableEntity(req, res, message)
     }
 
-    const exists = await User.findOne({ email: userData.email }, { _id: 1 }).lean()
+    const exists = await User.findOne(
+      { email: userData.email },
+      { _id: 1 }
+    ).lean()
     if (exists) {
       const message = req.i18n.translate('email_already_registered')
       return HttpErrorHandler.conflict(req, res, message)
@@ -462,12 +545,13 @@ async function restoreDeletedUser(req, res, next) {
 
     userData.suspended = false
     await User.create(userData)
-    await DeletedUser.deleteOne({ "user._id": userId })
-
+    await DeletedUser.deleteOne({ 'user._id': userId })
   } catch (err) {
     const message = req.i18n.translate('generic_something_went_wrong')
     return HttpErrorHandler.legacyInternal(
-      req, res, message,
+      req,
+      res,
+      message,
       OError.tag(err, 'problem restoring deleted user', {
         userId,
       })
@@ -475,13 +559,19 @@ async function restoreDeletedUser(req, res, next) {
   }
 
   try {
-    const projects = await DeletedProject.find({ "project.owner_ref": userId }).exec()
+    const projects = await DeletedProject.find({
+      'project.owner_ref': userId,
+    }).exec()
     logger.info(
       { userId, projectCount: projects.length },
       'found user projects to restore'
     )
     await promiseMapWithLimit(5, projects, project =>
-      ProjectDeleter.promises.undeleteProject(project.deleterData.deletedProjectId, { suffix: "" }))
+      ProjectDeleter.promises.undeleteProject(
+        project.deleterData.deletedProjectId,
+        { suffix: '' }
+      )
+    )
   } catch (err) {
     logger.info({ userId }, err.message)
   }
@@ -508,7 +598,9 @@ async function updateUser(req, res, next) {
     delete updatesInput.lastName
   }
 
-  const projection = Object.fromEntries(Object.keys(updatesInput).map(k => [k, 1]))
+  const projection = Object.fromEntries(
+    Object.keys(updatesInput).map(k => [k, 1])
+  )
   const user = await User.findById(userId, projection).exec()
 
   if (!user) {
@@ -517,7 +609,8 @@ async function updateUser(req, res, next) {
 
   let emailIsUpdated = false
   const newEmail = updatesInput.email?.trim().toLowerCase()
-  if (newEmail != null && newEmail !== user.email) { // email is updated
+  if (newEmail != null && newEmail !== user.email) {
+    // email is updated
     if (newEmail.indexOf('@') === -1) {
       const message = req.i18n.translate('email_address_is_invalid')
       return HttpErrorHandler.unprocessableEntity(req, res, message)
@@ -534,7 +627,9 @@ async function updateUser(req, res, next) {
       } else {
         const message = req.i18n.translate('problem_changing_email_address')
         return HttpErrorHandler.legacyInternal(
-          req, res, message,
+          req,
+          res,
+          message,
           OError.tag(err, 'problem changing email address', {
             userId,
             newEmail,
@@ -586,29 +681,24 @@ async function updateUser(req, res, next) {
   return res.json(update)
 }
 
-async function _getActivationLink(userId) {
-  try {
-    const tokenDoc = await db.tokens.findOne({
-      use: 'password',
-      'data.user_id': userId,
-      expiresAt: { $gt: new Date() },
-      usedAt: { $exists: false },
-      peekCount: { $not: { $gte: OneTimeTokenHandler.MAX_PEEKS } },
-    })
-    if (!tokenDoc) {
-      return null
-    }
-    return `${Settings.siteUrl}/user/activate?token=${tokenDoc.token}&user_id=${userId}`
-  } catch (err) {
-    logger.warn({ userId }, 'Failed to get activation link' + err.message)
-    return null
-  }
-}
-
 async function getAdditionalUserInfo(req, res, next) {
   const { userId } = req.params
-  const activationLink = await _getActivationLink(userId)
-  res.json({ activationLink })
+  let links
+  try {
+    links = await getExistingPasswordLinks({
+      userId,
+      siteUrl: Settings.siteUrl,
+      maxPeeks: OneTimeTokenHandler.MAX_PEEKS,
+      now: new Date(),
+      getUser: () =>
+        UserGetter.promises.getUser(userId, { email: 1, loginCount: 1 }),
+      findToken: (filter, options) => db.tokens.findOne(filter, options),
+    })
+  } catch {
+    logger.warn({ userId }, 'Failed to get password link')
+    links = { activationLink: null, passwordResetLink: null }
+  }
+  res.json(links)
 }
 
 export default {

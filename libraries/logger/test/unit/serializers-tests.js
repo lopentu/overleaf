@@ -62,6 +62,36 @@ describe('reqSerializer', function () {
     })
   })
 
+  it('strips account recovery queries and referring URLs from serialized logs', function () {
+    const placeholder = 'SYNTHETIC_PLACEHOLDER_DO_NOT_LOG'
+    for (const path of [
+      '/user/password/set',
+      '/user/password/reset/',
+      '/user/activate',
+      '/admin/user/test-account/info',
+      '/admin/user/test-account/send-activation',
+      '/admin/user/create',
+      '/admin/register',
+    ]) {
+      const url = `${path}?token=${placeholder}`
+      const sensitive = serializers.req({
+        method: 'POST',
+        originalUrl: url,
+        headers: { referer: `https://example.invalid/?q=${placeholder}` },
+        body: { password: placeholder },
+      })
+      expect(sensitive.url).to.equal(path)
+      expect(JSON.stringify(sensitive)).not.to.include(placeholder)
+      const asset = serializers.req({
+        method: 'GET',
+        url: '/stylesheets/site.css?version=1',
+        headers: { referer: `https://example.invalid${url}` },
+      })
+      expect(asset.url).to.equal('/stylesheets/site.css?version=1')
+      expect(JSON.stringify(asset)).not.to.include(placeholder)
+    }
+  })
+
   it('extracts projectId/userId/docId from ordinary, readable req.params', function () {
     const req = {
       method: 'GET',
