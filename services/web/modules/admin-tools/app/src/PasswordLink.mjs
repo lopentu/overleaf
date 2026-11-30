@@ -38,6 +38,12 @@ export async function getExistingPasswordLinks({
   const user = await getUser()
   if (!user?.email) return empty
 
+  const returningUser = (user.loginCount ?? 0) > 0
+  // The normal reset form first peeks at the token and requires a remaining
+  // peek for submission. New-account activation only peeks during submission.
+  const requiredPeeks = returningUser ? 2 : 1
+  if (maxPeeks < requiredPeeks) return empty
+
   const tokenDoc = await findToken(
     {
       use: 'password',
@@ -45,14 +51,14 @@ export async function getExistingPasswordLinks({
       'data.email': user.email,
       expiresAt: { $gt: now },
       usedAt: { $exists: false },
-      peekCount: { $not: { $gte: maxPeeks } },
+      peekCount: { $not: { $gte: maxPeeks - requiredPeeks + 1 } },
     },
     { sort: { createdAt: -1 } }
   )
   if (!tokenDoc?.token) return empty
 
   const base = siteUrl.replace(/\/+$/, '')
-  if ((user.loginCount ?? 0) > 0) {
+  if (returningUser) {
     // /user/activate redirects returning users to login, so use the ordinary
     // password-reset form instead, without the new-account auto-login behavior.
     const query = new URLSearchParams({

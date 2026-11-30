@@ -1,3 +1,5 @@
+// @ts-check
+
 const { URL } = require('node:url')
 
 // Reset/activation and admin token responses are deliberately logged without
@@ -5,6 +7,7 @@ const { URL } = require('node:url')
 const RECOVERY_PATH =
   /^\/(?:user\/(?:activate|password\/(?:set|reset))|admin\/(?:register|user\/(?:create|[^/]+\/(?:info|send-activation))))\/?$/i
 
+/** @param {unknown} value @returns {string | null} */
 function recoveryPath(value) {
   if (typeof value !== 'string') return null
   try {
@@ -16,6 +19,7 @@ function recoveryPath(value) {
   }
 }
 
+/** @template T @param {T} value @returns {T | string} */
 function redactRecoveryUrl(value) {
   return recoveryPath(value) || value
 }

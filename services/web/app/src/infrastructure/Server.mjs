@@ -32,6 +32,7 @@ import AdminAuthorizationHelper from '../Features/Helpers/AdminAuthorizationHelp
 import Modules from './Modules.mjs'
 import expressLocals from './ExpressLocals.mjs'
 import noCache from 'nocache'
+import accountRecoveryNoCache from './AccountRecoveryNoCache.mjs'
 import os from 'node:os'
 import http from 'node:http'
 import { fileURLToPath } from 'node:url'
@@ -55,6 +56,10 @@ const app = express()
 const webRouter = express.Router()
 const privateApiRouter = express.Router()
 const publicApiRouter = express.Router()
+
+// Anonymous reset and activation responses can carry one-time credentials.
+// Install before any route middleware can redirect or render them.
+webRouter.use(accountRecoveryNoCache)
 
 if (Settings.behindProxy) {
   app.set('trust proxy', Settings.trustedProxyIps || true)
