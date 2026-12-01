@@ -64,6 +64,7 @@ describe('CollaboratorsController', function () {
     ctx.AuthorizationManager = {
       promises: {
         getPrivilegeLevelForProject: sinon.stub().resolves('readOnly'),
+        canUserAdminProject: sinon.stub().resolves(true),
       },
     }
     ctx.AnalyticsManager = {
@@ -250,6 +251,55 @@ describe('CollaboratorsController', function () {
     }))
 
     ctx.CollaboratorsController = (await import(MODULE_PATH)).default
+  })
+
+  describe('administrative membership mutations', function () {
+    for (const action of [
+      'removeUserFromProject',
+      'setCollaboratorInfo',
+      'grantAccessRequest',
+    ]) {
+      it(`passes the current project admin check into ${action}`, async function (ctx) {
+        const memberId = new ObjectId().toString()
+        const projectId = ctx.projectId.toString()
+        ctx.res.sendStatus = sinon.spy()
+        ctx.req.params = { Project_id: projectId, user_id: memberId }
+        ctx.req.body = { privilegeLevel: 'readAndWrite' }
+        ctx.AuthorizationManager.promises.canUserAdminProject.resolves(false)
+
+        const authorize = async check => {
+          expect(check).to.be.a('function')
+          await check()
+        }
+        if (action === 'removeUserFromProject') {
+          ctx.CollaboratorsHandler.promises.removeUserFromProject.callsFake(
+            (_projectId, _userId, check) => authorize(check)
+          )
+        } else {
+          ctx.CollaboratorsHandler.promises.setCollaboratorPrivilegeLevel.callsFake(
+            (_projectId, _userId, _privilegeLevel, options) =>
+              authorize(options.authorize)
+          )
+        }
+
+        await ctx.CollaboratorsController[action](
+          ctx.req,
+          ctx.res,
+          ctx.callback
+        )
+
+        expect(
+          ctx.AuthorizationManager.promises.canUserAdminProject
+        ).to.have.been.calledOnceWith(ctx.user._id, projectId, 'access-token')
+        expect(ctx.callback.firstCall.args[0]).to.be.instanceOf(
+          Errors.ForbiddenError
+        )
+        expect(ctx.res.sendStatus).not.to.have.been.called
+        expect(ctx.ProjectAuditLogHandler.addEntryInBackground).not.to.have.been
+          .called
+        expect(ctx.EditorRealTimeController.emitToRoom).not.to.have.been.called
+      })
+    }
   })
 
   describe('removeUserFromProject', function () {

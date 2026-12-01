@@ -1,0 +1,456 @@
+// @ts-check
+import assert from 'node:assert/strict'
+import { beforeEach, expect, it, vi } from 'vitest'
+
+import SyncStateManager from '../../app/src/SyncStateManager.mjs'
+import { updateDelegatedRefWithLedger } from '../../app/src/GitHubDelegatedRefLedger.mjs'
+
+const mocks = vi.hoisted(() => ({
+  update: vi.fn(),
+  projectUpdate: vi.fn(),
+  startSession: vi.fn(),
+  find: vi.fn(),
+  primary: vi.fn(),
+  concern: vi.fn(),
+  lean: vi.fn(),
+  guarded: vi.fn(),
+}))
+vi.mock('../../../../app/src/infrastructure/Mongoose.mjs', () =>
+  vi.importActual('mongoose')
+)
+vi.mock('../../app/models/githubSyncProjectStates.mjs', () => ({
+  GitHubSyncExportClaims: {},
+  GitHubSyncProjectStates: {
+    updateOne: mocks.projectUpdate,
+    startSession: mocks.startSession,
+  },
+  GitHubSyncRefUpdateLedgers: { updateOne: mocks.update, findOne: mocks.find },
+}))
+vi.mock('../../app/src/GitHubDelegatedRefUpdate.mjs', () => ({
+  updateDelegatedRef: mocks.guarded,
+}))
+
+const request = {
+  projectId: 'a'.repeat(24),
+  editorId: 'b'.repeat(24),
+  linkId: 'c'.repeat(24),
+  expectedRevision: '0ea8cd7e-3ede-45c7-907a-87fa598d07d5',
+  expectedHead: '1'.repeat(40),
+  intendedHead: '2'.repeat(40),
+}
+const first = {
+  ...request,
+  attemptId: '3aec54b7-9acb-4d4d-a692-d2f133742792',
+  repoId: 42,
+  ref: 'refs/heads/release/Main',
+}
+const second = {
+  ...first,
+  projectId: 'd'.repeat(24),
+  linkId: 'e'.repeat(24),
+  attemptId: 'c7a26045-dc2d-416e-b892-61e8f084ff79',
+}
+const outgoing = {
+  ...first,
+  repoFullName: 'test/synthetic',
+  expectedVersion: 4,
+  intendedVersion: 7,
+}
+const app = { verifyRepositoryInstallation: vi.fn(), mintToken: vi.fn() }
+
+function transaction() {
+  const session = {
+    startTransaction: vi.fn(),
+    commitTransaction: vi.fn().mockResolvedValue(undefined),
+    abortTransaction: vi.fn().mockResolvedValue(undefined),
+    endSession: vi.fn().mockResolvedValue(undefined),
+    inTransaction: vi.fn().mockReturnValue(true),
+  }
+  session.commitTransaction.mockImplementation(async () => {
+    session.inTransaction.mockReturnValue(false)
+  })
+  mocks.startSession.mockResolvedValueOnce(session)
+  mocks.projectUpdate.mockResolvedValueOnce({
+    acknowledged: true,
+    modifiedCount: 1,
+  })
+  return session
+}
+
+beforeEach(() => {
+  vi.resetAllMocks()
+  mocks.update.mockResolvedValue({
+    acknowledged: true,
+    upsertedCount: 0,
+    modifiedCount: 1,
+  })
+  mocks.find.mockReturnValue({ read: mocks.primary })
+  mocks.primary.mockReturnValue({ readConcern: mocks.concern })
+  mocks.concern.mockReturnValue({ lean: mocks.lean })
+  mocks.lean.mockResolvedValue(null)
+})
+
+it('claims one slot per exact numeric repository and full ref across projects', async () => {
+  await SyncStateManager.claimRefUpdate(first)
+  mocks.update.mockRejectedValueOnce(
+    Object.assign(new Error('synthetic private duplicate record'), {
+      code: 11000,
+    })
+  )
+  await assert.rejects(
+    SyncStateManager.claimRefUpdate(second),
+    /pending or already recorded/
+  )
+  const [firstMatch, firstUpdate, options] = mocks.update.mock.calls[0]
+  const [secondMatch] = mocks.update.mock.calls[1]
+  expect(firstMatch._id).toBe(secondMatch._id)
+  expect(firstMatch).toMatchObject({
+    repoId: 42,
+    ref: first.ref,
+    pending: { $exists: false },
+    'lastOutcome.intent.attemptId': { $ne: first.attemptId },
+  })
+  expect(firstUpdate.$set).toMatchObject({
+    pending: first,
+    pendingSince: expect.any(Date),
+  })
+  expect(options).toMatchObject({
+    upsert: true,
+    writeConcern: { w: 'majority' },
+    runValidators: true,
+  })
+
+  await SyncStateManager.claimRefUpdate({
+    ...first,
+    ref: 'refs/heads/release/main',
+  })
+  await SyncStateManager.claimRefUpdate({ ...first, repoId: first.repoId + 1 })
+  expect(
+    new Set([
+      firstMatch._id,
+      mocks.update.mock.calls[2][0]._id,
+      mocks.update.mock.calls[3][0]._id,
+    ]).size
+  ).toBe(3)
+})
+
+it('requires write acknowledgement before the guarded adapter may dispatch', async () => {
+  mocks.update.mockResolvedValueOnce({
+    acknowledged: false,
+    upsertedCount: 1,
+    modifiedCount: 0,
+  })
+  await assert.rejects(
+    SyncStateManager.claimRefUpdate(first),
+    /could not be acknowledged/
+  )
+})
+
+it('uses MongoDB’s built-in _id uniqueness without creating a collection when disabled', async () => {
+  /** @type {typeof import('../../app/models/githubSyncProjectStates.mjs')} */
+  const models = await vi.importActual(
+    '../../app/models/githubSyncProjectStates.mjs'
+  )
+  const { schema } = models.GitHubSyncRefUpdateLedgers
+  expect(schema.path('_id').instance).toBe('String')
+  expect(schema.indexes()).toEqual([])
+  expect(schema.options).toMatchObject({
+    autoCreate: false,
+    collation: { locale: 'simple' },
+  })
+})
+
+it('rejects malformed targets or an uncertain terminal outcome before any write', async () => {
+  await assert.rejects(
+    SyncStateManager.claimRefUpdate({ ...first, ref: 'refs/heads/main\u0000' }),
+    /invalid github ref update intent/i
+  )
+  // @ts-expect-error exercise the runtime guard for untyped callers
+  await assert.rejects(SyncStateManager.finishRefUpdate(first, 'uncertain'))
+  expect(mocks.update).not.toHaveBeenCalled()
+})
+
+it.each(/** @type {const} */ (['confirmed', 'not-dispatched']))(
+  'only settles the exact pending intent as %s',
+  async outcome => {
+    await SyncStateManager.finishRefUpdate(first, outcome)
+    const [filter, update, options] = mocks.update.mock.calls[0]
+    for (const [key, value] of Object.entries(first))
+      expect(filter[`pending.${key}`]).toBe(value)
+    expect(filter['pending.expectedVersion']).toEqual({ $exists: false })
+    expect(filter).toMatchObject({ repoId: first.repoId, ref: first.ref })
+    expect(update).toMatchObject({
+      $set: {
+        lastOutcome: { intent: first, outcome, finishedAt: expect.any(Date) },
+      },
+      $unset: { pending: '', pendingSince: '' },
+    })
+    expect(options).toMatchObject({
+      writeConcern: { w: 'majority' },
+      runValidators: true,
+    })
+    expect(options.upsert).toBeUndefined()
+  }
+)
+
+it('compares both versions in the exact ref intent before releasing its pending slot', async () => {
+  await SyncStateManager.claimRefUpdate(outgoing)
+  await SyncStateManager.finishRefUpdate(outgoing, 'confirmed')
+  const [, update] = mocks.update.mock.calls[0]
+  const [filter] = mocks.update.mock.calls[1]
+  expect(update.$set.pending).toEqual(outgoing)
+  expect(filter).toMatchObject({
+    'pending.attemptId': outgoing.attemptId,
+    'pending.mixedIntentDigest': { $exists: false },
+    'pending.repoFullName': outgoing.repoFullName,
+    'pending.expectedVersion': outgoing.expectedVersion,
+    'pending.intendedVersion': outgoing.intendedVersion,
+  })
+})
+
+it('checkpoints only the exact clean link, repository, branch, grant and old history anchor with majority acknowledgment', async () => {
+  mocks.projectUpdate.mockResolvedValue({
+    acknowledged: true,
+    modifiedCount: 1,
+  })
+  expect(await SyncStateManager.commitOutgoingCheckpoint(outgoing)).toBe(true)
+  const [filter, update, options] = mocks.projectUpdate.mock.calls[0]
+  expect(filter._id.toString()).toBe(outgoing.linkId)
+  expect(filter).toMatchObject({
+    projectId: outgoing.projectId,
+    repoId: outgoing.repoId,
+    repoFullName: outgoing.repoFullName,
+    defaultBranchName: 'release/Main',
+    delegationRevision: outgoing.expectedRevision,
+    mergeStatus: 'clean',
+    unmergedBranchName: null,
+    unmergedBranchHead: null,
+    conflictVersion: null,
+    pendingPull: { $exists: false },
+    lastSyncCommit: outgoing.expectedHead,
+    lastSyncVersion: outgoing.expectedVersion,
+  })
+  expect(update).toEqual({
+    $set: {
+      lastSyncCommit: outgoing.intendedHead,
+      lastSyncVersion: outgoing.intendedVersion,
+    },
+  })
+  expect(options).toMatchObject({
+    writeConcern: { w: 'majority' },
+    runValidators: true,
+    maxTimeMS: 3000,
+  })
+  expect(options.upsert).toBeUndefined()
+  mocks.projectUpdate.mockResolvedValueOnce({
+    acknowledged: false,
+    modifiedCount: 1,
+  })
+  expect(await SyncStateManager.commitOutgoingCheckpoint(outgoing)).toBe(false)
+  await assert.rejects(
+    SyncStateManager.commitOutgoingCheckpoint(first),
+    /invalid github outgoing checkpoint/i
+  )
+  expect(mocks.projectUpdate).toHaveBeenCalledTimes(2)
+})
+
+it('atomically confirms only the same pending ref and already-durable checkpoint with owner provenance', async () => {
+  const session = transaction()
+  const owner = 'f'.repeat(24)
+  const authorize = vi.fn().mockResolvedValue(undefined)
+  expect(
+    await SyncStateManager.settleConfirmedOutgoingRef(
+      outgoing,
+      owner,
+      authorize
+    )
+  ).toBe(true)
+  expect(session.startTransaction).toHaveBeenCalledExactlyOnceWith({
+    readPreference: 'primary',
+    readConcern: { level: 'snapshot' },
+    writeConcern: { w: 'majority' },
+    maxCommitTimeMS: 3000,
+  })
+  const [linkFilter, linkUpdate, linkOptions] =
+    mocks.projectUpdate.mock.calls[0]
+  expect(linkFilter).toMatchObject({
+    projectId: outgoing.projectId,
+    repoId: outgoing.repoId,
+    repoFullName: outgoing.repoFullName,
+    defaultBranchName: 'release/Main',
+    delegationRevision: outgoing.expectedRevision,
+    'delegation.ownerId': owner,
+    mergeStatus: 'clean',
+    pendingPull: { $exists: false },
+    lastSyncCommit: outgoing.intendedHead,
+    lastSyncVersion: outgoing.intendedVersion,
+    lastSettledOutgoingAttemptId: { $ne: outgoing.attemptId },
+  })
+  expect(linkUpdate).toEqual({
+    $set: { lastSettledOutgoingAttemptId: outgoing.attemptId },
+  })
+  expect(linkOptions).toMatchObject({ session })
+  const [filter, update, options] = mocks.update.mock.calls[0]
+  for (const [key, value] of Object.entries(outgoing))
+    expect(filter[`pending.${key}`]).toBe(value)
+  expect(update).toEqual({
+    $set: {
+      lastOutcome: {
+        intent: outgoing,
+        outcome: 'confirmed',
+        settledByOwnerId: owner,
+        finishedAt: expect.any(Date),
+      },
+    },
+    $unset: { pending: '', pendingSince: '' },
+  })
+  expect(options).toMatchObject({ session })
+  expect(mocks.update.mock.invocationCallOrder[0]).toBeLessThan(
+    authorize.mock.invocationCallOrder[0]
+  )
+  expect(authorize.mock.invocationCallOrder[0]).toBeLessThan(
+    session.commitTransaction.mock.invocationCallOrder[0]
+  )
+  expect(session.abortTransaction).not.toHaveBeenCalled()
+  expect(session.endSession).toHaveBeenCalledOnce()
+})
+
+it.each(['checkpoint', 'pending', 'authority'])(
+  'aborts settlement when its %s predicate fails',
+  async guard => {
+    const session = transaction()
+    const authorize = vi.fn().mockResolvedValue(undefined)
+    if (guard === 'checkpoint')
+      mocks.projectUpdate
+        .mockReset()
+        .mockResolvedValueOnce({ acknowledged: true, modifiedCount: 0 })
+    else if (guard === 'pending')
+      mocks.update.mockResolvedValueOnce({
+        acknowledged: true,
+        modifiedCount: 0,
+      })
+    else authorize.mockRejectedValueOnce(new Error('synthetic stale authority'))
+    const operation = SyncStateManager.settleConfirmedOutgoingRef(
+      outgoing,
+      'f'.repeat(24),
+      authorize
+    )
+    if (guard === 'authority')
+      await assert.rejects(operation, /stale authority/)
+    else expect(await operation).toBe(false)
+    if (guard === 'checkpoint') expect(mocks.update).not.toHaveBeenCalled()
+    expect(session.commitTransaction).not.toHaveBeenCalled()
+    expect(session.abortTransaction).toHaveBeenCalledOnce()
+    expect(session.endSession).toHaveBeenCalledOnce()
+  }
+)
+
+it('denies a stale or altered attempt instead of clearing another project’s pending receipt', async () => {
+  mocks.update.mockResolvedValue({
+    acknowledged: true,
+    modifiedCount: 0,
+    matchedCount: 0,
+  })
+  await assert.rejects(
+    SyncStateManager.finishRefUpdate(second, 'confirmed'),
+    /attempt changed/
+  )
+  expect(mocks.find).toHaveBeenCalledWith(
+    expect.objectContaining({
+      'lastOutcome.intent.attemptId': second.attemptId,
+      'lastOutcome.intent.expectedHead': second.expectedHead,
+      'lastOutcome.outcome': 'confirmed',
+    })
+  )
+  expect(mocks.primary).toHaveBeenCalledWith('primary')
+  expect(mocks.concern).toHaveBeenCalledWith('majority')
+})
+
+it('accepts acknowledgement of the exact finished attempt without touching a later pending slot', async () => {
+  mocks.update.mockResolvedValueOnce({
+    acknowledged: true,
+    modifiedCount: 0,
+    matchedCount: 0,
+  })
+  mocks.lean.mockResolvedValueOnce({
+    pending: second,
+    lastOutcome: { intent: first, outcome: 'confirmed' },
+  })
+  await SyncStateManager.finishRefUpdate(first, 'confirmed')
+  expect(mocks.update).toHaveBeenCalledTimes(1)
+  expect(mocks.find).toHaveBeenCalledTimes(1)
+})
+
+it('reads a pending receipt without deleting it', async () => {
+  mocks.lean.mockResolvedValueOnce({ pending: first })
+  const received = await SyncStateManager.getRefUpdateLedger(
+    first.repoId,
+    first.ref
+  )
+  expect(received?.pending).toEqual(first)
+  expect(mocks.primary).toHaveBeenCalledWith('primary')
+  expect(mocks.concern).toHaveBeenCalledWith('majority')
+  expect(mocks.update).not.toHaveBeenCalled()
+})
+
+it('keeps declared uncertainty and thrown execution pending', async () => {
+  mocks.guarded.mockImplementationOnce(async (_app, _request, pending) => {
+    await pending(first)
+    return { attemptId: first.attemptId, outcome: 'uncertain' }
+  })
+  expect(await updateDelegatedRefWithLedger(app, request)).toEqual({
+    attemptId: first.attemptId,
+    outcome: 'uncertain',
+  })
+  mocks.guarded.mockImplementationOnce(async (_app, _request, pending) => {
+    await pending(second)
+    throw new Error('synthetic interruption')
+  })
+  await assert.rejects(
+    updateDelegatedRefWithLedger(app, request),
+    /synthetic interruption/
+  )
+  expect(mocks.update).toHaveBeenCalledTimes(2)
+  for (const [, update] of mocks.update.mock.calls)
+    expect(update.$unset).toBeUndefined()
+})
+
+it.each(/** @type {const} */ (['confirmed', 'not-dispatched']))(
+  'durably settles an acknowledged adapter attempt as %s',
+  async outcome => {
+    mocks.guarded.mockImplementationOnce(async (_app, _request, pending) => {
+      await pending(first)
+      return { attemptId: first.attemptId, outcome }
+    })
+    expect(await updateDelegatedRefWithLedger(app, request)).toEqual({
+      attemptId: first.attemptId,
+      outcome,
+    })
+    expect(mocks.update).toHaveBeenCalledTimes(2)
+    expect(mocks.update.mock.calls[1][1].$set.lastOutcome.outcome).toBe(outcome)
+  }
+)
+
+it('keeps an ambiguous claim acknowledgement or mismatched result from releasing any intent', async () => {
+  mocks.update.mockRejectedValueOnce(
+    new Error('synthetic uncertain claim acknowledgement')
+  )
+  mocks.guarded.mockImplementationOnce(async (_app, _request, pending) => {
+    await assert.rejects(pending(first))
+    return { attemptId: first.attemptId, outcome: 'not-dispatched' }
+  })
+  expect((await updateDelegatedRefWithLedger(app, request)).outcome).toBe(
+    'not-dispatched'
+  )
+  mocks.guarded.mockImplementationOnce(async (_app, _request, pending) => {
+    await pending(first)
+    return { attemptId: second.attemptId, outcome: 'confirmed' }
+  })
+  await assert.rejects(
+    updateDelegatedRefWithLedger(app, request),
+    /intent does not match/
+  )
+  expect(mocks.update).toHaveBeenCalledTimes(2)
+  for (const [, update] of mocks.update.mock.calls)
+    expect(update.$unset).toBeUndefined()
+})

@@ -1,8 +1,5 @@
 import { useTranslation } from 'react-i18next'
-import {
-  OLModalBody,
-  OLModalFooter,
-} from '@/shared/components/ol/ol-modal'
+import { OLModalBody, OLModalFooter } from '@/shared/components/ol/ol-modal'
 import OLButton from '@/shared/components/ol/ol-button'
 import Notification from '@/shared/components/notification'
 import { GitSyncModalStatus } from '../../types/git-sync-types'
@@ -11,28 +8,33 @@ type GitSyncLoadingModalProps = {
   handleHide: () => void
   setModalStatus: (modalStatus: GitSyncModalStatus) => void
   errorMessage: string | null
+  canUnlink?: boolean
 }
-const GitSyncLoadingModal = ({ handleHide, setModalStatus, errorMessage }: GitSyncLoadingModalProps) => {
+const GitSyncLoadingModal = ({
+  handleHide,
+  setModalStatus,
+  errorMessage,
+  canUnlink = true,
+}: GitSyncLoadingModalProps) => {
   const { t } = useTranslation()
 
   return (
     <>
       <OLModalBody>
         <div role="status" className="loading align-items-start">
-          <div aria-hidden="true" data-testid="ol-spinner" className="spinner-border spinner-border-sm"></div>
+          <div
+            aria-hidden="true"
+            data-testid="ol-spinner"
+            className="spinner-border spinner-border-sm"
+          ></div>
           {t('checking_project_github_status')}
         </div>
       </OLModalBody>
 
-      {errorMessage && (
-        <Notification
-          type="error"
-          content={errorMessage}
-        />
-      )}
+      {errorMessage && <Notification type="error" content={errorMessage} />}
 
       <OLModalFooter>
-        {errorMessage && (
+        {errorMessage && canUnlink && (
           <OLButton
             variant="danger-ghost"
             onClick={() => setModalStatus('confirm-unlink')}
@@ -40,10 +42,7 @@ const GitSyncLoadingModal = ({ handleHide, setModalStatus, errorMessage }: GitSy
             {t('unlink')}
           </OLButton>
         )}
-        <OLButton
-          variant="secondary"
-          onClick={handleHide}
-        >
+        <OLButton variant="secondary" onClick={handleHide}>
           {t('cancel')}
         </OLButton>
       </OLModalFooter>

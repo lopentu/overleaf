@@ -1131,6 +1131,32 @@ describe('ProjectEntityUpdateHandler', function () {
           .should.equal(true)
       })
 
+      it('hands a conditional update and its authorization to the transport', async function (ctx) {
+        const setDocument = ctx.DocumentUpdaterHandler.promises.setDocument
+        const authorizeWrite = sinon.stub().resolves()
+        setDocument.resetHistory()
+        await ctx.ProjectEntityUpdateHandler.promises.upsertDoc(
+          projectId,
+          folderId,
+          ctx.docName,
+          ctx.docLines,
+          'github',
+          userId,
+          { docId: docId.toString(), version: 0, authorizeWrite }
+        )
+        expect(setDocument).to.have.been.calledWithExactly(
+          projectId,
+          docId,
+          userId,
+          ctx.docLines,
+          'github',
+          false,
+          0,
+          authorizeWrite
+        )
+        expect(authorizeWrite).not.to.have.been.called
+      })
+
       it('refuses to replace a different document that now occupies the path', async function (ctx) {
         ctx.DocumentUpdaterHandler.promises.setDocument.resetHistory()
         await assert.rejects(

@@ -1,0 +1,591 @@
+// @ts-check
+import { randomUUID } from 'node:crypto'
+import OError from '@overleaf/o-error'
+import Settings from '@overleaf/settings'
+import { z } from 'zod'
+
+import PrivilegeLevels from '../../../../app/src/Features/Authorization/PrivilegeLevels.mjs'
+import CollaboratorsGetter from '../../../../app/src/Features/Collaborators/CollaboratorsGetter.mjs'
+import { namedEditorGenerationPath } from '../../../../app/src/Features/Collaborators/NamedEditorMembership.mjs'
+import ProjectGetter from '../../../../app/src/Features/Project/ProjectGetter.mjs'
+import LockManager from '../../../../app/src/infrastructure/LockManager.mjs'
+import { Project } from '../../../../app/src/models/Project.mjs'
+import {
+  PermissionDeniedError,
+  requireNoPersonalMerge,
+} from './GitSyncErrors.mjs'
+import api from './GitHubApiClient.mjs'
+import { legacyBindingSelection } from './GitHubLegacyRepositoryBinding.mjs'
+import SyncStateManager from './SyncStateManager.mjs'
+import TokenManager from './TokenManager.mjs'
+
+const { ProjectAccess } = CollaboratorsGetter
+const syncLock = LockManager.withTimeout(300)
+const objectId = z.string().regex(/^[0-9a-f]{24}$/)
+const verifiedInstallation = z.strictObject({
+  repoId: z.number().int().positive(),
+  repoFullName: z.string().min(1),
+  defaultBranchName: z.string().min(1),
+  installationId: z.number().int().positive(),
+})
+const editorIds = z.array(objectId).min(1)
+const ownerChange = z.strictObject({
+  projectId: objectId,
+  ownerId: objectId,
+  expectedRevision: z.uuid().nullable(),
+})
+const legacyBindingRequest = legacyBindingSelection.extend({
+  projectId: objectId,
+  ownerId: objectId,
+})
+const ownershipRevisionSchema = z.uuid().nullable()
+const membershipGeneration = z.uuid()
+const enableRequest = ownerChange.extend({
+  expectedAuthority: z.strictObject({
+    linkId: objectId,
+    ownershipRevision: ownershipRevisionSchema,
+    connectionGeneration: z.uuid(),
+    editorGenerations: z.record(objectId, membershipGeneration.nullable()),
+  }),
+  editorIds,
+  installation: verifiedInstallation,
+})
+const dispatchRequest = z.strictObject({
+  projectId: objectId,
+  editorId: objectId,
+  expectedRevision: z.uuid(),
+})
+const mutationDispatchRequest = dispatchRequest.extend({ linkId: objectId })
+const ownerSettlementRequest = ownerChange.extend({
+  expectedRevision: z.uuid(),
+  linkId: objectId,
+})
+const storedGrant = verifiedInstallation.extend({
+  ownerId: objectId,
+  connectionGeneration: z.uuid(),
+  ownershipRevision: ownershipRevisionSchema,
+  editorIds,
+  editorGenerations: z.record(objectId, membershipGeneration),
+})
+
+/** @typedef {NonNullable<Awaited<ReturnType<typeof SyncStateManager.getProjectState>>>} Link */
+/** @typedef {z.infer<typeof verifiedInstallation> & { revision: string }} AuthorizedInstallation */
+
+/** @typedef {z.infer<typeof storedGrant>} StoredGrant */
+/** @typedef {import('../../../../app/src/infrastructure/LockManager.mjs').OwnedLease} OwnedLease */
+/** @typedef {{project: OwnedLease, owner: OwnedLease, reauthorize: () => Promise<AuthorizedInstallation>}} MutationAuthority */
+/** @typedef {Readonly<MutationAuthority & {binding: Readonly<z.infer<typeof mutationDispatchRequest>>}>} BoundMutationAuthority */
+/** @typedef {Readonly<MutationAuthority & {binding: Readonly<z.infer<typeof ownerSettlementRequest>>}>} OwnerSettlementAuthority */
+
+function permissionDenied() {
+  return new PermissionDeniedError('GitHub project delegation is unavailable', {
+    status: 403,
+  })
+}
+
+function changed() {
+  return new OError('GitHub project delegation changed', { status: 409 })
+}
+
+/** @param {string} projectId */
+async function currentProjectAccess(projectId) {
+  // Route authorization may have already populated a request-local access cache.
+  const project = await ProjectGetter.promises.getProject(projectId, {
+    ...ProjectAccess.PROJECTION,
+    ownershipRevision: 1,
+    namedEditorGenerations: 1,
+  })
+  if (!project?.owner_ref) throw permissionDenied()
+  const ownershipRevision = ownershipRevisionSchema.safeParse(
+    project.ownershipRevision ?? null
+  )
+  if (!ownershipRevision.success) throw permissionDenied()
+  return {
+    access: new ProjectAccess(project),
+    ownershipRevision: ownershipRevision.data,
+    namedEditorGenerations: project.namedEditorGenerations ?? {},
+  }
+}
+
+/** @param {InstanceType<typeof ProjectAccess>} access @param {string} userId */
+function isNamedEditor(access, userId) {
+  return (
+    access.isUserInvitedReadWriteMember(userId) &&
+    access.privilegeLevelForUser(userId) === PrivilegeLevels.READ_AND_WRITE
+  )
+}
+
+/** @param {Link} link @param {z.infer<typeof verifiedInstallation>} binding */
+function sameRepository(link, binding) {
+  return (
+    link.repoId === binding.repoId &&
+    link.repoFullName === binding.repoFullName &&
+    link.defaultBranchName === binding.defaultBranchName
+  )
+}
+
+/** @param {z.infer<typeof ownerChange>} request */
+async function currentOwnerLink({ projectId, ownerId, expectedRevision }) {
+  const project = await currentProjectAccess(projectId)
+  const { access } = project
+  if (access.getOwnerId().toString() !== ownerId) {
+    throw new PermissionDeniedError(
+      'Only the project owner can configure GitHub delegation',
+      { status: 403 }
+    )
+  }
+  const link = await SyncStateManager.getProjectState(projectId)
+  if (!link || (link.delegationRevision ?? null) !== expectedRevision)
+    throw changed()
+  return { ...project, link }
+}
+
+/**
+ * Assign generations to pre-existing named collaborators when first selected.
+ * The project lock orders supported role changes with the owner opt-in.
+ * @param {{projectId: string, ownerId: string, ownershipRevision: string | null, editorIds: string[], namedEditorGenerations: Record<string, unknown>}} selection
+ */
+async function captureEditorGenerations(selection) {
+  const {
+    projectId,
+    ownerId,
+    ownershipRevision,
+    editorIds,
+    namedEditorGenerations,
+  } = selection
+  /** @type {Record<string, string>} */
+  const captured = {}
+  for (const editorId of editorIds) {
+    const existing = namedEditorGenerations[editorId]
+    if (existing !== undefined) {
+      const parsed = membershipGeneration.safeParse(existing)
+      if (!parsed.success) throw changed()
+      captured[editorId] = parsed.data
+      continue
+    }
+    const field = namedEditorGenerationPath(editorId)
+    const generation = randomUUID()
+    const result = await Project.updateOne(
+      {
+        _id: projectId,
+        owner_ref: ownerId,
+        ownershipRevision,
+        collaberator_refs: editorId,
+        [field]: { $exists: false },
+      },
+      { $set: { [field]: generation } },
+      { writeConcern: { w: 'majority' } }
+    ).exec()
+    if (result.modifiedCount !== 1) throw changed()
+    captured[editorId] = generation
+  }
+  return captured
+}
+
+/**
+ * The caller supplies an installation tuple from an independently verified
+ * server-side provider lookup, never from browser input.
+ * @param {z.infer<typeof enableRequest>} request
+ */
+async function enable(request) {
+  const parsed = enableRequest.safeParse(request)
+  if (!parsed.success)
+    throw new OError('Invalid GitHub delegation configuration', { status: 400 })
+  const {
+    projectId,
+    ownerId,
+    expectedRevision,
+    expectedAuthority,
+    editorIds,
+    installation,
+  } = parsed.data
+  return syncLock.promises.runWithLock('gitSync', projectId, () =>
+    TokenManager.withCredentialLock(ownerId, async () => {
+      const { access, link, ownershipRevision, namedEditorGenerations } =
+        await currentOwnerLink(parsed.data)
+      if (
+        link._id.toString() !== expectedAuthority.linkId ||
+        ownershipRevision !== expectedAuthority.ownershipRevision ||
+        editorIds.some(
+          id =>
+            (namedEditorGenerations[id] ?? null) !==
+            expectedAuthority.editorGenerations[id]
+        )
+      )
+        throw changed()
+      if (
+        new Set(editorIds).size !== editorIds.length ||
+        !editorIds.every(id => isNamedEditor(access, id))
+      ) {
+        throw new OError('GitHub delegation requires current named editors', {
+          status: 400,
+        })
+      }
+      if (!sameRepository(link, installation)) {
+        throw new OError(
+          'GitHub delegation repository does not match the verified project link',
+          { status: 409 }
+        )
+      }
+      const connectionGeneration =
+        await TokenManager.getConnectionGeneration(ownerId)
+      if (connectionGeneration !== expectedAuthority.connectionGeneration)
+        throw changed()
+      const grant = {
+        ...installation,
+        ownerId,
+        connectionGeneration,
+        ownershipRevision,
+        editorIds,
+        editorGenerations: await captureEditorGenerations({
+          projectId,
+          ownerId,
+          ownershipRevision,
+          editorIds,
+          namedEditorGenerations,
+        }),
+      }
+      const revision = randomUUID()
+      if (
+        !(await SyncStateManager.updateDelegation(
+          projectId,
+          link,
+          expectedRevision,
+          revision,
+          grant
+        ))
+      )
+        throw changed()
+      return revision
+    })
+  )
+}
+
+/** @param {Link} link @param {z.infer<typeof legacyBindingRequest>} request */
+function requireLegacyLink(link, request) {
+  if (
+    link._id.toString() !== request.linkId ||
+    link.repoId !== undefined ||
+    link.delegation !== undefined ||
+    link.repoFullName !== request.repoFullName ||
+    link.defaultBranchName !== request.defaultBranchName ||
+    link.lastSyncCommit !== request.lastSyncCommit
+  )
+    throw changed()
+}
+
+/**
+ * Owner-approved binding for an existing personal link. A successful action
+ * establishes current provider identity and leaves any editor grant separate.
+ * @param {unknown} input
+ * @returns {Promise<number>}
+ */
+async function bindLegacyRepository(input) {
+  const parsed = legacyBindingRequest.safeParse(input)
+  if (!parsed.success)
+    throw new OError('Invalid GitHub legacy repository binding', {
+      status: 400,
+    })
+  const request = parsed.data
+  const {
+    projectId,
+    ownerId,
+    repoFullName,
+    defaultBranchName,
+    lastSyncCommit,
+  } = request
+  return syncLock.promises.runWithLease(
+    'gitSync',
+    projectId,
+    /** @param {OwnedLease} project */ async project => {
+      const before = await currentOwnerLink(request)
+      requireLegacyLink(before.link, request)
+      const generation = await TokenManager.getConnectionGeneration(ownerId)
+      if (!z.uuid().safeParse(generation).success) throw permissionDenied()
+
+      // Renewal acquires the credential lock itself.
+      const token = await TokenManager.getUserToken(ownerId)
+      return TokenManager.withCredentialLease(ownerId, async owner => {
+        const recheck = async () => {
+          const current = await currentOwnerLink(request)
+          requireLegacyLink(current.link, request)
+          if (
+            current.ownershipRevision !== before.ownershipRevision ||
+            (await TokenManager.getConnectionGeneration(ownerId)) !== generation
+          )
+            throw changed()
+        }
+        const assertHeldFor = async (/** @type {number} */ minimumMs) =>
+          Promise.all([
+            project.assertHeldFor(minimumMs),
+            owner.assertHeldFor(minimumMs),
+          ])
+
+        await recheck()
+        // Two bounded metadata reads and one bounded branch read.
+        await assertHeldFor(35_000)
+        const repoId = await api.verifyLegacyRepositoryBinding(
+          token,
+          repoFullName,
+          defaultBranchName,
+          lastSyncCommit
+        )
+        if (repoId === null)
+          throw new OError(
+            'GitHub repository and sync anchor could not be verified',
+            {
+              status: 409,
+            }
+          )
+
+        await recheck()
+        await assertHeldFor(10_000)
+        if (
+          !(await SyncStateManager.bindLegacyRepository(
+            projectId,
+            before.link,
+            repoId
+          ))
+        )
+          throw changed()
+        return repoId
+      })
+    }
+  )
+}
+
+/** @param {z.infer<typeof ownerChange>} request */
+async function revoke(request) {
+  const parsed = ownerChange.safeParse(request)
+  if (!parsed.success)
+    throw new OError('Invalid GitHub delegation revision', { status: 400 })
+  const { projectId, expectedRevision } = parsed.data
+  return syncLock.promises.runWithLock('gitSync', projectId, async () => {
+    const { link } = await currentOwnerLink(parsed.data)
+    const revision = randomUUID()
+    if (
+      !(await SyncStateManager.updateDelegation(
+        projectId,
+        link,
+        expectedRevision,
+        revision,
+        null
+      ))
+    )
+      throw changed()
+    return revision
+  })
+}
+
+/** @param {Pick<z.infer<typeof dispatchRequest>, 'projectId' | 'expectedRevision'>} request */
+async function readDispatchGrant({ projectId, expectedRevision }) {
+  const link = await SyncStateManager.getProjectState(projectId)
+  const grant = storedGrant.safeParse(link?.delegation)
+  if (
+    !link ||
+    !grant.success ||
+    link.delegationRevision !== expectedRevision ||
+    !sameRepository(link, grant.data)
+  ) {
+    throw permissionDenied()
+  }
+  return { link, grant: grant.data }
+}
+
+/** @param {z.infer<typeof dispatchRequest>} request @param {StoredGrant} grant */
+async function authorizeEditor(
+  { projectId, editorId, expectedRevision },
+  grant
+) {
+  const {
+    ownerId,
+    editorIds,
+    editorGenerations,
+    connectionGeneration,
+    ownershipRevision,
+    ...installation
+  } = grant
+  const current = await currentProjectAccess(projectId)
+  if (
+    current.access.getOwnerId().toString() !== ownerId ||
+    current.ownershipRevision !== ownershipRevision ||
+    !editorIds.includes(editorId) ||
+    !editorGenerations[editorId] ||
+    current.namedEditorGenerations[editorId] !== editorGenerations[editorId] ||
+    !isNamedEditor(current.access, editorId) ||
+    (await TokenManager.getConnectionGeneration(ownerId)) !==
+      connectionGeneration
+  ) {
+    throw permissionDenied()
+  }
+  return { ...installation, revision: expectedRevision }
+}
+
+/**
+ * Keep the authorized dispatch under both locks. Operations passed here must
+ * use this scope and must not acquire the project lock again.
+ * @template T
+ * @param {z.infer<typeof dispatchRequest>} request
+ * @param {(scope: AuthorizedInstallation) => Promise<T>} operation
+ * @returns {Promise<T>}
+ */
+async function runAuthorized(request, operation) {
+  const parsed = dispatchRequest.safeParse(request)
+  if (!parsed.success) throw permissionDenied()
+  return syncLock.promises.runWithLock(
+    'gitSync',
+    parsed.data.projectId,
+    async () => {
+      const { grant } = await readDispatchGrant(parsed.data)
+      return TokenManager.withCredentialLock(grant.ownerId, async () =>
+        operation(await authorizeEditor(parsed.data, grant))
+      )
+    }
+  )
+}
+
+/**
+ * A single mutation must verify each held lease at its own dispatch boundary.
+ * @template T
+ * @param {z.infer<typeof mutationDispatchRequest>} request
+ * @param {(scope: AuthorizedInstallation, leases: BoundMutationAuthority) => Promise<T>} operation
+ * @returns {Promise<T>}
+ */
+async function runAuthorizedMutation(request, operation) {
+  const parsed = mutationDispatchRequest.safeParse(request)
+  if (!parsed.success) throw permissionDenied()
+  const action = Object.freeze(parsed.data)
+  return syncLock.promises.runWithLease(
+    'gitSync',
+    action.projectId,
+    /** @param {OwnedLease} project */ async project => {
+      const initial = await readDispatchGrant(action)
+      requireNoPersonalMerge(initial.link)
+      if (initial.link._id.toString() !== action.linkId)
+        throw permissionDenied()
+      return TokenManager.withCredentialLease(
+        initial.grant.ownerId,
+        async owner => {
+          const reauthorize = async () => {
+            const { link, grant } = await readDispatchGrant(action)
+            requireNoPersonalMerge(link)
+            if (
+              link._id.toString() !== action.linkId ||
+              grant.ownerId !== initial.grant.ownerId
+            )
+              throw permissionDenied()
+            return authorizeEditor(action, grant)
+          }
+          return operation(
+            await reauthorize(),
+            Object.freeze({ project, owner, reauthorize, binding: action })
+          )
+        }
+      )
+    }
+  )
+}
+
+/**
+ * The original editor need not remain a member. Settlement requires the
+ * exact current owner and the same live owner, link and connection epochs.
+ * @template T
+ * @param {z.infer<typeof ownerSettlementRequest>} request
+ * @param {(scope: AuthorizedInstallation, leases: OwnerSettlementAuthority) => Promise<T>} operation
+ * @returns {Promise<T>}
+ */
+async function runAuthorizedOwnerSettlement(request, operation) {
+  const parsed = ownerSettlementRequest.safeParse(request)
+  if (!parsed.success) throw permissionDenied()
+  const binding = Object.freeze(parsed.data)
+  const { projectId, ownerId, linkId, expectedRevision } = binding
+  return syncLock.promises.runWithLease(
+    'gitSync',
+    projectId,
+    /** @param {OwnedLease} project */ async project => {
+      const initial = await readDispatchGrant(binding)
+      requireNoPersonalMerge(initial.link)
+      if (
+        initial.link._id.toString() !== linkId ||
+        initial.grant.ownerId !== ownerId
+      )
+        throw permissionDenied()
+      return TokenManager.withCredentialLease(ownerId, async owner => {
+        const reauthorize = async () => {
+          const { link, grant } = await readDispatchGrant(binding)
+          requireNoPersonalMerge(link)
+          const current = await currentProjectAccess(projectId)
+          if (
+            link._id.toString() !== linkId ||
+            grant.ownerId !== ownerId ||
+            current.access.getOwnerId().toString() !== ownerId ||
+            current.ownershipRevision !== grant.ownershipRevision ||
+            (await TokenManager.getConnectionGeneration(ownerId)) !==
+              grant.connectionGeneration
+          )
+            throw permissionDenied()
+          return {
+            repoId: grant.repoId,
+            repoFullName: grant.repoFullName,
+            defaultBranchName: grant.defaultBranchName,
+            installationId: grant.installationId,
+            revision: expectedRevision,
+          }
+        }
+        return operation(
+          await reauthorize(),
+          Object.freeze({ project, owner, reauthorize, binding })
+        )
+      })
+    }
+  )
+}
+
+/**
+ * Repair an exact journal as the current owner, even once its editor grant
+ * or OAuth connection has been revoked. The existing ownership-transfer lock
+ * ordering applies while delegation is enabled.
+ * @template T
+ * @param {unknown} input
+ * @param {(link: Link, authority: {project: OwnedLease, owner: OwnedLease, reauthorize: () => Promise<Link>}) => Promise<T>} operation
+ * @returns {Promise<T>}
+ */
+async function runAuthorizedOwnerRecovery(input, operation) {
+  const parsed = ownerChange.safeParse(input)
+  if (!parsed.success || Settings.githubSync?.projectDelegationEnabled !== true)
+    throw permissionDenied()
+  const action = parsed.data
+  return syncLock.promises.runWithLease(
+    'gitSync',
+    action.projectId,
+    /** @param {OwnedLease} project */ async project => {
+      const before = await currentOwnerLink(action)
+      requireNoPersonalMerge(before.link)
+      return TokenManager.withCredentialLease(action.ownerId, async owner => {
+        const reauthorize = async () => {
+          if (Settings.githubSync?.projectDelegationEnabled !== true)
+            throw permissionDenied()
+          const current = await currentOwnerLink(action)
+          requireNoPersonalMerge(current.link)
+          if (
+            current.ownershipRevision !== before.ownershipRevision ||
+            current.link._id.toString() !== before.link._id.toString()
+          )
+            throw changed()
+          return current.link
+        }
+        return operation(await reauthorize(), { project, owner, reauthorize })
+      })
+    }
+  )
+}
+
+export default {
+  enable,
+  bindLegacyRepository,
+  revoke,
+  runAuthorized,
+  runAuthorizedMutation,
+  runAuthorizedOwnerSettlement,
+  runAuthorizedOwnerRecovery,
+}

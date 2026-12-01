@@ -164,6 +164,50 @@ describe('UpdateMerger :', function () {
       )
     })
 
+    it('forwards dispatch authority for existing text documents only', async function (ctx) {
+      const authorizeWrite = sinon.stub().resolves()
+      const expected = {
+        docId: ctx.doc._id.toString(),
+        version: 0,
+        authorizeWrite,
+      }
+      const args = [
+        ctx.userId,
+        ctx.projectId,
+        ctx.docPath,
+        ctx.fsPath,
+        'github',
+        expected,
+      ]
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: false,
+        encoding: 'utf-8',
+      })
+      await ctx.UpdateMerger.promises._mergeUpdate(...args)
+      expect(
+        ctx.EditorController.promises.upsertDocWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        ctx.docPath,
+        ctx.docLines,
+        'github',
+        ctx.userId,
+        expected
+      )
+      expect(authorizeWrite).not.to.have.been.called
+
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: true,
+        encoding: null,
+      })
+      await assert.rejects(
+        ctx.UpdateMerger.promises._mergeUpdate(...args),
+        /existing editable documents/
+      )
+      expect(ctx.EditorController.promises.upsertFileWithPath).not.to.have.been
+        .called
+    })
+
     it('returns the hash of normalized editable bytes for the GitHub comparison', async function (ctx) {
       ctx.fsPromises.readFile.withArgs(ctx.fsPath).resolves('café\r\nnext\r')
       ctx.FileTypeManager.promises.getType.resolves({

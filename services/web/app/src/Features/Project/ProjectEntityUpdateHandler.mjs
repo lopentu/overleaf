@@ -691,7 +691,10 @@ const upsertDoc = wrapWithLock(
         docLines,
         source,
         trackChanges,
-        ...(expectedDocument ? [expectedDocument.version] : [])
+        ...(expectedDocument ? [expectedDocument.version] : []),
+        ...(expectedDocument?.authorizeWrite !== undefined
+          ? [expectedDocument.authorizeWrite]
+          : [])
       )
       logger.debug(
         { projectId, docId: existingDoc._id },

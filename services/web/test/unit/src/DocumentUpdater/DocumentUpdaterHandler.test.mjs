@@ -347,6 +347,39 @@ describe('DocumentUpdaterHandler', function () {
       expect(ctx.docUpdaterMock.isDone()).to.be.true
     })
 
+    it('checks current write authority at the conditional dispatch boundary', async function (ctx) {
+      const endpoint = `/project/${ctx.project_id}/doc/${ctx.doc_id}/set-if-version`
+      const scope = ctx.docUpdaterMock.post(endpoint).reply(204)
+      const authorize = sinon.stub().callsFake(async requestTimeout => {
+        expect(requestTimeout).to.equal(30_000)
+        expect(scope.isDone()).to.be.false
+      })
+      const args = [
+        ctx.project_id,
+        ctx.doc_id,
+        ctx.user_id,
+        ctx.lines,
+        'github',
+        false,
+      ]
+      await ctx.handler.promises.setDocument(...args, 0, authorize)
+      expect(scope.isDone()).to.be.true
+      expect(authorize).to.have.been.calledOnce
+
+      const blocked = ctx.docUpdaterMock.post(endpoint).reply(204)
+      authorize.rejects(new Error('synthetic permission revoked'))
+      await assert.rejects(
+        ctx.handler.promises.setDocument(...args, 0, authorize),
+        /permission revoked/
+      )
+      await assert.rejects(
+        ctx.handler.promises.setDocument(...args, undefined, authorize),
+        /captured document version/
+      )
+      expect(authorize).to.have.been.calledTwice
+      expect(blocked.isDone()).to.be.false
+    })
+
     it('fails closed when an older document updater lacks the guarded endpoint', async function (ctx) {
       ctx.docUpdaterMock
         .post(`/project/${ctx.project_id}/doc/${ctx.doc_id}/set-if-version`)
@@ -689,40 +722,6 @@ describe('DocumentUpdaterHandler', function () {
           ctx.user_id,
           ctx.change_contributors,
           undefined
-        )
-      })
-    })
-
-    describe('when there are no change contributors', function () {
-      beforeEach(async function (ctx) {
-        ctx.docUpdaterMock
-          .post(`/project/${ctx.project_id}/doc/${ctx.doc_id}/change/accept`)
-          .reply(200, { changeContributors: [] })
-        await ctx.handler.promises.acceptChanges(
-          ctx.project_id,
-          ctx.doc_id,
-          [ctx.change_id],
-          ctx.user_id
-        )
-      })
-    })
-
-    describe('when there are duplicate change contributors', function () {
-      beforeEach(async function (ctx) {
-        ctx.docUpdaterMock
-          .post(`/project/${ctx.project_id}/doc/${ctx.doc_id}/change/accept`)
-          .reply(200, {
-            changeContributors: [
-              'mock-user-id-1',
-              'mock-user-id-1',
-              'mock-user-id-2',
-            ],
-          })
-        await ctx.handler.promises.acceptChanges(
-          ctx.project_id,
-          ctx.doc_id,
-          [ctx.change_id],
-          ctx.user_id
         )
       })
     })

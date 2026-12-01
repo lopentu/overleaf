@@ -835,6 +835,15 @@ describe('ProjectDeleter', function () {
       )
     })
 
+    it('changes the ownership revision when restoring the same project ID', async function (ctx) {
+      ctx.project.ownershipRevision = 'previous-protected-boundary'
+      await ctx.ProjectDeleter.promises.undeleteProject(ctx.project._id)
+      const [restored] = ctx.db.projects.insertOne.firstCall.args
+      expect(restored.ownershipRevision)
+        .to.be.a('string')
+        .and.not.equal(ctx.project.ownershipRevision)
+    })
+
     it('should clear the archive bit', async function (ctx) {
       ctx.project.archived = true
       await ctx.ProjectDeleter.promises.undeleteProject(ctx.project._id)

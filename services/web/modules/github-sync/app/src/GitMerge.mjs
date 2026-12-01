@@ -9,8 +9,19 @@ import Settings from '@overleaf/settings'
 import OError from '@overleaf/o-error'
 import SyncStateManager from './SyncStateManager.mjs'
 import api from './GitHubApiClient.mjs'
+import {
+  planGitExportChanges,
+  requireDelegatedPaths,
+} from './GitHubExportPlan.mjs'
 import HistoryManager from './HistoryManager.mjs'
-import { GitConflictError, GitNotLinkedError } from './GitSyncErrors.mjs'
+import {
+  GitConflictError,
+  GitNotLinkedError,
+  GitHubPersonalMergePendingError,
+  PermissionDeniedError,
+  requireNoPendingPull,
+  requireNoPersonalMerge,
+} from './GitSyncErrors.mjs'
 import TokenManager from './TokenManager.mjs'
 import LockManager from '../../../../app/src/infrastructure/LockManager.mjs'
 import ProjectEntityHandler from '../../../../app/src/Features/Project/ProjectEntityHandler.mjs'
@@ -25,30 +36,127 @@ const SyncLockManager = LockManager.withTimeout(300) // 5 min
  * @param {string} projectId
  * @param {string} message
  * @param {boolean} [claimConflictIsResolved]
+ * @param {import('./GitHubDelegatedSync.mjs').CredentialRunner} [runWithDelegatedCredential]
  */
 export async function doGitMerge(
   userId,
   projectId,
   message,
+  claimConflictIsResolved,
+  runWithDelegatedCredential
+) {
+  if (runWithDelegatedCredential)
+    return runWithDelegatedCredential((token, scope) =>
+      doGitMergeWithoutLock(
+        userId,
+        projectId.toLowerCase(),
+        message,
+        claimConflictIsResolved,
+        { token, scope }
+      )
+    )
+  return await SyncLockManager.promises.runWithLock(
+    'gitSync',
+    projectId.toLowerCase(),
+    () => doPersonalMerge(userId, projectId, message, claimConflictIsResolved)
+  )
+}
+
+async function doPersonalMerge(
+  userId,
+  projectId,
+  message,
   claimConflictIsResolved
 ) {
-  return await SyncLockManager.promises.runWithLock('gitSync', projectId, () =>
-    doGitMergeWithoutLock(userId, projectId, message, claimConflictIsResolved)
+  if (Settings.githubSync?.projectDelegationWritesEnabled !== true)
+    return doGitMergeWithoutLock(
+      userId,
+      projectId,
+      message,
+      claimConflictIsResolved
+    )
+
+  const link = await SyncStateManager.getProjectState(projectId)
+  if (!link) throw new GitNotLinkedError(projectId)
+  requireNoPendingPull(link)
+  requireNoPersonalMerge(link)
+  const attemptId = randomUUID()
+  if (
+    !(await SyncStateManager.claimPersonalMerge(projectId, link._id, attemptId))
   )
+    throw new GitHubPersonalMergePendingError()
+  let result
+  try {
+    result = await doGitMergeWithoutLock(
+      userId,
+      projectId,
+      message,
+      claimConflictIsResolved,
+      undefined,
+      attemptId
+    )
+  } catch (error) {
+    await SyncStateManager.releasePersonalMerge(
+      projectId,
+      link._id,
+      attemptId
+    ).catch(() => false)
+    throw error
+  }
+  if (
+    !(await SyncStateManager.releasePersonalMerge(
+      projectId,
+      link._id,
+      attemptId
+    ))
+  )
+    throw new GitHubPersonalMergePendingError()
+  return result
 }
 
 async function doGitMergeWithoutLock(
   userId,
   projectId,
   message,
-  claimConflictIsResolved
+  claimConflictIsResolved,
+  delegated,
+  personalMergeId
 ) {
   const storedState = await SyncStateManager.getProjectState(projectId)
   if (!storedState) throw new GitNotLinkedError(projectId)
+  requireNoPendingPull(storedState)
+  requireNoPersonalMerge(storedState, personalMergeId)
+  if (
+    !delegated &&
+    storedState.delegationRevision &&
+    storedState.repoId &&
+    storedState.defaultBranchName &&
+    (
+      await SyncStateManager.getRefUpdateLedger(
+        storedState.repoId,
+        `refs/heads/${storedState.defaultBranchName}`
+      )
+    )?.pending
+  )
+    throw new OError('GitHub ref requires settlement', {
+      status: 409,
+      githubDelegationProblem: 'ref-pending',
+    })
   // The stored ID is a Mongo ObjectId. The editor and updater use string IDs.
   const projectSyncState = { ...storedState, projectId }
   const { repoFullName, defaultBranchName, mergeStatus, unmergedBranchName } =
     projectSyncState
+
+  if (
+    delegated &&
+    (storedState.repoId !== delegated.scope.repoId ||
+      repoFullName !== delegated.scope.repoFullName ||
+      defaultBranchName !== delegated.scope.defaultBranchName)
+  ) {
+    throw new PermissionDeniedError('GitHub repository link changed', {
+      status: 409,
+    })
+  }
 
   // do nothing if conflict is not yet resolved and 'Sync' button is pushed
   // do nothing if conflict is already resolved and 'I have manually merged' button is pushed
@@ -58,7 +166,8 @@ async function doGitMergeWithoutLock(
   )
     return { mergeStatus, repoFullName, unmergedBranchName }
 
-  const token = await TokenManager.getUserToken(userId)
+  const token = delegated?.token ?? (await TokenManager.getUserToken(userId))
+  const checkOutgoingPaths = delegated ? requireDelegatedPaths : undefined
 
   // Finishing a retirement can change the history version used to plan import.
   await ProjectEntityUpdateHandler.promises.resumeActiveDocumentRetirement(
@@ -83,7 +192,8 @@ async function doGitMergeWithoutLock(
         projectSyncState,
         currentVersion,
         defaultBranchHead,
-        message
+        message,
+        checkOutgoingPaths
       )
       break
 
@@ -93,7 +203,8 @@ async function doGitMergeWithoutLock(
         userId,
         projectSyncState,
         currentVersion,
-        defaultBranchHead
+        defaultBranchHead,
+        checkOutgoingPaths
       )
       break
 
@@ -104,7 +215,8 @@ async function doGitMergeWithoutLock(
         projectSyncState,
         currentVersion,
         defaultBranchHead,
-        message
+        message,
+        checkOutgoingPaths
       )
       break
 
@@ -127,7 +239,8 @@ async function resolveCleanSyncState(
   projectSyncState,
   currentVersion,
   defaultBranchHead,
-  message
+  message,
+  checkOutgoingPaths
 ) {
   const { projectId, repoFullName, defaultBranchName } = projectSyncState
 
@@ -163,6 +276,7 @@ async function resolveCleanSyncState(
     currentVersion,
     message,
     baseCommit: projectSyncState.lastSyncCommit,
+    checkOutgoingPaths,
   })
 
   if (!olBranchHead) {
@@ -270,7 +384,8 @@ async function resolveConflictSyncState(
   userId,
   projectSyncState,
   currentVersion,
-  defaultBranchHead
+  defaultBranchHead,
+  checkOutgoingPaths
 ) {
   const {
     projectId,
@@ -332,6 +447,7 @@ async function resolveConflictSyncState(
     currentVersion,
     message: '[Updates in Overleaf during conflict resolution]',
     baseCommit: prevOlBranchHead,
+    checkOutgoingPaths,
   })
 
   // Are there really were changes? (e.g.: file created, then removedi: no changes)
@@ -407,7 +523,8 @@ async function resolveDetachedSyncState(
   projectSyncState,
   currentVersion,
   defaultBranchHead,
-  message
+  message,
+  checkOutgoingPaths
 ) {
   const { projectId, repoFullName, defaultBranchName } = projectSyncState
 
@@ -460,6 +577,7 @@ async function resolveDetachedSyncState(
     baseSnapshot,
     localSnapshot,
     remoteBlobMap,
+    checkOutgoingPaths,
   })
 
   // were any changes introduced in GH?
@@ -831,9 +949,14 @@ function gitHubDocumentOperationId(source, action, path, target, blobHash) {
 /**
  * @param {string} projectId
  * @param {string[]} affectedPaths
+ * @param {{includeContentHash?: boolean}} [options]
  */
-async function captureImportTargets(projectId, affectedPaths) {
-  /** @type {Map<string, NonNullable<import('../../../../app/src/Features/ThirdPartyDataStore/UpdateMerger.mjs').ExpectedEntity>>} */
+export async function captureImportTargets(
+  projectId,
+  affectedPaths,
+  { includeContentHash = false } = {}
+) {
+  /** @type {Map<string, NonNullable<import('../../../../app/src/Features/ThirdPartyDataStore/UpdateMerger.mjs').ExpectedEntity> & {contentHash?: string}>} */
   const targets = new Map()
   if (affectedPaths.length === 0) return targets
 
@@ -854,18 +977,34 @@ async function captureImportTargets(projectId, affectedPaths) {
           const docId = doc._id.toString()
           // Fetch the current version with no operation history. The final project
           // flush below checks for edits already present in any captured version.
-          const { version } = await DocumentUpdaterHandler.promises.getDocument(
-            projectId,
-            docId,
-            -1
-          )
+          const { version, lines } =
+            await DocumentUpdaterHandler.promises.getDocument(
+              projectId,
+              docId,
+              -1
+            )
           if (!Number.isSafeInteger(version) || version < 0) {
             throw new OError(
               'Could not capture the editable document version',
               { status: 502 }
             )
           }
-          targets.set(path, { docId, version })
+          if (
+            includeContentHash &&
+            (!Array.isArray(lines) ||
+              lines.some(line => typeof line !== 'string'))
+          ) {
+            throw new OError('Could not verify the editable document bytes', {
+              status: 502,
+            })
+          }
+          targets.set(path, {
+            docId,
+            version,
+            ...(includeContentHash
+              ? { contentHash: blobHashFromString(lines.join('\n')) }
+              : {}),
+          })
         })
       )
   )
@@ -896,6 +1035,7 @@ async function buildDetachedSyncPlan({
   baseSnapshot,
   localSnapshot,
   remoteBlobMap,
+  checkOutgoingPaths,
 }) {
   const cleanLocalEntries = []
   const conflictRemoteEntries = []
@@ -910,6 +1050,17 @@ async function buildDetachedSyncPlan({
     ...Object.keys(localSnapshot || {}),
     ...Object.keys(remoteBlobMap || {}),
   ])
+
+  if (checkOutgoingPaths) {
+    const changed = [...allPaths].filter(path => {
+      const localHash = getEntryHash(localSnapshot[path])
+      return (
+        localHash !== getEntryHash(baseSnapshot[path]) &&
+        localHash !== (remoteBlobMap[path] || null)
+      )
+    })
+    checkOutgoingPaths(changed)
+  }
 
   for (const path of allPaths) {
     const baseHash = getEntryHash(baseSnapshot[path])
@@ -1020,43 +1171,21 @@ async function exportChangesToGit({
   currentVersion,
   message,
   baseCommit,
+  checkOutgoingPaths,
 }) {
-  const diff = await HistoryManager.getProjectFileTreeDiff(
+  const { upsertPaths, deletePaths, readBlob } = await planGitExportChanges(
     projectId,
     lastSyncVersion,
     currentVersion
   )
-
-  const changed = new Set()
-  for (const item of diff) {
-    if (['added', 'edited', 'removed', 'renamed'].includes(item.operation)) {
-      changed.add(item.pathname)
-      if (item.operation === 'renamed') changed.add(item.newPathname)
-    }
-  }
-  if (changed.size === 0) return null
-
-  const [base, current] = await Promise.all([
-    HistoryManager.getPathsAtVersion(projectId, lastSyncVersion),
-    HistoryManager.getPathsAtVersion(projectId, currentVersion),
-  ])
-  const basePaths = new Set(base.paths)
-  const currentPaths = new Set(current.paths)
-  const upsertPaths = [...changed].filter(path => currentPaths.has(path))
-  const deletePaths = [...changed].filter(
-    path => basePaths.has(path) && !currentPaths.has(path)
-  )
   if (deletePaths.length === 0 && upsertPaths.length === 0) return null
+  checkOutgoingPaths?.([...upsertPaths, ...deletePaths])
 
   const limit = pLimit(api.maxConcurrency)
   const upsertEntries = await Promise.all(
     upsertPaths.map(path =>
       limit(async () => {
-        const buffer = await HistoryManager.getProjectFileBuffer(
-          projectId,
-          currentVersion,
-          path
-        )
+        const buffer = await readBlob(path)
         const sha = await api.uploadBlob(token, repoFullName, buffer)
         return { path, sha }
       })
@@ -1087,7 +1216,7 @@ async function getGitBlobMap(token, repoFullName, commit) {
   return Object.fromEntries(blobEntries.map(({ path, sha }) => [path, sha]))
 }
 
-function getEntryHash(entry) {
+export function getEntryHash(entry) {
   if (!entry?.data) return null
   const { hash, content } = entry.data
   return (
@@ -1095,7 +1224,7 @@ function getEntryHash(entry) {
   )
 }
 
-function validateFileName(name) {
+export function validateFileName(name) {
   if (typeof name !== 'string' || name.length === 0 || name.includes('\0'))
     return { name }
 

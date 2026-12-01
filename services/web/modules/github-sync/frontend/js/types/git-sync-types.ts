@@ -1,5 +1,5 @@
 export type GitSyncModalStatus =
-    'loading'
+  | 'loading'
   | 'need-export'
   | 'cannot-export'
   | 'need-auth'
@@ -10,10 +10,44 @@ export type GitSyncModalStatus =
   | 'run-merge'
   | 'run-merge-resolved'
   | 'show-conflict'
+  | 'manage-delegation'
+  | 'bind-repository'
+  | 'delegated-unavailable'
+  | 'personal-unavailable'
+
+export type GitSyncSelection =
+  | { mode: 'personal' }
+  | { mode: 'delegated'; revision: string }
+
+export type GitSyncLegacyBindingSelection = {
+  linkId: string
+  expectedRevision: string | null
+  repoFullName: string
+  defaultBranchName: string
+  lastSyncCommit: string
+}
+
+export type GitSyncDelegationSettings = {
+  revision: string | null
+  editorIds: string[]
+  legacyBinding?: GitSyncLegacyBindingSelection
+}
+
+export type GitSyncCapability = {
+  personal: 'ready' | 'connect' | 'no-permission' | 'unchecked'
+  delegated: { revision: string; cleanWrites?: true } | null
+  manage: GitSyncDelegationSettings | null
+}
 
 export type ProjectSyncState = {
-  mergeStatus: 'clean' | 'conflict' | 'diverged' | 'need-export' | 'need-permission'
+  mergeStatus:
+    | 'clean'
+    | 'conflict'
+    | 'diverged'
+    | 'need-export'
+    | 'need-permission'
   repoFullName: string
   unmergedBranchName: string | null
   ownerEmail?: string
+  capability?: GitSyncCapability
 }

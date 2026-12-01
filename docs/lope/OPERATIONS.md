@@ -43,6 +43,38 @@ refresh token must connect GitHub again from account settings.
 Verify a real provider-issued refresh grant and an actual rotation in the
 private staging environment before relying on this behavior in production.
 
+### GitHub App project access
+
+Project access is opt-in. To stage project access, set
+`GITHUB_SYNC_PROJECT_DELEGATION_ENABLED=true` and put the numeric GitHub App
+ID in `GITHUB_SYNC_DELEGATION_APP_ID`. Mount the App’s PEM key read-only at
+`/run/secrets/overleaf-github-app-private-key` in Web. The mount must be a
+regular root-owned file with owner-only or owner-and-group read access.
+Give the Web process read access through its group. Keep the PEM out of the
+image, configuration environment, and database.
+
+Use a lab-controlled App installed on selected repositories with Contents
+read/write and Metadata read permissions. Personal OAuth keeps its own
+credentials. An invalid or unavailable App key leaves project access
+disabled while personal sync remains available. Register production consent
+only after the private acceptance in the release checklist.
+
+The private write gate is separate. Set
+`GITHUB_SYNC_DELEGATED_WRITES_ENABLED=true` only in the isolated acceptance
+environment after all Web workers serve the same release and earlier personal
+sync operations have drained. With this gate, explicit delegated sync accepts
+clean fast-forwards in one direction. Mixed changes and manual conflict
+resolution require review. The project recovery endpoint uses the logged-in
+owner and exact attempt ID. The owner can list attempts with GET and submit
+a named attempt with CSRF-protected POST at
+`/project/:project_id/github-sync/delegation/recovery`.
+
+When a personal sync is interrupted and leaves its durable claim, review the
+original operation and its Overleaf and GitHub outcomes. An operator may
+release only the exact claim after verifying that the original Web worker can
+no longer make changes and documenting the verified checkpoints. An expired
+Redis lock alone does not establish either condition.
+
 ## Recovery and rollback
 
 The serving image's fresh pre-upgrade cold state and portable image recovery

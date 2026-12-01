@@ -1,4 +1,8 @@
 import { parseTokenResponse } from './GitHubOAuthGrant.mjs'
+import {
+  repositoryMetadata,
+  repositoryRoute,
+} from './GitHubAppInstallationClient.mjs'
 import { withProviderHttpsAgent } from '../../../../app/src/Features/Integrations/ProviderHttpsAgent.mjs'
 import logger from '@overleaf/logger'
 import Settings from '@overleaf/settings'
@@ -29,6 +33,7 @@ const MAX_PER_PAGE = 100 // GitHub REST API limit
 
 const REQUEST_TIMEOUT_MS = 60 * 1000
 const REQUEST_LONG_TIMEOUT_MS = 600 * 1000
+const EXACT_REPOSITORY_READ_TIMEOUT_MS = 10 * 1000
 
 const configuredConcurrency = Number(process.env.GITHUB_API_MAX_CONCURRENCY)
 const maxConcurrency =
@@ -356,6 +361,108 @@ function getPushPermission(token, repoFullName) {
   ).then(repo => repo.permissions?.push === true)
 }
 
+/**
+ * Read the repository identity through the user's existing personal grant.
+ * The post-download check also proves the linked branch still points to the
+ * commit used for the immutable archive request.
+ * @param {string} token
+ * @param {string} repoFullName
+ * @param {string} defaultBranchName
+ * @param {string} [expectedHead]
+ * @returns {Promise<{id: number, canPush: boolean} | null>}
+ */
+async function readRepositoryIdentity(
+  token,
+  repoFullName,
+  defaultBranchName,
+  expectedHead
+) {
+  if (
+    typeof repoFullName !== 'string' ||
+    typeof defaultBranchName !== 'string' ||
+    !defaultBranchName
+  )
+    return null
+  const route = repositoryRoute(repoFullName)
+  if (!route) return null
+  if (expectedHead !== undefined) {
+    if (!isGitObjectId(expectedHead)) return null
+    const head = await getBranchHead(token, route.path, defaultBranchName, {
+      delegatedPreview: true,
+    })
+    if (head !== expectedHead) return null
+  }
+  const payload = await fetchGitHubJson(
+    `${GITHUB_API_BASE}/repos/${route.path}`,
+    {
+      headers: buildHeaders(token),
+      redirect: 'error',
+      size: 64 * 1024,
+      signal: AbortSignal.timeout(EXACT_REPOSITORY_READ_TIMEOUT_MS),
+    },
+    'readRepositoryIdentity'
+  )
+  const metadata = repositoryMetadata.safeParse(payload)
+  if (
+    !metadata.success ||
+    repositoryRoute(metadata.data.full_name)?.path !== route.path ||
+    metadata.data.default_branch !== defaultBranchName
+  )
+    return null
+  return { id: metadata.data.id, canPush: payload.permissions?.push === true }
+}
+
+/**
+ * @param {string} token
+ * @param {string} repoFullName
+ * @param {string} defaultBranchName
+ * @param {string} [expectedHead]
+ */
+async function getRepositoryImportId(
+  token,
+  repoFullName,
+  defaultBranchName,
+  expectedHead
+) {
+  const identity = await readRepositoryIdentity(
+    token,
+    repoFullName,
+    defaultBranchName,
+    expectedHead
+  )
+  return identity?.id ?? null
+}
+
+/**
+ * Bind the explicitly selected current repository, never reconstruct history.
+ * @param {string} token
+ * @param {string} repoFullName
+ * @param {string} defaultBranchName
+ * @param {string} lastSyncCommit
+ * @returns {Promise<number | null>}
+ */
+async function verifyLegacyRepositoryBinding(
+  token,
+  repoFullName,
+  defaultBranchName,
+  lastSyncCommit
+) {
+  if (!isGitObjectId(lastSyncCommit)) return null
+  const before = await readRepositoryIdentity(
+    token,
+    repoFullName,
+    defaultBranchName
+  )
+  if (!before?.canPush) return null
+  const after = await readRepositoryIdentity(
+    token,
+    repoFullName,
+    defaultBranchName,
+    lastSyncCommit
+  )
+  return after?.canPush && before.id === after.id ? after.id : null
+}
+
 // repos
 /**
  * @param {string} token
@@ -535,18 +642,36 @@ function listBlobsAtCommit(token, repoFullName, commit) {
   })
 }
 
+/** @param {unknown} value */
+function isGitObjectId(value) {
+  return (
+    typeof value === 'string' && /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(value)
+  )
+}
+
 async function listNewCommitsWithStatus(
   token,
   fullName,
   branchName,
-  fromCommit
+  fromCommit,
+  { delegatedPreview = false } = {}
 ) {
+  if (delegatedPreview && !isGitObjectId(fromCommit)) {
+    throw new ProviderRequestError('Invalid GitHub preview baseline', {
+      status: 409,
+    })
+  }
   const url = `${GITHUB_API_BASE}/repos/${fullName}/compare/${fromCommit}...${encodeURIComponent(branchName)}`
   const data = await fetchGitHubJson(
     url,
     {
       headers: buildHeaders(token),
-      signal: AbortSignal.timeout(REQUEST_LONG_TIMEOUT_MS),
+      ...(delegatedPreview && { redirect: 'error' }),
+      signal: AbortSignal.timeout(
+        delegatedPreview
+          ? EXACT_REPOSITORY_READ_TIMEOUT_MS
+          : REQUEST_LONG_TIMEOUT_MS
+      ),
     },
     'listNewCommitsWithStatus'
   )
@@ -565,15 +690,30 @@ async function listNewCommitsWithStatus(
 }
 
 // branches
-function getBranchHead(token, repoFullName, branchName) {
+function getBranchHead(
+  token,
+  repoFullName,
+  branchName,
+  { delegatedPreview = false } = {}
+) {
   return fetchGitHubJson(
     `${GITHUB_API_BASE}/repos/${repoFullName}/git/ref/heads/${encodeURIComponent(branchName)}`,
     {
       headers: buildHeaders(token),
-      signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+      ...(delegatedPreview && { redirect: 'error' }),
+      signal: AbortSignal.timeout(
+        delegatedPreview ? EXACT_REPOSITORY_READ_TIMEOUT_MS : REQUEST_TIMEOUT_MS
+      ),
     },
     'getBranchHead'
-  ).then(r => r.object.sha)
+  ).then(ref => {
+    if (delegatedPreview && !isGitObjectId(ref?.object?.sha)) {
+      throw new ProviderRequestError('Invalid GitHub branch reference', {
+        status: 502,
+      })
+    }
+    return ref.object.sha
+  })
 }
 
 function createBranch(token, repoFullName, branchName, sha) {
@@ -713,6 +853,8 @@ export default {
   getUser,
   getUserAndOrgs,
   getPushPermission,
+  getRepositoryImportId,
+  verifyLegacyRepositoryBinding,
   createRepo,
   listUserRepos,
   uploadBlob,

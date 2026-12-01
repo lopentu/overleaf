@@ -1,6 +1,7 @@
 import { expressify } from '@overleaf/promise-utils'
 import logger from '@overleaf/logger'
 import OError from '@overleaf/o-error'
+import Settings from '@overleaf/settings'
 import HttpErrorHandler from '../../../../app/src/Features/Errors/HttpErrorHandler.mjs'
 import SessionManager from '../../../../app/src/Features/Authentication/SessionManager.mjs'
 import Csrf from '../../../../app/src/infrastructure/Csrf.mjs'
@@ -12,7 +13,77 @@ import {
   InvalidTokenError,
   AlreadyExistsError,
   GitHubExportIncompleteError,
+  GitHubPersonalMergePendingError,
+  GitHubPullPendingError,
 } from './GitSyncErrors.mjs'
+
+const recoveryProblems = {
+  'attempt-changed':
+    'The recovery attempt changed. Refresh the recovery status and select the current attempt.',
+  'verification-missing':
+    'The pull stopped before full verification. The project owner must review the interrupted changes.',
+  'checkpoint-changed':
+    'The saved sync checkpoint changed. Refresh sync status before retrying.',
+  'proof-mismatch':
+    'The current project or GitHub checkpoint differs from the recorded attempt. Review both sides before retrying.',
+  'checkpoint-unconfirmed':
+    'Recovery could not confirm the checkpoint. Refresh recovery status before taking another action.',
+  'mixed-changes':
+    'Both the project and GitHub changed. Review both sides before syncing.',
+  'manual-conflict': 'Resolve this conflict in the personal GitHub workflow.',
+  'pull-pending':
+    'An interrupted pull needs project-owner recovery before another sync can run.',
+  'ref-pending':
+    'An interrupted push needs project-owner recovery before another sync can run.',
+  'personal-sync-pending':
+    'A personal GitHub sync is running or interrupted. Review its status before another sync.',
+  'empty-diff': 'The saved project version has no file changes to publish.',
+}
+
+function problemResponse(res, code) {
+  const known = Object.hasOwn(recoveryProblems, code)
+    ? code
+    : 'checkpoint-changed'
+  return res.status(409).json({ code: known, message: recoveryProblems[known] })
+}
+
+async function delegationContext(mode, revision) {
+  if (Settings.githubSync?.projectDelegationEnabled !== true) {
+    if ((mode === undefined || mode === 'personal') && revision === undefined)
+      return null
+    throw new OError('GitHub project delegation is unavailable', {
+      status: 404,
+    })
+  }
+  const { default: service } = await import('./GitHubDelegatedSync.mjs')
+  return { service, selection: service.parseSelection(mode, revision) }
+}
+
+function delegationErrorResponse(err, res, projectId, action) {
+  const info = OError.getFullInfo(err)
+  const status = info?.status || 500
+  logger.warn(
+    { projectId, status, action },
+    'GitHub project delegation request failed'
+  )
+  if (status === 409) {
+    const code =
+      err instanceof GitHubPullPendingError
+        ? 'pull-pending'
+        : err instanceof GitHubPersonalMergePendingError
+          ? 'personal-sync-pending'
+          : info.githubDelegationProblem
+    if (
+      action === 'sync' ||
+      action === 'recover' ||
+      (action === 'preview' && Object.hasOwn(recoveryProblems, code))
+    )
+      return problemResponse(res, code)
+  }
+  return res
+    .status(status)
+    .json({ message: 'GitHub project delegation request failed' })
+}
 
 async function getConnectionStatus(req, res) {
   const userId = SessionManager.getLoggedInUserId(req.session)
@@ -34,9 +105,20 @@ async function getProjectState(req, res) {
   const userId = SessionManager.getLoggedInUserId(req.session)
 
   try {
-    const pss = await GitHubSyncHandler.getProjectState(userId, projectId)
+    const context = await delegationContext(
+      req.query?.mode,
+      req.query?.revision
+    )
+    const pss = context
+      ? await context.service.state(projectId, userId, context.selection)
+      : await GitHubSyncHandler.getProjectState(userId, projectId)
     return res.json(pss)
   } catch (err) {
+    if (
+      Settings.githubSync?.projectDelegationEnabled === true ||
+      req.query?.mode === 'delegated'
+    )
+      return delegationErrorResponse(err, res, projectId, 'state')
     const info = OError.getFullInfo(err)
     const errStatus = info?.status || 500
     logger.error(OError.getFullStack(err))
@@ -72,12 +154,27 @@ async function getMergeOverview(req, res) {
   const { project_id: projectId } = req.params
   const userId = SessionManager.getLoggedInUserId(req.session)
   try {
-    const commitsAndStatus = await GitHubSyncHandler.getMergeOverview(
-      userId,
-      projectId
+    const context = await delegationContext(
+      req.query?.mode,
+      req.query?.revision
     )
+    const commitsAndStatus =
+      context?.selection.mode === 'delegated'
+        ? await context.service.readCredentialRunner(
+            projectId,
+            userId,
+            context.selection
+          )((token, scope) =>
+            GitHubSyncHandler.getMergeOverview(userId, projectId, {
+              token,
+              scope,
+            })
+          )
+        : await GitHubSyncHandler.getMergeOverview(userId, projectId)
     res.json(commitsAndStatus)
   } catch (err) {
+    if (req.query?.mode === 'delegated')
+      return delegationErrorResponse(err, res, projectId, 'preview')
     const info = OError.getFullInfo(err)
     const errStatus = info?.status || 500
     logger.error(OError.getFullStack(err))
@@ -219,8 +316,20 @@ async function gitMerge(req, res) {
   try {
     const userId = SessionManager.getLoggedInUserId(req.session)
     const commitMessage = req.body?.message || 'Updates from Overleaf'
-    const claimConflictIsResolved = req.body.claimConflictIsResolved
+    const claimConflictIsResolved = req.body?.claimConflictIsResolved
+    const context = await delegationContext(req.body?.mode, req.body?.revision)
 
+    if (context?.selection.mode === 'delegated') {
+      return res.json(
+        await context.service.syncClean(
+          projectId,
+          userId,
+          context.selection,
+          commitMessage,
+          claimConflictIsResolved
+        )
+      )
+    }
     const mergeResult = await doGitMerge(
       userId,
       projectId,
@@ -230,11 +339,52 @@ async function gitMerge(req, res) {
 
     res.json(mergeResult)
   } catch (err) {
+    if (req.body?.mode === 'delegated')
+      return delegationErrorResponse(err, res, projectId, 'sync')
     const info = OError.getFullInfo(err)
     const errStatus = info?.status || 500
     logger.error(OError.getFullStack(err))
     logger.error({ info, projectId }, 'Error syncing project to GitHub')
     return res.status(errStatus).json({ message: err.message })
+  }
+}
+
+async function delegationRecovery(req, res, read) {
+  const { project_id: projectId } = req.params
+  const ownerId = SessionManager.getLoggedInUserId(req.session)
+  try {
+    if (
+      Settings.githubSync?.projectDelegationEnabled !== true ||
+      Settings.githubSync?.projectDelegationWritesEnabled !== true
+    )
+      return res.sendStatus(404)
+    const { default: service } = await import('./GitHubDelegatedSync.mjs')
+    if (read) return res.json(await service.recoveryState(projectId, ownerId))
+    const result = await service.recover(projectId, ownerId, req.body)
+    if (result.outcome === 'unresolved')
+      return problemResponse(res, result.reason)
+    return res.json(result)
+  } catch (error) {
+    return delegationErrorResponse(error, res, projectId, 'recover')
+  }
+}
+
+/** @param {'enable' | 'revoke' | 'bindLegacyRepository'} update */
+async function updateDelegation(req, res, update) {
+  const { project_id: projectId } = req.params
+  const ownerId = SessionManager.getLoggedInUserId(req.session)
+  try {
+    if (Settings.githubSync?.projectDelegationEnabled !== true)
+      return res.sendStatus(404)
+    const { default: service } = await import('./GitHubDelegatedSync.mjs')
+    const result = await service[update](projectId, ownerId, req.body)
+    return res.json(
+      update === 'bindLegacyRepository'
+        ? { repoId: result }
+        : { revision: result }
+    )
+  } catch (err) {
+    return delegationErrorResponse(err, res, projectId, update)
   }
 }
 
@@ -266,5 +416,20 @@ export default {
   exportProject: expressify(exportProject),
   getMergeOverview: expressify(getMergeOverview),
   gitMerge: expressify(gitMerge),
+  getDelegationRecovery: expressify((req, res) =>
+    delegationRecovery(req, res, true)
+  ),
+  recoverDelegation: expressify((req, res) =>
+    delegationRecovery(req, res, false)
+  ),
+  bindLegacyRepository: expressify((req, res) =>
+    updateDelegation(req, res, 'bindLegacyRepository')
+  ),
+  enableDelegation: expressify((req, res) =>
+    updateDelegation(req, res, 'enable')
+  ),
+  revokeDelegation: expressify((req, res) =>
+    updateDelegation(req, res, 'revoke')
+  ),
   unlinkRepo: expressify(unlinkRepo),
 }

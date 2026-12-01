@@ -1,16 +1,21 @@
-import { useEffect } from 'react'
+import { useEffect, useRef } from 'react'
 import { useTranslation } from 'react-i18next'
 import { debugConsole } from '@/utils/debugging'
-import { postJSON } from '@/infrastructure/fetch-json'
+import { FetchError, postJSON } from '@/infrastructure/fetch-json'
 import useAsync from '@/shared/hooks/use-async'
-import clientId from '@/utils/client-id'
-import {
-  OLModalBody,
-  OLModalFooter,
-} from '@/shared/components/ol/ol-modal'
+import useIsMounted from '@/shared/hooks/use-is-mounted'
+import { OLModalBody, OLModalFooter } from '@/shared/components/ol/ol-modal'
 import OLButton from '@/shared/components/ol/ol-button'
 import Notification from '@/shared/components/notification'
-import { GitSyncModalStatus, ProjectSyncState } from '../../types/git-sync-types'
+import {
+  GitSyncModalStatus,
+  GitSyncSelection,
+  ProjectSyncState,
+} from '../../types/git-sync-types'
+import {
+  delegatedSyncProblem,
+  isGitSyncAccessError,
+} from '../../utils/git-sync-credential'
 
 import { useReferencesContext } from '@/features/ide-react/context/references-context'
 
@@ -22,6 +27,8 @@ type GitSyncMergeModalProps = {
   commitMessage: string
   setCommitMessage: (message: string) => void
   projectId: string
+  credential?: GitSyncSelection
+  canSyncDelegated?: boolean
 }
 
 const GitSyncMergeModal = ({
@@ -31,60 +38,92 @@ const GitSyncMergeModal = ({
   setProjectSyncState,
   commitMessage,
   setCommitMessage,
-  projectId
+  projectId,
+  credential,
+  canSyncDelegated,
 }: GitSyncMergeModalProps) => {
-
   const { t } = useTranslation()
-  const { error, isError, isLoading, setError, runAsync } = useAsync<ProjectSyncState>()
+  const { error, isError, isLoading, setError, runAsync } =
+    useAsync<ProjectSyncState>()
   const { indexAllReferences } = useReferencesContext()
+  const isMounted = useIsMounted()
+  const startedDelegated = useRef(false)
+  const problem =
+    credential?.mode === 'delegated' ? delegatedSyncProblem(error) : undefined
 
   useEffect(() => {
-    if (modalStatus !== 'run-merge' &&
-        modalStatus !== 'run-merge-resolved'
-    ) return
+    if (modalStatus !== 'run-merge' && modalStatus !== 'run-merge-resolved')
+      return
 
-    const claimConflictIsResolved = (modalStatus === 'run-merge-resolved')
+    const claimConflictIsResolved = modalStatus === 'run-merge-resolved'
+    if (credential?.mode === 'delegated') {
+      if (startedDelegated.current) return
+      if (!canSyncDelegated || claimConflictIsResolved) {
+        setModalStatus('delegated-unavailable')
+        return
+      }
+      startedDelegated.current = true
+    }
 
     runAsync(
-      postJSON(`/project/${projectId}/github-sync/merge`, {
-        body: { message: commitMessage, claimConflictIsResolved },
+      postJSON<ProjectSyncState>(`/project/${projectId}/github-sync/merge`, {
+        body: {
+          message: commitMessage,
+          claimConflictIsResolved,
+          ...(credential?.mode === 'delegated' ? credential : {}),
+        },
       })
     )
       .then(async data => {
-        switch (data.mergeStatus) {
-
-          case 'clean':
-            setModalStatus('merge-overview')
-
-            await postJSON(`/project/${projectId}/flush`)
-              .catch(e => debugConsole.error(e))
-
-            indexAllReferences(true)
-
-            break
-
-          case 'conflict':
-            setModalStatus('show-conflict')
-            break
-
-          default:
-            const message = `Unexpected merge status received: ${data.mergeStatus}`
-            const msError = new Error(message)
-            setError(msError)
-            throw msError
+        if (
+          data.mergeStatus !== 'clean' &&
+          (credential?.mode === 'delegated' || data.mergeStatus !== 'conflict')
+        ) {
+          throw new Error('Unexpected GitHub merge status')
         }
-        setProjectSyncState(data)
-        setCommitMessage('')
-      })
-      .catch(err => {
-        debugConsole.error(err?.data?.message || err?.message || err)
-        if (err?.info?.statusCode === 403 || err?.info?.statusCode === 404) setModalStatus('loading')
-      })
 
+        if (isMounted.current) {
+          setProjectSyncState(data)
+          setCommitMessage('')
+          setModalStatus(
+            credential?.mode === 'delegated'
+              ? 'loading'
+              : data.mergeStatus === 'clean'
+                ? 'merge-overview'
+                : 'show-conflict'
+          )
+        }
+
+        if (data.mergeStatus === 'clean') {
+          await postJSON(`/project/${projectId}/flush`).catch(error =>
+            debugConsole.error(error)
+          )
+          indexAllReferences(true)
+        }
+      })
+      .catch((error: unknown) => {
+        if (!isMounted.current) return
+        if (!(error instanceof FetchError)) {
+          setError(
+            error instanceof Error ? error : new Error('GitHub sync failed')
+          )
+          return
+        }
+        if (credential?.mode === 'delegated') {
+          if (!delegatedSyncProblem(error) && isGitSyncAccessError(error))
+            setModalStatus('delegated-unavailable')
+          return
+        }
+        if ([403, 404].includes(error.response?.status ?? 0)) {
+          setModalStatus('loading')
+        }
+      })
   }, [
     modalStatus,
     projectId,
     commitMessage,
+    credential,
+    canSyncDelegated,
     runAsync,
   ])
 
@@ -93,32 +132,32 @@ const GitSyncMergeModal = ({
   return (
     <>
       <OLModalBody>
-        <div
-          role="status"
-          className="loading align-items-start"
-        >
-          <div
-            aria-hidden="true"
-            data-testid="ol-spinner"
-            className="spinner-border spinner-border-sm"
-          ></div>
+        {isLoading && (
+          <div role="status" className="loading align-items-start">
+            <div
+              aria-hidden="true"
+              data-testid="ol-spinner"
+              className="spinner-border spinner-border-sm"
+            ></div>
 
-          {t('importing_and_merging_changes_in_github')}
-        </div>
+            {t('importing_and_merging_changes_in_github')}
+          </div>
+        )}
+        {error && (
+          <Notification
+            type={problem ? 'warning' : 'error'}
+            content={problem ? problem(t) : t('generic_something_went_wrong')}
+          />
+        )}
       </OLModalBody>
 
-      {error && (
-        <Notification
-          type="error"
-          content={t('generic_something_went_wrong')}
-        />
-      )}
-
       <OLModalFooter>
-        <OLButton
-          variant="secondary"
-          onClick={handleHide}
-        >
+        {problem && (
+          <OLButton variant="primary" onClick={() => setModalStatus('loading')}>
+            {t('refresh')}
+          </OLButton>
+        )}
+        <OLButton variant="secondary" onClick={handleHide}>
           {t('close')}
         </OLButton>
       </OLModalFooter>

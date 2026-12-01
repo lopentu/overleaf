@@ -9,6 +9,10 @@ const { ObjectId } = mongodb
 const MODULE_PATH =
   '../../../../app/src/Features/Collaborators/OwnershipTransferHandler.mjs'
 
+vi.mock('../../../../app/src/Features/Errors/Errors.js', () =>
+  vi.importActual('../../../../app/src/Features/Errors/Errors.js')
+)
+
 describe('OwnershipTransferHandler', function () {
   beforeEach(async function (ctx) {
     ctx.user = { _id: new ObjectId(), email: 'owner@example.com' }
@@ -37,10 +41,13 @@ describe('OwnershipTransferHandler', function () {
         getProject: sinon.stub().resolves(ctx.project),
       },
     }
+    ctx.Settings = { githubSync: { projectDelegationEnabled: false } }
+    ctx.runWithLock = sinon.stub().callsFake((_namespace, _key, run) => run())
+    ctx.updateOwnership = sinon.stub().resolves({ modifiedCount: 1 })
     ctx.ProjectModel = {
       find: sinon.stub().resolves([]),
       updateOne: sinon.stub().returns({
-        exec: sinon.stub().resolves(),
+        exec: ctx.updateOwnership,
       }),
     }
     ctx.UserGetter = {
@@ -59,6 +66,7 @@ describe('OwnershipTransferHandler', function () {
       },
     }
     ctx.CollaboratorsHandler = {
+      removalFields: userId => ({ collaberator_refs: userId }),
       promises: {
         removeUserFromProject: sinon.stub().resolves(),
         addUserIdToProject: sinon.stub().resolves(),
@@ -93,9 +101,15 @@ describe('OwnershipTransferHandler', function () {
       },
     }
 
-    vi.mock('../../../../app/src/Features/Errors/Errors.js', () =>
-      vi.importActual('../../../../app/src/Features/Errors/Errors.js')
-    )
+    vi.doMock('@overleaf/settings', async () => {
+      const { default: settings } = await vi.importActual('@overleaf/settings')
+      return { default: { ...settings, ...ctx.Settings } }
+    })
+    vi.doMock('../../../../app/src/infrastructure/LockManager.mjs', () => ({
+      default: {
+        withTimeout: () => ({ promises: { runWithLock: ctx.runWithLock } }),
+      },
+    }))
 
     vi.doMock('../../../../app/src/Features/Project/ProjectGetter.mjs', () => ({
       default: ctx.ProjectGetter,
@@ -195,16 +209,16 @@ describe('OwnershipTransferHandler', function () {
       ).to.be.rejectedWith(Errors.UserNotFoundError)
     })
 
-    it('should return an error if user cannot be removed as collaborator ', async function (ctx) {
-      ctx.CollaboratorsHandler.promises.removeUserFromProject.rejects(
-        new Error('user-cannot-be-removed')
-      )
+    it('stops if the atomic owner and collaborator update fails', async function (ctx) {
+      ctx.updateOwnership.rejects(new Error('owner-update-failed'))
       await expect(
         ctx.handler.promises.transferOwnership(
           ctx.project._id,
           ctx.collaborator._id
         )
-      ).to.be.rejected
+      ).to.be.rejectedWith('owner-update-failed')
+      expect(ctx.CollaboratorsHandler.promises.addUserIdToProject).not.to.have
+        .been.called
     })
 
     it('should transfer ownership of the project', async function (ctx) {
@@ -213,9 +227,81 @@ describe('OwnershipTransferHandler', function () {
         ctx.collaborator._id
       )
       expect(ctx.ProjectModel.updateOne).to.have.been.calledWith(
-        { _id: ctx.project._id },
-        sinon.match({ $set: { owner_ref: ctx.collaborator._id } })
+        {
+          _id: ctx.project._id,
+          owner_ref: ctx.user._id,
+          ownershipRevision: null,
+        },
+        sinon.match({
+          $set: {
+            owner_ref: ctx.collaborator._id,
+            ownershipRevision: sinon.match.string,
+          },
+          $unset: { [`namedEditorGenerations.${ctx.collaborator._id}`]: '' },
+        })
       )
+    })
+
+    it('changes the persisted ownership revision on each transfer back and forth with delegation disabled', async function (ctx) {
+      await ctx.handler.promises.transferOwnership(
+        ctx.project._id,
+        ctx.collaborator._id
+      )
+      const first = ctx.ProjectModel.updateOne.firstCall.args[1].$set
+      ctx.project.owner_ref = first.owner_ref
+      ctx.project.ownershipRevision = first.ownershipRevision
+      ctx.project.collaberator_refs = [ctx.user._id]
+      await ctx.handler.promises.transferOwnership(
+        ctx.project._id,
+        ctx.user._id
+      )
+      const second = ctx.ProjectModel.updateOne.secondCall.args[1].$set
+      expect(first.ownershipRevision).to.be.a('string')
+      expect(second.ownershipRevision)
+        .to.be.a('string')
+        .and.not.equal(first.ownershipRevision)
+      expect(ctx.ProjectModel.updateOne.secondCall.args[0]).to.deep.equal({
+        _id: ctx.project._id,
+        owner_ref: ctx.collaborator._id,
+        ownershipRevision: first.ownershipRevision,
+      })
+      expect(ctx.runWithLock).not.to.have.been.called
+    })
+
+    it('reauthorizes the initiating owner after entering the enabled gitSync lock', async function (ctx) {
+      ctx.Settings.githubSync.projectDelegationEnabled = true
+      ctx.runWithLock.callsFake((_namespace, _key, run) => {
+        ctx.project.owner_ref = ctx.readOnlyCollaborator._id
+        return run()
+      })
+
+      await expect(
+        ctx.handler.promises.transferOwnership(
+          ctx.project._id,
+          ctx.collaborator._id,
+          {
+            sessionUserId: ctx.user._id,
+          }
+        )
+      ).to.be.rejectedWith('Project owner changed before ownership transfer')
+      expect(ctx.runWithLock).to.have.been.calledOnceWithExactly(
+        'gitSync',
+        ctx.project._id.toString(),
+        sinon.match.func
+      )
+      expect(ctx.ProjectModel.updateOne).not.to.have.been.called
+    })
+
+    it('stops a losing ownership compare-and-set before adding the former owner', async function (ctx) {
+      ctx.updateOwnership.resolves({ modifiedCount: 0 })
+      await expect(
+        ctx.handler.promises.transferOwnership(
+          ctx.project._id,
+          ctx.collaborator._id
+        )
+      ).to.be.rejectedWith('Project owner changed before ownership transfer')
+      expect(ctx.CollaboratorsHandler.promises.addUserIdToProject).not.to.have
+        .been.called
     })
 
     it('should check collaborator limits after ownership transfer', async function (ctx) {
@@ -419,14 +505,14 @@ describe('OwnershipTransferHandler', function () {
       expect(ctx.ProjectModel.updateOne).not.to.have.been.called
     })
 
-    it("should remove the user from the project's collaborators", async function (ctx) {
+    it('removes collaborator access for the new owner in the same database update', async function (ctx) {
       await ctx.handler.promises.transferOwnership(
         ctx.project._id,
         ctx.collaborator._id
       )
-      expect(
-        ctx.CollaboratorsHandler.promises.removeUserFromProject
-      ).to.have.been.calledWith(ctx.project._id, ctx.collaborator._id)
+      expect(ctx.ProjectModel.updateOne.firstCall.args[1].$pull).to.deep.equal({
+        collaberator_refs: ctx.collaborator._id,
+      })
     })
 
     it('should transfer ownership of the project to a reviewer', async function (ctx) {
@@ -435,7 +521,7 @@ describe('OwnershipTransferHandler', function () {
         ctx.reviewer._id
       )
       expect(ctx.ProjectModel.updateOne).to.have.been.calledWith(
-        { _id: ctx.project._id },
+        sinon.match({ _id: ctx.project._id, owner_ref: ctx.user._id }),
         sinon.match({ $set: { owner_ref: ctx.reviewer._id } })
       )
     })
@@ -599,7 +685,7 @@ describe('OwnershipTransferHandler', function () {
     })
 
     describe('happy path', function () {
-      let tag, fromUserEmail, projects
+      let tag, projects
 
       beforeEach(function (ctx) {
         tag = {
@@ -688,7 +774,7 @@ describe('OwnershipTransferHandler', function () {
 
         for (const project of projects) {
           expect(ctx.ProjectModel.updateOne).to.have.been.calledWith(
-            { _id: project._id },
+            sinon.match({ _id: project._id }),
             sinon.match({ $set: { owner_ref: toUserId } })
           )
         }

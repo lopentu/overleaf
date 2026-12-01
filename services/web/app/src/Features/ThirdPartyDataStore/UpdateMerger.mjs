@@ -86,7 +86,8 @@ async function _determineFileType(path, fsPath, existingFileType) {
   }
 }
 
-/** @typedef {{docId: string, version: number}} ExpectedDocument */
+/** @typedef {import('../DocumentUpdater/DocumentUpdaterHandler.mjs').AuthorizeDocumentWrite} AuthorizeDocumentWrite */
+/** @typedef {{docId: string, version: number, authorizeWrite?: AuthorizeDocumentWrite}} ExpectedDocument */
 /** @typedef {ExpectedDocument & {operationId: string, sourceCommit: string, blobHash: string}} ExpectedDocumentReplacement */
 /** @typedef {{fileId: string, rev: number | undefined}} ExpectedFile */
 /** @typedef {ExpectedDocument | ExpectedDocumentReplacement | ExpectedFile | null} ExpectedEntity */
@@ -140,6 +141,17 @@ async function _mergeUpdate(
     existingFileType = expectedDocument ? 'doc' : 'file'
   }
   const fileType = await _determineFileType(path, fsPath, existingFileType)
+  const authorizeWrite = expectedDocument
+    ? expectedEntity.authorizeWrite
+    : undefined
+  if (authorizeWrite !== undefined && fileType !== 'doc') {
+    throw new OError(
+      'Authorized GitHub updates require existing editable documents',
+      {
+        status: 409,
+      }
+    )
+  }
 
   if (fileType === 'file') {
     const replacement =
@@ -188,7 +200,11 @@ async function _mergeUpdate(
       path,
       source,
       expectedDocument
-        ? { docId: expectedEntity.docId, version: expectedEntity.version }
+        ? {
+            docId: expectedEntity.docId,
+            version: expectedEntity.version,
+            ...(authorizeWrite === undefined ? {} : { authorizeWrite }),
+          }
         : expectedEntity
     )
     return {

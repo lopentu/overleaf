@@ -133,6 +133,12 @@ async function getDocument(projectId, docId, fromVersion) {
   }
 }
 
+/** @typedef {(requestTimeoutMs: number) => Promise<void>} AuthorizeDocumentWrite */
+
+/**
+ * @param {number} [expectedVersion]
+ * @param {AuthorizeDocumentWrite} [authorizeWrite]
+ */
 async function setDocument(
   projectId,
   docId,
@@ -140,10 +146,26 @@ async function setDocument(
   docLines,
   source,
   trackChanges = false,
-  expectedVersion
+  expectedVersion,
+  authorizeWrite
 ) {
   // A guarded write must fail on an older updater, before it can modify text.
   const endpoint = expectedVersion === undefined ? '' : '/set-if-version'
+  if (authorizeWrite !== undefined) {
+    if (
+      typeof expectedVersion !== 'number' ||
+      !Number.isSafeInteger(expectedVersion) ||
+      expectedVersion < 0
+    ) {
+      throw new OError(
+        'Authorized write requires a captured document version',
+        {
+          status: 409,
+        }
+      )
+    }
+    await authorizeWrite(REQUEST_TIMEOUT_MS)
+  }
   const maybeJson = await fetchString(
     `${BASE_URL}/project/${projectId}/doc/${docId}${endpoint}`,
     {

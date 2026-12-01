@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import Settings from '@overleaf/settings'
 import { callbackify } from 'node:util'
 import mongodb from 'mongodb-legacy'
 import OError from '@overleaf/o-error'
@@ -14,8 +16,11 @@ import TpdsUpdateSender from '../ThirdPartyDataStore/TpdsUpdateSender.mjs'
 import EditorRealTimeController from '../Editor/EditorRealTimeController.mjs'
 import ProjectAuditLogHandler from '../Project/ProjectAuditLogHandler.mjs'
 import AsyncLocalStorage from '../../infrastructure/AsyncLocalStorage.mjs'
+import LockManager from '../../infrastructure/LockManager.mjs'
+import { namedEditorGenerationPath } from './NamedEditorMembership.mjs'
 
 const { ObjectId } = mongodb
+const syncLockManager = LockManager.withTimeout(300)
 
 export default {
   userIsTokenMember: callbackify(userIsTokenMember),
@@ -34,27 +39,66 @@ export default {
     declineAccessRequest,
     convertTrackChangesToExplicitFormat,
   },
+  removalFields,
 }
 
-async function removeUserFromProject(projectId, userId) {
+function removalFields(userId) {
+  return {
+    collaberator_refs: userId,
+    readOnly_refs: userId,
+    reviewer_refs: userId,
+    pendingEditor_refs: userId,
+    pendingReviewer_refs: userId,
+    editAccessRequests: { userId },
+    tokenAccessReadOnly_refs: userId,
+    tokenAccessReadAndWrite_refs: userId,
+    archived: userId,
+    trashed: userId,
+  }
+}
+
+/**
+ * @template T
+ * @param {string | {toString(): string}} projectId
+ * @param {() => Promise<T>} update
+ * @param {() => Promise<void>} [authorize]
+ * @returns {Promise<T>}
+ */
+function orderProjectAccessChange(projectId, update, authorize) {
+  if (Settings.githubSync?.projectDelegationEnabled !== true) return update()
+  return syncLockManager.promises.runWithLock(
+    'gitSync',
+    projectId.toString().toLowerCase(),
+    async () => {
+      if (authorize) {
+        // The route may have cached project access before waiting for the lock.
+        const key = `projectAccess:${projectId}`
+        AsyncLocalStorage.removeItem(key)
+        try {
+          await authorize()
+        } finally {
+          AsyncLocalStorage.removeItem(key)
+        }
+      }
+      return update()
+    }
+  )
+}
+
+async function removeUserFromProject(projectId, userId, authorize) {
   AsyncLocalStorage.removeItem(`projectAccess:${projectId}`)
   try {
-    await Project.updateOne(
-      { _id: projectId },
-      {
-        $pull: {
-          collaberator_refs: userId,
-          readOnly_refs: userId,
-          reviewer_refs: userId,
-          pendingEditor_refs: userId,
-          pendingReviewer_refs: userId,
-          editAccessRequests: { userId },
-          tokenAccessReadOnly_refs: userId,
-          tokenAccessReadAndWrite_refs: userId,
-          archived: userId,
-          trashed: userId,
-        },
-      }
+    await orderProjectAccessChange(
+      projectId,
+      async () =>
+        Project.updateOne(
+          { _id: projectId },
+          {
+            $pull: removalFields(userId),
+            $unset: { [namedEditorGenerationPath(userId)]: '' },
+          }
+        ),
+      authorize
     )
   } catch (err) {
     throw OError.tag(err, 'problem removing user from project collaborators', {
@@ -173,6 +217,22 @@ async function addUserIdToProject(
       'toggle-track-changes',
       trackChanges
     )
+  } else if (privilegeLevel === PrivilegeLevels.READ_AND_WRITE) {
+    await orderProjectAccessChange(projectId, async () =>
+      Project.updateOne(
+        {
+          _id: projectId,
+          owner_ref: { $ne: userId },
+          collaberator_refs: { $ne: userId },
+          readOnly_refs: { $ne: userId },
+          reviewer_refs: { $ne: userId },
+        },
+        {
+          $addToSet: level,
+          $set: { [namedEditorGenerationPath(userId)]: randomUUID() },
+        }
+      ).exec()
+    )
   } else {
     await Project.updateOne({ _id: projectId }, { $addToSet: level }).exec()
   }
@@ -212,23 +272,45 @@ async function transferProjects(fromUserId, toUserId) {
     AsyncLocalStorage.removeItem(`projectAccess:${projectId}`)
   }
 
-  await Project.updateMany(
-    { owner_ref: fromUserId },
-    { $set: { owner_ref: toUserId } }
-  ).exec()
-
-  await Project.updateMany(
-    { collaberator_refs: fromUserId },
-    {
-      $addToSet: { collaberator_refs: toUserId },
+  const updateOwner = {
+    $set: { owner_ref: toUserId, ownershipRevision: randomUUID() },
+    $unset: { [namedEditorGenerationPath(toUserId)]: '' },
+  }
+  const editorFilter = { collaberator_refs: fromUserId }
+  const addEditorFilter = {
+    collaberator_refs: { $eq: fromUserId, $ne: toUserId },
+    owner_ref: { $ne: toUserId },
+  }
+  const addEditor = {
+    $addToSet: { collaberator_refs: toUserId },
+    $set: { [namedEditorGenerationPath(toUserId)]: randomUUID() },
+  }
+  const removeEditor = {
+    $pull: { collaberator_refs: fromUserId },
+    $unset: { [namedEditorGenerationPath(fromUserId)]: '' },
+  }
+  if (Settings.githubSync?.projectDelegationEnabled === true) {
+    for (const projectId of projectIds) {
+      await orderProjectAccessChange(projectId, async () => {
+        await Project.updateOne(
+          { _id: projectId, owner_ref: fromUserId },
+          updateOwner
+        ).exec()
+        await Project.updateOne(
+          { _id: projectId, ...addEditorFilter },
+          addEditor
+        ).exec()
+        await Project.updateOne(
+          { _id: projectId, ...editorFilter },
+          removeEditor
+        ).exec()
+      })
     }
-  ).exec()
-  await Project.updateMany(
-    { collaberator_refs: fromUserId },
-    {
-      $pull: { collaberator_refs: fromUserId },
-    }
-  ).exec()
+  } else {
+    await Project.updateMany({ owner_ref: fromUserId }, updateOwner).exec()
+    await Project.updateMany(addEditorFilter, addEditor).exec()
+    await Project.updateMany(editorFilter, removeEditor).exec()
+  }
 
   await Project.updateMany(
     { readOnly_refs: fromUserId },
@@ -291,10 +373,46 @@ async function setCollaboratorPrivilegeLevel(
   projectId,
   userId,
   privilegeLevel,
-  { pendingEditor, pendingReviewer } = {},
+  { pendingEditor, pendingReviewer, authorize } = {},
   auditInfo = {}
 ) {
   AsyncLocalStorage.removeItem(`projectAccess:${projectId}`)
+  const update = await orderProjectAccessChange(
+    projectId,
+    () =>
+      updateCollaboratorPrivilege(projectId, userId, privilegeLevel, {
+        pendingEditor,
+        pendingReviewer,
+      }),
+    authorize
+  )
+
+  ProjectAuditLogHandler.addEntryInBackground(
+    projectId,
+    'project-role-changed',
+    auditInfo.initiatorId,
+    auditInfo.ipAddress,
+    {
+      userId,
+      role: CollaboratorsInviteHelper.privilegeLevelToRole(privilegeLevel),
+    }
+  )
+
+  if (update.$set?.track_changes) {
+    EditorRealTimeController.emitToRoom(
+      projectId,
+      'toggle-track-changes',
+      update.$set.track_changes
+    )
+  }
+}
+
+async function updateCollaboratorPrivilege(
+  projectId,
+  userId,
+  privilegeLevel,
+  { pendingEditor, pendingReviewer }
+) {
   // Make sure we're only updating the project if the user holds some form
   // of access already — invited collaborator OR token-share viewer.
   // Token-share entries can show up here when the owner promotes a
@@ -388,29 +506,28 @@ async function setCollaboratorPrivilegeLevel(
       throw new OError(`unknown privilege level: ${privilegeLevel}`)
     }
   }
+  const generationPath = namedEditorGenerationPath(userId)
+  if (privilegeLevel === PrivilegeLevels.READ_AND_WRITE) {
+    // Change the generation only when joining the named-editor role. A
+    // repeated role write may clean up duplicate roles without losing a grant.
+    const promotion = await Project.updateOne(
+      {
+        ...query,
+        collaberator_refs: { $ne: userId },
+        owner_ref: { $ne: userId },
+      },
+      { ...update, $set: { [generationPath]: randomUUID() } }
+    ).exec()
+    if (promotion.matchedCount > 0) return update
+    query.collaberator_refs = userId
+  } else {
+    update.$unset = { [generationPath]: '' }
+  }
   const mongoResponse = await Project.updateOne(query, update).exec()
   if (mongoResponse.matchedCount === 0) {
     throw new Errors.NotFoundError('project or collaborator not found')
   }
-
-  ProjectAuditLogHandler.addEntryInBackground(
-    projectId,
-    'project-role-changed',
-    auditInfo.initiatorId,
-    auditInfo.ipAddress,
-    {
-      userId,
-      role: CollaboratorsInviteHelper.privilegeLevelToRole(privilegeLevel),
-    }
-  )
-
-  if (update.$set?.track_changes) {
-    EditorRealTimeController.emitToRoom(
-      projectId,
-      'toggle-track-changes',
-      update.$set.track_changes
-    )
-  }
+  return update
 }
 
 // Records a viewer (invited or token-share) or reviewer asking the owner for

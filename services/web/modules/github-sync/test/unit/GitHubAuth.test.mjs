@@ -227,14 +227,14 @@ describe('GitHub credential removal', () => {
     })
   })
 
-  it('preserves a local delete failure after starting remote revocation', async () => {
+  it('preserves a local delete failure without starting remote revocation', async () => {
     const error = new Error('synthetic delete failure')
     app.credentials.deleteOne.mockRejectedValue(error)
     await assert.rejects(
       app.TokenManager.removeUserToken(userId),
       received => received === error
     )
-    expect(app.fetchNothing).toHaveBeenCalledTimes(1)
+    expect(app.fetchNothing).not.toHaveBeenCalled()
   })
 })
 
@@ -297,6 +297,7 @@ describe('GitHub OAuth access token renewal', () => {
         $set: {
           github: encryptedToken,
           githubRefresh: 'encrypted-refresh-record',
+          connectionGeneration: expect.any(String),
         },
       },
       { upsert: true }
@@ -425,7 +426,7 @@ describe('GitHub OAuth access token renewal', () => {
     })
     await app.TokenManager.removeUserToken(userId)
     expect(await app.credentials.findOne({ userId })).toEqual(replacement)
-    expect(app.fetchNothing).toHaveBeenCalledTimes(1)
+    expect(app.fetchNothing).not.toHaveBeenCalled()
   })
 
   it('does not save a partial refresh response or include it in the error', async () => {
@@ -521,7 +522,13 @@ describe('GitHub OAuth callback and unlink error responses', () => {
     expect(app.encryptor.encryptJson).toHaveBeenCalledExactlyOnceWith(token)
     expect(app.credentials.findOneAndUpdate).toHaveBeenCalledExactlyOnceWith(
       { userId },
-      { $set: { github: encryptedToken }, $unset: { githubRefresh: '' } },
+      {
+        $set: {
+          github: encryptedToken,
+          connectionGeneration: expect.any(String),
+        },
+        $unset: { githubRefresh: '' },
+      },
       { upsert: true }
     )
     expect(res.redirect).toHaveBeenCalledExactlyOnceWith(
