@@ -15,7 +15,7 @@ Remv zlib1g-dev [1:1.3.dfsg-3.1ubuntu2.3]
 Remv libpcre3-dev [2:8.39-15build1]
 Remv libstdc++-13-dev [13.3.0-6ubuntu2~24.04.1]
 Remv libc6-dev [2.39-0ubuntu8.12]
-Remv linux-libc-dev [6.8.0-149.149]
+Remv linux-libc-dev [6.8.0-151.151]
 `
 
 nodeTest(
@@ -33,7 +33,7 @@ nodeTest(
       plan + 'Remv nodejs [24.22.3-1nodesource1]\n',
       plan.replace('Remv build-essential [12.10ubuntu1]\n', ''),
       plan + 'Remv build-essential [12.10ubuntu1]\n',
-      plan.replace('6.8.0-149.149', '6.8.0-150.150'),
+      plan.replace('6.8.0-151.151', '6.8.0-149.149'),
     ])
       nodeAssert.throws(() => cleanup.validateRemovalPlan(text))
   }
@@ -168,7 +168,7 @@ nodeTest(
     const before = new Map([
       ['nodejs', '24.22.3-1nodesource1'],
       ['make', '4.3'],
-      ['linux-libc-dev', '6.8.0-149.149'],
+      ['linux-libc-dev', '6.8.0-151.151'],
     ])
     cleanup.validateRetainedPackages(
       before,
@@ -206,7 +206,7 @@ nodeTest(
   'parses installed state and refuses duplicate or Essential removal candidates',
   () => {
     const text =
-      'Package: nodejs\nStatus: install ok installed\nVersion: 24.22.3-1nodesource1\n\nPackage: linux-libc-dev\nStatus: install ok installed\nVersion: 6.8.0-149.149\nEssential: yes\n'
+      'Package: nodejs\nStatus: install ok installed\nVersion: 24.22.3-1nodesource1\n\nPackage: linux-libc-dev\nStatus: install ok installed\nVersion: 6.8.0-151.151\nEssential: yes\n'
     nodeAssert.throws(() =>
       cleanup.parseInstalled(text, new Set(['linux-libc-dev']))
     )

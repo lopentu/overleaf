@@ -25,7 +25,7 @@ const REMOVALS = new Map([
   ['libpcre3-dev', '2:8.39-15build1'],
   ['libstdc++-13-dev', '13.3.0-6ubuntu2~24.04.1'],
   ['libc6-dev', '2.39-0ubuntu8.12'],
-  ['linux-libc-dev', '6.8.0-149.149'],
+  ['linux-libc-dev', '6.8.0-151.151'],
 ])
 const PRESERVED = [
   '/usr/bin/node',
