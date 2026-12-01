@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   projectReadTimeout: vi.fn(),
   startSession: vi.fn(),
   find: vi.fn(),
+  findPersonal: vi.fn(),
   exists: vi.fn(),
   primary: vi.fn(),
   concern: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('../../app/models/githubSyncProjectStates.mjs', () => ({
   GitHubSyncRefUpdateLedgers: {
     updateOne: mocks.update,
     findOne: mocks.find,
+    find: mocks.findPersonal,
     exists: mocks.exists,
   },
 }))
@@ -530,6 +532,164 @@ it('cannot advance the project when a different commit owns the verified phase',
   expect(session.commitTransaction).not.toHaveBeenCalled()
   expect(session.abortTransaction).toHaveBeenCalledOnce()
 })
+
+/** @type {import('../../app/src/SyncStateManager.mjs').PersonalAppendLink} */
+const appendLink = {
+  _id: new Types.ObjectId(appendIntent.linkId),
+  repoFullName: appendIntent.repoFullName,
+  defaultBranchName: appendIntent.defaultBranchName,
+  lastSyncCommit: appendIntent.expectedHead,
+  lastSyncVersion: appendIntent.expectedVersion,
+  mergeStatus: 'clean',
+  personalMergeId: appendIntent.attemptId,
+}
+
+/** @param {Partial<import('../../app/src/SyncStateManager.mjs').PersonalAppendIntent>} [overrides] */
+async function journalRow(overrides) {
+  const intent = { ...appendIntent, ...overrides }
+  transaction()
+  assert.equal(
+    await SyncStateManager.preparePersonalAppend(
+      intent,
+      vi.fn().mockResolvedValue(true)
+    ),
+    true
+  )
+  const calls = mocks.update.mock.calls.at(-1)
+  assert.ok(calls)
+  const [filter, change] = calls
+  const { _id, ref, repoId } = filter
+  return {
+    _id,
+    ref,
+    repoId,
+    personal: {
+      projectId: intent.projectId,
+      linkId: intent.linkId,
+      attemptId: intent.attemptId,
+      append: change.$set['personal.append'],
+    },
+  }
+}
+
+/** @param {unknown[]} rows */
+function personalQuery(rows) {
+  const limit = vi.fn().mockResolvedValue(rows)
+  const maxTimeMS = vi.fn().mockReturnValue({ limit })
+  const lean = vi.fn().mockReturnValue({ maxTimeMS })
+  const readConcern = vi.fn().mockReturnValue({ lean })
+  const read = vi.fn().mockReturnValue({ readConcern })
+  mocks.findPersonal.mockReturnValue({ read })
+  return { limit, maxTimeMS, readConcern, read }
+}
+
+it('reads one exact personal journal by the local claim even before numeric link migration', async () => {
+  const row = await journalRow()
+  const query = personalQuery([row])
+  const result = await SyncStateManager.readPersonalAppendRecovery(
+    appendIntent.projectId,
+    appendLink
+  )
+  expect(result).toEqual({ phase: 'prepared', intent: appendIntent })
+  expect(mocks.findPersonal.mock.calls[0][0]).toMatchObject({
+    ref: first.ref,
+    'personal.projectId': appendIntent.projectId,
+    'personal.linkId': appendIntent.linkId,
+    'personal.attemptId': appendIntent.attemptId,
+  })
+  expect(query.read).toHaveBeenCalledWith('primary')
+  expect(query.readConcern).toHaveBeenCalledWith('majority')
+  expect(query.maxTimeMS).toHaveBeenCalledWith(3_000)
+  expect(query.limit).toHaveBeenCalledWith(2)
+})
+
+it('requires the exact ledger key, phase, baseline, and sealed intent on recovery lookup', async () => {
+  const row = await journalRow()
+  const bad = [
+    [row, row],
+    [{ ...row, _id: 'wrong-key' }],
+    [{ ...row, pending: {} }],
+    [{ ...row, personal: { ...row.personal, linkId: 'f'.repeat(24) } }],
+    [
+      {
+        ...row,
+        personal: {
+          ...row.personal,
+          append: {
+            ...row.personal.append,
+            phase: 'dispatching',
+            commitOid: first.intendedHead,
+          },
+        },
+      },
+    ],
+    [
+      {
+        ...row,
+        personal: {
+          ...row.personal,
+          append: {
+            ...row.personal.append,
+            snapshotDigest: 'b'.repeat(64),
+          },
+        },
+      },
+    ],
+  ]
+  for (const result of bad) {
+    personalQuery(result)
+    assert.equal(
+      await SyncStateManager.readPersonalAppendRecovery(
+        appendIntent.projectId,
+        appendLink
+      ),
+      null
+    )
+  }
+  personalQuery([row])
+  assert.equal(
+    await SyncStateManager.readPersonalAppendRecovery(appendIntent.projectId, {
+      ...appendLink,
+      lastSyncVersion: 5,
+    }),
+    null
+  )
+})
+
+it.each(/** @type {const} */ (['dispatching', 'verified']))(
+  'settles exact %s effect observation and records a distinct receipt atomically',
+  async phase => {
+    const session = transaction()
+    const authorize = vi.fn().mockResolvedValue(true)
+    assert.equal(
+      await SyncStateManager.settleObservedPersonalAppend(
+        appendIntent,
+        phase,
+        first.intendedHead,
+        authorize
+      ),
+      true
+    )
+    const [filter, update, options] = mocks.update.mock.calls[0]
+    expect(filter).toMatchObject({
+      'personal.append.phase': phase,
+      'personal.append.commitOid':
+        phase === 'verified' ? first.intendedHead : { $exists: false },
+    })
+    expect(update).toMatchObject({
+      $unset: { personal: '' },
+      $set: {
+        lastPersonalAppendOutcome: {
+          outcome: 'effect-observed',
+          commitOid: first.intendedHead,
+        },
+      },
+    })
+    expect(mocks.projectUpdate.mock.calls[0][2].session).toBe(session)
+    expect(options.session).toBe(session)
+    expect(session.commitTransaction).toHaveBeenCalledOnce()
+  }
+)
 
 it('checks for durable reservations for the exact branch without counting settled history', async () => {
   const maxTimeMS = vi

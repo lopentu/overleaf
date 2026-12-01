@@ -18,6 +18,11 @@ const recoverBody = z.strictObject({
   attemptId: z.uuid(),
   expectedRevision: revision,
 })
+const personalRecoverBody = z.strictObject({
+  direction: z.literal('personal-append'),
+  attemptId: z.uuid(),
+  linkId: z.string().regex(/^[0-9a-f]{24}$/),
+})
 const expectedRevision = z.strictObject({
   expectedRevision: revision.nullable(),
 })
@@ -180,10 +185,23 @@ async function personalState(projectId, actorId, link, hasIndependentAction) {
 async function state(projectId, actorId, requested) {
   requireFeature()
   const link = await SyncStateManager.getProjectState(projectId)
-  const canManage =
+  const isOwner =
     link &&
-    (isEnabled() || link.delegation) &&
+    (isEnabled() || link.delegation || link.personalMergeId) &&
     (await ownedProject(projectId, actorId))
+  const canManage = isOwner && (isEnabled() || link.delegation)
+  const personalRecovery =
+    isOwner &&
+    link &&
+    (await personalAppendRecoveryItem(projectId, actorId, link).catch(() => {
+      logger.warn(
+        { projectId },
+        'Cannot discover personal GitHub append recovery'
+      )
+      return null
+    }))
+      ? { personalAppendRecovery: /** @type {const} */ (true) }
+      : {}
   const manage =
     canManage && hasRepositoryBinding(link)
       ? {
@@ -214,6 +232,7 @@ async function state(projectId, actorId, requested) {
         personal: 'unchecked',
         delegated: delegatedCapability(requested.revision),
         manage,
+        ...personalRecovery,
       },
     }
   }
@@ -234,7 +253,11 @@ async function state(projectId, actorId, requested) {
     projectId,
     actorId,
     link,
-    !!(capability || manage?.revision)
+    !!(
+      capability ||
+      manage?.revision ||
+      personalRecovery.personalAppendRecovery
+    )
   )
   const selectedState =
     link && capability && personal !== 'ready' ? publicState(link) : state
@@ -263,6 +286,7 @@ async function state(projectId, actorId, requested) {
         capability: {
           personal,
           delegated: capability,
+          ...personalRecovery,
           manage: {
             revision: legacyBinding.data.expectedRevision,
             editorIds: [],
@@ -274,7 +298,12 @@ async function state(projectId, actorId, requested) {
   }
   return {
     ...selectedState,
-    capability: { personal, delegated: capability, manage },
+    capability: {
+      personal,
+      delegated: capability,
+      manage,
+      ...personalRecovery,
+    },
   }
 }
 
@@ -439,15 +468,47 @@ async function ownerRecoveryLink(projectId, ownerId) {
   return SyncStateManager.getProjectState(projectId)
 }
 
+/** @param {string} projectId @param {string} ownerId @param {Link} link */
+async function personalAppendRecoveryItem(projectId, ownerId, link) {
+  const attemptId = z.uuid().safeParse(link.personalMergeId)
+  if (!attemptId.success) return null
+  const journal = await SyncStateManager.readPersonalAppendRecovery(
+    projectId.toLowerCase(),
+    link
+  )
+  if (!journal || journal.intent.ownerId !== ownerId) return null
+  const project = await ProjectGetter.promises.getProject(projectId, {
+    owner_ref: 1,
+    ownershipRevision: 1,
+  })
+  if (
+    project?.owner_ref?.toString() !== ownerId ||
+    (project.ownershipRevision ?? null) !== journal.intent.ownershipRevision
+  )
+    return null
+  return {
+    direction: /** @type {const} */ ('personal-append'),
+    attemptId: attemptId.data,
+    linkId: link._id.toString(),
+  }
+}
+
 /** @param {string} projectId @param {string} ownerId */
 async function recoveryState(projectId, ownerId) {
-  requireWrites()
+  requireFeature()
   projectId = projectId.toLowerCase()
   const link = await ownerRecoveryLink(projectId, ownerId)
-  /** @type {{direction: 'incoming' | 'outgoing' | 'mixed', attemptId: string, expectedRevision: string}[]} */
+  /** @type {(z.infer<typeof recoverBody> | z.infer<typeof personalRecoverBody>)[]} */
   const attempts = []
+  const item =
+    link && (await personalAppendRecoveryItem(projectId, ownerId, link))
+  if (item) attempts.push(item)
   const currentRevision = revision.safeParse(link?.delegationRevision)
-  if (!currentRevision.success || !link)
+  if (
+    Settings.githubSync?.projectDelegationWritesEnabled !== true ||
+    !currentRevision.success ||
+    !link
+  )
     return {
       attempts,
       personalSyncInFlight: !!link && Object.hasOwn(link, 'personalMergeId'),
@@ -492,13 +553,37 @@ async function recoveryState(projectId, ownerId) {
 
 /** @param {string} projectId @param {string} ownerId @param {unknown} body */
 async function recover(projectId, ownerId, body) {
-  requireWrites()
-  const parsed = recoverBody.safeParse(body)
+  requireFeature()
+  const parsed = z.union([personalRecoverBody, recoverBody]).safeParse(body)
   if (!parsed.success)
-    throw new OError('Invalid delegated GitHub recovery request', {
-      status: 400,
-    })
+    throw new OError('Invalid GitHub recovery request', { status: 400 })
   projectId = projectId.toLowerCase()
+  if (parsed.data.direction === 'personal-append') {
+    const { linkId, attemptId } = parsed.data
+    const link = await ownerRecoveryLink(projectId, ownerId)
+    if (
+      !link ||
+      link._id.toString() !== linkId ||
+      link.personalMergeId !== attemptId
+    )
+      return /** @type {const} */ ({
+        outcome: 'unresolved',
+        reason: 'attempt-changed',
+      })
+    const { recoverPersonalAppendAsOwner } =
+      await import('./GitHubPersonalAppendRecovery.mjs')
+    return recoverPersonalAppendAsOwner({
+      projectId,
+      ownerId,
+      linkId,
+      attemptId,
+    })
+  }
+
+  if (Settings.githubSync?.projectDelegationWritesEnabled !== true)
+    throw new OError('Delegated GitHub recovery is unavailable', {
+      status: 404,
+    })
   const { direction, attemptId, expectedRevision } = parsed.data
   const link = await ownerRecoveryLink(projectId, ownerId)
   if (

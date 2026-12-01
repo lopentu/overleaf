@@ -124,6 +124,12 @@ describe('guarded personal GitHub append', () => {
 
   const initial = read(ref(commit(source)))
   const appended = commit(head, [source])
+  const recovery = {
+    ...repository,
+    refId: target.refId,
+    expectedHeadOid: source,
+    expectedTreeOid: resultTree,
+  }
   const uncertain = {
     message: 'GitHub personal append outcome could not be verified',
     info: { providerMutation: 'uncertain', status: 502 },
@@ -140,6 +146,138 @@ describe('guarded personal GitHub append', () => {
       ref: 'refs/heads/main',
     })
     expect(test.fetchJson.mock.calls[0][1].json.query).toContain('tree { oid }')
+  })
+
+  it.each(['READ', 'TRIAGE', 'MODERATE', 'TRIAGE_PLUS', 'WRITE'])(
+    'observes the exact outcome in one bounded read with GitHub %s access',
+    async viewerPermission => {
+      test.fetchJson.mockResolvedValueOnce(
+        read(ref(appended), { viewerPermission })
+      )
+      const timeout = vi.spyOn(AbortSignal, 'timeout')
+      try {
+        expect(
+          await test.api.observePersonalAppendCommit(token, recovery)
+        ).toBe(head)
+        const [url, options] = test.fetchJson.mock.calls[0]
+        expect(url).toBe('https://api.github.com/graphql')
+        expect(options).toMatchObject({
+          method: 'POST',
+          redirect: 'error',
+          size: 64 * 1024,
+          signal: expect.any(AbortSignal),
+          json: {
+            operationName: 'ReadPersonalAppendRef',
+            query: expect.stringMatching(/^query ReadPersonalAppendRef/),
+            variables: {
+              repositoryId: repository.repositoryNodeId,
+              ref: 'refs/heads/main',
+            },
+          },
+        })
+        expect(timeout).toHaveBeenCalledExactlyOnceWith(10_000)
+        expect(test.fetchJson).toHaveBeenCalledTimes(1)
+      } finally {
+        timeout.mockRestore()
+      }
+    }
+  )
+
+  it('keeps write authority required for normal append preflight', async () => {
+    test.fetchJson.mockResolvedValue(
+      read(ref(appended), { viewerPermission: 'READ' })
+    )
+    await assert.rejects(test.api.getPersonalAppendTarget(token, repository), {
+      message: 'GitHub personal append target could not be verified',
+    })
+    expect(test.fetchJson).toHaveBeenCalledTimes(1)
+  })
+
+  it('requires the original confirmed commit OID when one was recorded', async () => {
+    test.fetchJson.mockResolvedValue(read(ref(appended)))
+    expect(
+      await test.api.observePersonalAppendCommit(token, {
+        ...recovery,
+        confirmedCommitOid: head,
+      })
+    ).toBe(head)
+    expect(
+      await test.api.observePersonalAppendCommit(token, {
+        ...recovery,
+        confirmedCommitOid: 'f'.repeat(40),
+      })
+    ).toBeNull()
+    expect(
+      test.fetchJson.mock.calls.map(([, opts]) => opts.json.operationName)
+    ).toEqual(['ReadPersonalAppendRef', 'ReadPersonalAppendRef'])
+  })
+
+  it.each([
+    ['the old head', initial],
+    [
+      'a third head with a different parent',
+      read(ref(commit('e'.repeat(40), [head]))),
+    ],
+    [
+      'a third head with a different tree',
+      read(ref(commit('e'.repeat(40), [source], sourceTree))),
+    ],
+    ['multiple parents', read(ref(commit(head, [source, 'e'.repeat(40)])))],
+    [
+      'incomplete parent evidence',
+      read(
+        ref({
+          ...appended,
+          parents: { totalCount: 1, nodes: [] },
+        })
+      ),
+    ],
+    ['a replaced repository node', read(ref(appended), { id: 'R_other' })],
+    [
+      'a renamed repository',
+      read(ref(appended), { nameWithOwner: 'test-account/other' }),
+    ],
+    [
+      'a changed default ref',
+      read(ref(appended), { defaultBranchRef: { id: 'REF_other' } }),
+    ],
+    ['a replaced ref', read(ref(appended, 'REF_other'))],
+    [
+      'a foreign ref repository',
+      read({ ...ref(appended), repository: { id: 'R_other' } }),
+    ],
+    ['a different branch name', read({ ...ref(appended), name: 'other' })],
+    ['no read permission', read(ref(appended), { viewerPermission: null })],
+    [
+      'a partial reply with an error',
+      { ...read(ref(appended)), errors: [{ message: 'synthetic error' }] },
+    ],
+  ])('returns inconclusive for %s after one read', async (_, reply) => {
+    test.fetchJson.mockResolvedValueOnce(reply)
+    expect(
+      await test.api.observePersonalAppendCommit(token, recovery)
+    ).toBeNull()
+    expect(test.fetchJson).toHaveBeenCalledTimes(1)
+    expect(test.fetchJson.mock.calls[0][1].json.operationName).toBe(
+      'ReadPersonalAppendRef'
+    )
+  })
+
+  it('closes a rejected read and malformed local recovery evidence without retries', async () => {
+    test.fetchJson.mockRejectedValueOnce(
+      new Error('synthetic denied transport')
+    )
+    expect(
+      await test.api.observePersonalAppendCommit(token, recovery)
+    ).toBeNull()
+    expect(
+      await test.api.observePersonalAppendCommit(token, {
+        ...recovery,
+        refId: '',
+        expectedTreeOid: '0'.repeat(40),
+      })
+    ).toBeNull()
+    expect(test.fetchJson).toHaveBeenCalledTimes(1)
   })
 
   it('reads pinned tree metadata on the canonical route with bounded GET', async () => {

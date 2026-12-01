@@ -16,6 +16,8 @@ const mocked = vi.hoisted(() => ({
   getProjectState: vi.fn(),
   refLedger: vi.fn(),
   recoverMixed: vi.fn(),
+  personalJournal: vi.fn(),
+  recoverPersonal: vi.fn(),
   getMergeOverview: vi.fn(),
   gitMerge: vi.fn(),
   runAuthorized: vi.fn(),
@@ -31,6 +33,7 @@ vi.mock('../../app/src/SyncStateManager.mjs', () => ({
   default: {
     getProjectState: mocked.readLink,
     getRefUpdateLedger: mocked.refLedger,
+    readPersonalAppendRecovery: mocked.personalJournal,
   },
 }))
 vi.mock('../../../../app/src/Features/Project/ProjectGetter.mjs', () => ({
@@ -61,6 +64,9 @@ vi.mock(
     },
   })
 )
+vi.mock('../../app/src/GitHubPersonalAppendRecovery.mjs', () => ({
+  recoverPersonalAppendAsOwner: mocked.recoverPersonal,
+}))
 vi.mock('../../app/src/GitHubDelegatedMixedRecovery.mjs', () => ({
   recoverMixedOperationAsOwner: mocked.recoverMixed,
 }))
@@ -118,6 +124,7 @@ beforeEach(async () => {
     mintToken: mocked.mint,
   })
   mocked.readLink.mockResolvedValue(state)
+  mocked.personalJournal.mockResolvedValue(null)
   mocked.getProject.mockResolvedValue({ owner_ref: owner })
   mocked.getGitConnState.mockResolvedValue(false)
   mocked.getConnectionGeneration.mockResolvedValue(null)
@@ -544,15 +551,17 @@ it('omits management routes when disabled and allows local revocation without an
   expect(mocked.mint).not.toHaveBeenCalled()
 })
 
-it('registers recovery only with the private gate and discloses attempts only to the current owner', async () => {
+it('registers recovery with base delegation and discloses attempts only to the current owner', async () => {
   const Router = (await import('../../app/src/GitHubSyncRouter.mjs')).default
   const Authorization = (
     await import('../../../../app/src/Features/Authorization/AuthorizationMiddleware.mjs')
   ).default
   const router = { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() }
   const route = '/project/:project_id/github-sync/delegation/recovery'
+  mocked.settings.githubSync.projectDelegationEnabled = false
   Router.apply(router)
   expect(router.post.mock.calls.some(([path]) => path === route)).toBe(false)
+  mocked.settings.githubSync.projectDelegationEnabled = true
   mocked.settings.githubSync.projectDelegationWritesEnabled = true
   Router.apply(router)
   expect(router.post).toHaveBeenCalledWith(
@@ -666,6 +675,99 @@ it('registers recovery only with the private gate and discloses attempts only to
   expect(stale.json).toHaveBeenCalledExactlyOnceWith({
     code: 'attempt-changed',
     message: expect.stringContaining('Refresh'),
+  })
+})
+
+it('offers and posts an exact owner personal attempt with delegated writes and OAuth off', async () => {
+  const attemptId = ownerGeneration
+  const Router = (await import('../../app/src/GitHubSyncRouter.mjs')).default
+  const router = { get: vi.fn(), post: vi.fn(), put: vi.fn(), delete: vi.fn() }
+  Router.apply(router)
+  expect(
+    router.post.mock.calls.some(([path]) =>
+      path.endsWith('/delegation/recovery')
+    )
+  ).toBe(true)
+  mocked.readLink.mockResolvedValue({
+    _id: linkId,
+    ...repository,
+    mergeStatus: 'clean',
+    personalMergeId: attemptId,
+  })
+  mocked.personalJournal.mockResolvedValue({
+    phase: 'prepared',
+    intent: { ownerId: owner, ownershipRevision: null },
+  })
+  const model = await DelegatedSync.state(projectId, owner, {})
+  expect(model.capability).toMatchObject({
+    personal: 'connect',
+    personalAppendRecovery: true,
+  })
+  expect(
+    (await DelegatedSync.state(projectId, editor, {})).capability
+  ).not.toHaveProperty('personalAppendRecovery')
+
+  const ownerRequest = { ...editorRequest, session: { user: { _id: owner } } }
+  const allowed = response()
+  const body = { direction: 'personal-append', attemptId, linkId }
+  await Controller.getDelegationRecovery(ownerRequest, allowed, assert.fail)
+  expect(allowed.json).toHaveBeenCalledExactlyOnceWith({
+    attempts: [body],
+    personalSyncInFlight: true,
+  })
+  const denied = response()
+  await Controller.recoverDelegation(
+    { ...editorRequest, body },
+    denied,
+    assert.fail
+  )
+  expect(denied.status).toHaveBeenCalledExactlyOnceWith(403)
+  const poll = response()
+  await Controller.recoverDelegation(
+    { ...ownerRequest, body: { ...body, linkId: editor } },
+    poll,
+    assert.fail
+  )
+  expect(poll.status).toHaveBeenCalledExactlyOnceWith(409)
+  expect(mocked.recoverPersonal).not.toHaveBeenCalled()
+  mocked.recoverPersonal.mockResolvedValue({
+    outcome: 'settled',
+    effect: 'not-dispatched',
+  })
+  const confirmed = response()
+  await Controller.recoverDelegation(
+    { ...ownerRequest, body },
+    confirmed,
+    assert.fail
+  )
+  expect(mocked.recoverPersonal).toHaveBeenCalledExactlyOnceWith({
+    projectId,
+    ownerId: owner,
+    linkId,
+    attemptId,
+  })
+  expect(confirmed.json).toHaveBeenCalledExactlyOnceWith({
+    outcome: 'settled',
+    effect: 'not-dispatched',
+  })
+  expect(mocked.mint).not.toHaveBeenCalled()
+
+  mocked.personalJournal.mockRejectedValueOnce(new Error('ledger read timeout'))
+  const otherwiseUsable = await DelegatedSync.state(projectId, owner, {})
+  expect(otherwiseUsable.capability).toMatchObject({ personal: 'connect' })
+  expect(otherwiseUsable.capability).not.toHaveProperty(
+    'personalAppendRecovery'
+  )
+
+  mocked.getProject.mockResolvedValue({
+    owner_ref: owner,
+    ownershipRevision: revision,
+  })
+  const transferred = response()
+  await Controller.getDelegationRecovery(ownerRequest, transferred, assert.fail)
+  expect(transferred.json).toHaveBeenCalledExactlyOnceWith({
+    attempts: [],
+    personalSyncInFlight: true,
   })
 })
 

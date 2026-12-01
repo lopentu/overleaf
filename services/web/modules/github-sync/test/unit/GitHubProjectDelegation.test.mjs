@@ -53,6 +53,7 @@ const mocks = vi.hoisted(() => ({
   projectLease: vi.fn(),
   ownerLease: vi.fn(),
   freshCredentialLease: vi.fn(),
+  storedCredentialLease: vi.fn(),
 }))
 vi.mock('../../../../app/src/Features/Project/ProjectGetter.mjs', () => ({
   default: { promises: { getProject: mocks.project } },
@@ -110,6 +111,7 @@ vi.mock('../../app/src/TokenManager.mjs', () => ({
     withCredentialLock: mocks.ownerLock,
     withCredentialLease: mocks.ownerLease,
     withFreshCredentialLease: mocks.freshCredentialLease,
+    withStoredCredentialLease: mocks.storedCredentialLease,
     getConnectionGeneration: mocks.generation,
     getUserToken: mocks.getUserToken,
   },
@@ -149,6 +151,123 @@ async function storedGrant() {
   })
   return revision
 }
+
+describe('personal append owner recovery authority', () => {
+  const projectLease = { assertHeldFor: vi.fn() }
+  const ownerLease = { assertHeldFor: vi.fn() }
+  const attemptId = 'a8703258-8cd3-4a03-835e-65cd43eab401'
+  const action = { projectId, ownerId, linkId, attemptId }
+  const link = { _id: linkId, ...repository, personalMergeId: attemptId }
+  /** @type {typeof Settings.githubSync} */
+  let previous
+
+  beforeEach(() => {
+    previous = Settings.githubSync
+    Settings.githubSync = {
+      ...previous,
+      projectDelegationEnabled: true,
+      projectDelegationWritesEnabled: false,
+      personalAppendEnabled: false,
+    }
+    mocks.state.mockResolvedValue(link)
+    mocks.projectLease.mockImplementation((_, __, run) => run(projectLease))
+    mocks.storedCredentialLease.mockImplementation((_, run) =>
+      run(personalToken, generation, ownerLease)
+    )
+    projectLease.assertHeldFor.mockResolvedValue(Number.MAX_SAFE_INTEGER)
+    ownerLease.assertHeldFor.mockResolvedValue(Number.MAX_SAFE_INTEGER)
+  })
+
+  afterEach(() => {
+    Settings.githubSync = previous
+  })
+
+  it('rechecks the exact owner and attempt for prepared recovery without any credential lookup', async () => {
+    await GitHubProjectDelegation.runAuthorizedPersonalAppendRecovery(
+      action,
+      async (pending, recovery) => {
+        expect(pending).toEqual(link)
+        expect(recovery.ownershipRevision).toBeNull()
+        expect(await recovery.reauthorize(5_000)).toEqual(link)
+        mocks.project.mockResolvedValueOnce({
+          owner_ref: ownerId,
+          ownershipRevision: otherGeneration,
+        })
+        await assert.rejects(recovery.reauthorize(5_000))
+        mocks.project.mockResolvedValueOnce({ owner_ref: otherId })
+        await assert.rejects(recovery.reauthorize(5_000))
+        mocks.state.mockResolvedValueOnce({ ...link, _id: otherId })
+        await assert.rejects(recovery.reauthorize(5_000))
+        mocks.state.mockResolvedValueOnce({
+          ...link,
+          personalMergeId: otherGeneration,
+        })
+        await assert.rejects(recovery.reauthorize(5_000))
+      }
+    )
+    expect(mocks.projectLease).toHaveBeenCalledExactlyOnceWith(
+      'gitSync',
+      projectId,
+      expect.any(Function)
+    )
+    expect(projectLease.assertHeldFor).toHaveBeenLastCalledWith(5_000)
+    expect(mocks.ownerLease).not.toHaveBeenCalled()
+    expect(mocks.storedCredentialLease).not.toHaveBeenCalled()
+    expect(mocks.getUserToken).not.toHaveBeenCalled()
+    expect(mocks.generation).not.toHaveBeenCalled()
+  })
+
+  it('opens only the current owner credential on demand and rechecks both leases', async () => {
+    await GitHubProjectDelegation.runAuthorizedPersonalAppendRecovery(
+      action,
+      async (_, { withOwnerCredential }) => {
+        expect(mocks.storedCredentialLease).not.toHaveBeenCalled()
+        await withOwnerCredential(async (token, reauthorize) => {
+          expect(token).toBe(personalToken)
+          expect(await reauthorize(11_000)).toEqual(link)
+          expect(projectLease.assertHeldFor).toHaveBeenLastCalledWith(11_000)
+          expect(ownerLease.assertHeldFor).toHaveBeenLastCalledWith(11_000)
+          mocks.generation.mockResolvedValueOnce(otherGeneration)
+          await assert.rejects(reauthorize(11_000))
+          ownerLease.assertHeldFor.mockRejectedValueOnce(
+            new Error('synthetic lease loss')
+          )
+          await assert.rejects(reauthorize(11_000), /synthetic lease loss/)
+        })
+      }
+    )
+    expect(mocks.storedCredentialLease).toHaveBeenCalledExactlyOnceWith(
+      ownerId,
+      expect.any(Function)
+    )
+    expect(mocks.freshCredentialLease).not.toHaveBeenCalled()
+    expect(mocks.getUserToken).not.toHaveBeenCalled()
+  })
+
+  it('rejects editor, missing pending attempt and disabled base delegation before any recovery callback', async () => {
+    const run = vi.fn()
+    await assert.rejects(
+      GitHubProjectDelegation.runAuthorizedPersonalAppendRecovery(
+        { ...action, ownerId: editorId },
+        run
+      )
+    )
+    mocks.state.mockResolvedValueOnce({ _id: linkId, ...repository })
+    await assert.rejects(
+      GitHubProjectDelegation.runAuthorizedPersonalAppendRecovery(action, run)
+    )
+    Settings.githubSync = {
+      ...Settings.githubSync,
+      projectDelegationEnabled: false,
+    }
+    await assert.rejects(
+      GitHubProjectDelegation.runAuthorizedPersonalAppendRecovery(action, run)
+    )
+    expect(mocks.projectLease).toHaveBeenCalledTimes(2)
+    expect(run).not.toHaveBeenCalled()
+    expect(mocks.storedCredentialLease).not.toHaveBeenCalled()
+  })
+})
 
 describe('personal append authority', () => {
   const projectLease = { assertHeldFor: vi.fn() }

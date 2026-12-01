@@ -177,6 +177,14 @@ const reviewer: ProjectMember = {
   email: 'reviewer@example.invalid',
 }
 
+const personalAppendCheck = 'Check and settle interrupted personal sync'
+const personalAppendRecoveryUrl = `${projectUrl}/delegation/recovery`
+const personalAppendAttempt = {
+  direction: 'personal-append',
+  attemptId: 'a8703258-8cd3-4a03-835e-65cd43eab401',
+  linkId: '1234567890abcdef12345678',
+}
+
 function renderGitSyncModal(members: ProjectMember[] = []) {
   function Modal() {
     const [status, setStatus] = useState<GitSyncModalStatus>('loading')
@@ -733,5 +741,179 @@ describe('GitHub project sync access', function () {
     ).to.equal(null)
     expect(fetchMock.callHistory.calls('recovery-settle')).to.have.length(2)
     expect(fetchMock.callHistory.called(`${projectUrl}/merge`)).to.equal(false)
+  })
+
+  it('recovers a personal append from the connection screen without a delegation revision', async function () {
+    const user = userEvent.setup()
+    let settled = false
+    fetchMock.get(`${projectUrl}/state`, () => ({
+      ...projectSyncState,
+      capability: {
+        personal: 'connect',
+        delegated: null,
+        manage: null,
+        ...(!settled && { personalAppendRecovery: true }),
+      },
+    }))
+    fetchMock.get(
+      personalAppendRecoveryUrl,
+      {
+        attempts: [
+          {
+            direction: 'mixed',
+            attemptId: 'other',
+            expectedRevision: grantRevision,
+          },
+          {
+            ...personalAppendAttempt,
+            expectedRevision: grantRevision,
+            privateField: 'not-a-request-field',
+          },
+        ],
+      },
+      { name: 'owner-personal-preview' }
+    )
+    fetchMock.post(
+      personalAppendRecoveryUrl,
+      () => {
+        settled = true
+        return { outcome: 'settled', effect: 'observed' }
+      },
+      { name: 'owner-personal-settle' }
+    )
+
+    renderGitSyncModal()
+    await screen.findByRole('button', { name: t('link_to_github') })
+    const check = await screen.findByRole('button', {
+      name: personalAppendCheck,
+    })
+    expect(
+      screen.queryByRole('button', { name: 'Manage editor access' })
+    ).to.equal(null)
+    expect(
+      fetchMock.callHistory.calls('owner-personal-preview')
+    ).to.have.length(1)
+    expect(fetchMock.callHistory.called('owner-personal-settle')).to.equal(
+      false
+    )
+    check.focus()
+    await user.keyboard('{Enter}')
+    await screen.findByText(
+      'The GitHub result and the saved sync checkpoint now match.'
+    )
+    expect(
+      fetchMock.callHistory.lastCall('owner-personal-settle')?.options?.body
+    ).to.equal(JSON.stringify(personalAppendAttempt))
+    const refresh = screen.getByRole('button', { name: 'Refresh GitHub Sync' })
+    expect(refresh).to.equal(check)
+    expect(document.activeElement).to.equal(refresh)
+    await user.keyboard('{Enter}')
+    await waitFor(() =>
+      expect(fetchMock.callHistory.calls(`${projectUrl}/state`)).to.have.length(
+        2
+      )
+    )
+    expect(
+      screen.queryByRole('button', { name: personalAppendCheck })
+    ).to.equal(null)
+    expect(fetchMock.callHistory.called(`${projectUrl}/merge`)).to.equal(false)
+  })
+
+  it('keeps an unresolved attempt actionable on the personal-unavailable screen', async function () {
+    const user = userEvent.setup()
+    fetchMock.get(`${projectUrl}/state`, {
+      ...projectSyncState,
+      capability: {
+        personal: 'no-permission',
+        delegated: { revision: grantRevision },
+        manage: null,
+        personalAppendRecovery: true,
+      },
+    })
+    fetchMock.get(personalAppendRecoveryUrl, {
+      attempts: [personalAppendAttempt],
+    })
+    const first = { finish: () => {} }
+    const pending = new Promise<number>(resolve => {
+      first.finish = () => resolve(409)
+    })
+    let calls = 0
+    fetchMock.post(
+      personalAppendRecoveryUrl,
+      () => {
+        calls += 1
+        return calls === 1
+          ? pending
+          : { outcome: 'settled', effect: 'not-dispatched' }
+      },
+      { name: 'owner-personal-settle' }
+    )
+    renderGitSyncModal()
+    await screen.findByText('Your GitHub account cannot sync this repository.')
+    const check = await screen.findByRole('button', {
+      name: personalAppendCheck,
+    })
+    check.focus()
+    await user.keyboard('{Enter}{Enter}')
+    expect(calls).to.equal(1)
+    expect(document.activeElement).to.equal(check)
+    first.finish()
+    await screen.findByText('The interrupted sync still needs review.')
+    expect(document.activeElement).to.equal(check)
+    await user.keyboard('{Enter}')
+    await screen.findByText(
+      'The interrupted sync was cleared without publishing a GitHub commit.'
+    )
+    expect(calls).to.equal(2)
+    expect(
+      fetchMock.callHistory.lastCall('owner-personal-settle')?.options?.body
+    ).to.equal(JSON.stringify(personalAppendAttempt))
+  })
+
+  it('does not preview or offer recovery without the explicit owner capability', async function () {
+    fetchMock.get(`${projectUrl}/state`, {
+      ...projectSyncState,
+      capability: { personal: 'connect', delegated: null, manage: null },
+    })
+    fetchMock.get(personalAppendRecoveryUrl, {
+      attempts: [personalAppendAttempt],
+    })
+    renderGitSyncModal()
+    await screen.findByRole('button', { name: t('link_to_github') })
+    expect(
+      screen.queryByRole('button', { name: personalAppendCheck })
+    ).to.equal(null)
+    expect(fetchMock.callHistory.called(personalAppendRecoveryUrl)).to.equal(
+      false
+    )
+  })
+
+  it('offers only a refresh when the recovery preview contains invalid identity', async function () {
+    fetchMock.get(`${projectUrl}/state`, {
+      ...projectSyncState,
+      capability: {
+        personal: 'connect',
+        delegated: null,
+        manage: null,
+        personalAppendRecovery: true,
+      },
+    })
+    fetchMock.get(personalAppendRecoveryUrl, {
+      attempts: [{ ...personalAppendAttempt, linkId: 'invalid-link-id' }],
+    })
+    fetchMock.post(personalAppendRecoveryUrl, 409, {
+      name: 'owner-personal-settle',
+    })
+    renderGitSyncModal()
+    await screen.findByText(
+      'The interrupted personal sync could not be checked.'
+    )
+    expect(
+      screen.queryByRole('button', { name: personalAppendCheck })
+    ).to.equal(null)
+    expect(screen.getByRole('button', { name: 'Refresh GitHub Sync' })).to.exist
+    expect(fetchMock.callHistory.called('owner-personal-settle')).to.equal(
+      false
+    )
   })
 })

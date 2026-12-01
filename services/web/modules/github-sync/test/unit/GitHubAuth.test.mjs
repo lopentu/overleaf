@@ -147,6 +147,39 @@ describe('GitHub current credential lease', () => {
     }
   }
 
+  it('reads a stored recovery credential under its lease without refreshing it', async () => {
+    const current = {
+      read: vi.fn().mockResolvedValue({
+        userId,
+        github: encryptedToken,
+        githubRefresh: 'synthetic-refresh-blob',
+        connectionGeneration: generationId,
+      }),
+    }
+    app.credentials.findOne.mockReturnValueOnce(current)
+    const operation = vi.fn().mockResolvedValue('synthetic-observed')
+
+    expect(
+      await app.TokenManager.withStoredCredentialLease(userId, operation)
+    ).toBe('synthetic-observed')
+    expect(app.leased).toHaveBeenCalledExactlyOnceWith(
+      'githubSyncCredentials',
+      userId,
+      expect.any(Function)
+    )
+    expect(current.read).toHaveBeenCalledExactlyOnceWith('primary')
+    expect(app.credentials.findOne).toHaveBeenCalledTimes(1)
+    expect(app.encryptor.decryptToJson).toHaveBeenCalledExactlyOnceWith(
+      encryptedToken
+    )
+    expect(operation).toHaveBeenCalledExactlyOnceWith(
+      token,
+      generationId,
+      app.credentialLease
+    )
+    expect(app.fetchJson).not.toHaveBeenCalled()
+  })
+
   it('uses the current credential under the existing lease after the refresh-capable lookup', async () => {
     const initial = epoch(generationId)
     const current = lockedRecord(generationId)

@@ -30,6 +30,7 @@ import GitSyncUnlinkUnavailableModal from './git-sync-unlink-unavailable-modal'
 import GitSyncCannotExportModal from './git-sync-cannot-export-modal'
 import GitSyncDelegationModal from './git-sync-delegation-modal'
 import GitSyncRepositoryBindingModal from './git-sync-repository-binding-modal'
+import GitSyncPersonalAppendRecovery from './git-sync-personal-append-recovery'
 
 import {
   GitSyncModalStatus,
@@ -249,6 +250,16 @@ function GitSyncModal({
           )}
         </OLModalBody>
       )}
+
+      {show &&
+        capability?.personalAppendRecovery === true &&
+        (showAccessOptions || modalStatus === 'delegated-unavailable') && (
+          <GitSyncPersonalAppendRecovery
+            key={projectId}
+            projectId={projectId}
+            handleRefresh={() => setModalStatus('loading')}
+          />
+        )}
 
       {modalStatus === 'personal-unavailable' && (
         <OLModalFooter>

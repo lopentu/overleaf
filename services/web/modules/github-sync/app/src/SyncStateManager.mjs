@@ -503,6 +503,100 @@ async function writePersonalAppend(context, authorize, prior, change) {
   )
 }
 
+/**
+ * @typedef {{intent: Readonly<PersonalAppendIntent>, phase: 'prepared' | 'dispatching' | 'verified', commitOid?: string}} PersonalAppendRecovery
+ * @typedef {Pick<NonNullable<Awaited<ReturnType<typeof getProjectState>>>, '_id' | 'repoFullName' | 'repoId' | 'defaultBranchName' | 'personalMergeId' | 'lastSyncCommit' | 'lastSyncVersion' | 'mergeStatus' | 'pendingPull'>} PersonalAppendLink
+ */
+
+/**
+ * Resolve a journal only by its local link and claim. A legacy link can lack
+ * a numeric repository ID, so recovery discovery stays entirely local.
+ * @param {string} projectId
+ * @param {PersonalAppendLink} link
+ * @returns {Promise<PersonalAppendRecovery | null>}
+ */
+async function readPersonalAppendRecovery(projectId, link) {
+  const linkId = link._id.toString()
+  const attempt = z.uuid().safeParse(link.personalMergeId)
+  const branch = link.defaultBranchName
+  if (
+    !objectId.safeParse(projectId).success ||
+    !objectId.safeParse(linkId).success ||
+    !attempt.success ||
+    !branch ||
+    link.mergeStatus !== 'clean' ||
+    Object.hasOwn(link, 'pendingPull')
+  )
+    return null
+  const ref = `refs/heads/${branch}`
+  if (!fullRef.safeParse(ref).success) return null
+
+  const rows = await GitHubSyncRefUpdateLedgers.find({
+    ...(link.repoId == null ? { ref } : refLedgerKey(link.repoId, ref)),
+    'personal.projectId': projectId,
+    'personal.linkId': linkId,
+    'personal.attemptId': attempt.data,
+    'personal.append': { $exists: true },
+    pending: { $exists: false },
+  })
+    .read('primary')
+    .readConcern('majority')
+    .lean()
+    .maxTimeMS(3_000)
+    .limit(2)
+  if (rows.length !== 1) return null
+
+  const [row] = rows
+  const entry = row.personal
+  if (
+    !entry?.append ||
+    entry.projectId !== projectId ||
+    entry.linkId !== linkId ||
+    entry.attemptId !== attempt.data ||
+    row.ref !== ref ||
+    Object.hasOwn(row, 'pending')
+  )
+    return null
+
+  const { phase, commitOid, intentDigest, ...evidence } = entry.append
+  const parsed = personalAppendIntent.safeParse({
+    ...evidence,
+    projectId,
+    linkId,
+    attemptId: attempt.data,
+    repoId: row.repoId,
+    defaultBranchName: branch,
+  })
+  if (
+    !parsed.success ||
+    row._id !== refLedgerKey(row.repoId, ref)._id ||
+    parsed.data.repoFullName !== link.repoFullName ||
+    parsed.data.storedRepoId !== link.repoId ||
+    parsed.data.expectedHead !== link.lastSyncCommit ||
+    parsed.data.expectedVersion !== link.lastSyncVersion
+  )
+    return null
+
+  try {
+    const { intent, intentDigest: expectedDigest } = personalAppendContext(
+      parsed.data
+    )
+    if (intentDigest !== expectedDigest) return null
+    if (phase === 'verified' && typeof commitOid === 'string') {
+      validatePersonalAppendCommit(intent, commitOid)
+      return { intent, phase, commitOid }
+    }
+    if (
+      (phase === 'prepared' || phase === 'dispatching') &&
+      !Object.hasOwn(entry.append, 'commitOid')
+    )
+      return { intent, phase }
+  } catch {
+    return null
+  }
+  return null
+}
+
 /** @param {PersonalAppendIntent} input @param {AuthorizePersonalAppend} authorize */
 function preparePersonalAppend(input, authorize) {
   const context = personalAppendContext(input)
@@ -577,8 +671,14 @@ function verifyPersonalAppend(input, commitOid, authorize) {
  * @param {ReturnType<typeof personalAppendContext>} context
  * @param {string | null} commitOid
  * @param {AuthorizePersonalAppend} authorize
+ * @param {'dispatching' | 'verified'} [observedPhase]
  */
-async function settlePersonalAppend(context, commitOid, authorize) {
+async function settlePersonalAppend(
+  context,
+  commitOid,
+  authorize,
+  observedPhase
+) {
   const { intent, project, ledger, intentDigest } = context
   if ((await authorize(intent)) !== true) return false
   const { projectId, linkId, attemptId } = intent
@@ -606,8 +706,12 @@ async function settlePersonalAppend(context, commitOid, authorize) {
         {
           ...ledger,
           'personal.append.intentDigest': intentDigest,
-          'personal.append.phase': commitOid === null ? 'prepared' : 'verified',
-          'personal.append.commitOid': commitOid ?? { $exists: false },
+          'personal.append.phase':
+            observedPhase ?? (commitOid === null ? 'prepared' : 'verified'),
+          'personal.append.commitOid':
+            observedPhase === 'dispatching'
+              ? { $exists: false }
+              : (commitOid ?? { $exists: false }),
         },
         {
           $set: {
@@ -616,7 +720,11 @@ async function settlePersonalAppend(context, commitOid, authorize) {
               linkId,
               attemptId,
               intentDigest,
-              outcome: commitOid === null ? 'not-dispatched' : 'confirmed',
+              outcome: observedPhase
+                ? 'effect-observed'
+                : commitOid === null
+                  ? 'not-dispatched'
+                  : 'confirmed',
               ...(commitOid !== null && { commitOid }),
               finishedAt: new Date(),
             },
@@ -636,6 +744,23 @@ function finishPersonalAppend(input, commitOid, authorize) {
   const context = personalAppendContext(input)
   validatePersonalAppendCommit(context.intent, commitOid)
   return settlePersonalAppend(context, commitOid, authorize)
+}
+
+/**
+ * The receipt distinguishes observed effect from a confirmed provider response.
+ * @param {PersonalAppendIntent} input
+ * @param {'dispatching' | 'verified'} phase
+ * @param {string} commitOid
+ * @param {AuthorizePersonalAppend} authorize
+ */
+function settleObservedPersonalAppend(input, phase, commitOid, authorize) {
+  if (phase !== 'dispatching' && phase !== 'verified')
+    throw new OError('Invalid personal GitHub append recovery phase', {
+      status: 400,
+    })
+  const context = personalAppendContext(input)
+  validatePersonalAppendCommit(context.intent, commitOid)
+  return settlePersonalAppend(context, commitOid, authorize, phase)
 }
 
 /** @param {PersonalAppendIntent} input @param {AuthorizePersonalAppend} authorize */
@@ -1024,6 +1149,8 @@ export default {
   beginPersonalAppend,
   verifyPersonalAppend,
   finishPersonalAppend,
+  readPersonalAppendRecovery,
+  settleObservedPersonalAppend,
   retirePreparedPersonalAppend,
   markPersonalPreviewDiverged,
   claimProjectExport,

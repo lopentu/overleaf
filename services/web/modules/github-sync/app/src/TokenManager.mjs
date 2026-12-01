@@ -256,6 +256,21 @@ async function withFreshCredentialLease(userId, operation) {
   })
 }
 
+/**
+ * Read the current stored credential under the lock shared with disconnect
+ * and renewal, without sending an OAuth refresh request.
+ * @template T
+ * @param {UserId} userId
+ * @param {(token: string, generation: string | null, lease: import('../../../../app/src/infrastructure/LockManager.mjs').OwnedLease) => Promise<T>} operation
+ */
+function withStoredCredentialLease(userId, operation) {
+  return withCredentialLease(userId, async lease => {
+    await lease.assertHeldFor(1)
+    const { record, accessToken } = await readCredential(userId, true)
+    return operation(accessToken, record.connectionGeneration ?? null, lease)
+  })
+}
+
 export default {
   saveUserToken,
   getUserToken,
@@ -264,4 +279,5 @@ export default {
   withCredentialLock,
   withCredentialLease,
   withFreshCredentialLease,
+  withStoredCredentialLease,
 }

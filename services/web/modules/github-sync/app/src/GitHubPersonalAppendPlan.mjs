@@ -23,6 +23,12 @@ function contentDigest(files) {
   )
 }
 
+/** @param {unknown} snapshot */
+export function personalAppendHistoryDigest(snapshot) {
+  const files = historyFiles(snapshot)
+  return files ? contentDigest(files) : null
+}
+
 /** @param {Iterable<string>} paths */
 function parentDirectories(paths) {
   const directories = new Set()

@@ -81,8 +81,15 @@ from History, and records the attempt before the single provider dispatch.
 The staging scope allows up to 32 paths, 512 KiB per file, and 1 MiB of
 file bytes per append. It includes regular-file changes and preserves
 unchanged executable files. Interrupted or ambiguous attempts hold both
-reservations for separate recovery. Keep production enablement and
-mixed, manual-conflict, and provider acceptance in the release checklist.
+reservations for owner recovery. The owner can check a pending attempt
+from the GitHub Sync dialog. A prepared attempt can clear locally.
+Dispatched attempts require the same branch and expected Git tree, a
+single expected parent, and matching sealed History. The result records
+the observed effect and advances the checkpoint in the same transaction
+that clears both reservations. Recovery remains available when append
+writes are disabled on this image and base project delegation is enabled.
+Keep production enablement, mixed and conflict writes, and real provider
+acceptance in the release checklist.
 
 Explicit delegated sync accepts clean fast-forwards in one direction.
 Set `GITHUB_SYNC_DELEGATED_MIXED_WRITES_ENABLED=true` in the isolated

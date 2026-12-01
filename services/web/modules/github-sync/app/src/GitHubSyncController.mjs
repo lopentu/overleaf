@@ -353,10 +353,7 @@ async function delegationRecovery(req, res, read) {
   const { project_id: projectId } = req.params
   const ownerId = SessionManager.getLoggedInUserId(req.session)
   try {
-    if (
-      Settings.githubSync?.projectDelegationEnabled !== true ||
-      Settings.githubSync?.projectDelegationWritesEnabled !== true
-    )
+    if (Settings.githubSync?.projectDelegationEnabled !== true)
       return res.sendStatus(404)
     const { default: service } = await import('./GitHubDelegatedSync.mjs')
     if (read) return res.json(await service.recoveryState(projectId, ownerId))

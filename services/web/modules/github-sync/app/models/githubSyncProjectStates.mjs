@@ -232,7 +232,7 @@ const personalAppendOutcomeSchema = new Schema(
     intentDigest: { type: String, required: true, match: /^[0-9a-f]{64}$/ },
     outcome: {
       type: String,
-      enum: ['confirmed', 'not-dispatched'],
+      enum: ['confirmed', 'not-dispatched', 'effect-observed'],
       required: true,
     },
     commitOid: String,

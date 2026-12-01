@@ -47,6 +47,12 @@ const personalAppendActor = z.strictObject({
   linkId: objectId,
   attemptId: z.uuid().optional(),
 })
+const personalAppendRecovery = z.strictObject({
+  projectId: objectId,
+  ownerId: objectId,
+  linkId: objectId,
+  attemptId: z.uuid(),
+})
 const enableRequest = ownerChange.extend({
   expectedAuthority: z.strictObject({
     linkId: objectId,
@@ -87,6 +93,9 @@ const storedGrant = verifiedInstallation.extend({
 /** @typedef {Readonly<Awaited<ReturnType<typeof readPersonalAppendProject>>['binding'] & {connectionGeneration: string}>} PersonalAppendBinding */
 /** @typedef {Readonly<{binding: PersonalAppendBinding, assertOwned: (minimumMs: number, attemptId?: string) => Promise<number>}>} PersonalAppendAuthority */
 /** @typedef {<T>(action: PersonalAppendActor, operation: (token: string, authority: PersonalAppendAuthority) => Promise<T>) => Promise<T>} WithPersonalAppendAuthority */
+/** @typedef {(minimumMs: number) => Promise<Link>} ReauthorizePersonalAppendRecovery */
+/** @typedef {<T>(operation: (token: string, reauthorize: ReauthorizePersonalAppendRecovery) => Promise<T>) => Promise<T>} WithRecoveryOwnerCredential */
+/** @typedef {Readonly<{ownershipRevision: string | null, reauthorize: ReauthorizePersonalAppendRecovery, withOwnerCredential: WithRecoveryOwnerCredential}>} PersonalAppendRecoveryAuthority */
 
 function permissionDenied() {
   return new PermissionDeniedError('GitHub project delegation is unavailable', {
@@ -658,6 +667,99 @@ async function runAuthorizedOwnerRecovery(input, operation) {
   )
 }
 
+/**
+ * Keep the exact current owner and pending personal attempt under the project
+ * lease. A prepared retirement needs no GitHub credential.
+ * @template T
+ * @param {z.infer<typeof personalAppendRecovery>} input
+ * @param {(link: Link, authority: PersonalAppendRecoveryAuthority) => Promise<T>} operation
+ */
+async function runAuthorizedPersonalAppendRecovery(input, operation) {
+  const parsed = personalAppendRecovery.safeParse(input)
+  if (!parsed.success || Settings.githubSync?.projectDelegationEnabled !== true)
+    throw permissionDenied()
+  const { projectId, ownerId, linkId, attemptId } = parsed.data
+  return syncLock.promises.runWithLease(
+    'gitSync',
+    projectId,
+    /** @param {OwnedLease} project */ async project => {
+      const readCurrent = async () => {
+        if (Settings.githubSync?.projectDelegationEnabled !== true)
+          throw permissionDenied()
+        const { access, ownershipRevision } =
+          await currentProjectAccess(projectId)
+        if (access.getOwnerId().toString() !== ownerId) throw permissionDenied()
+        const link = await SyncStateManager.getProjectState(projectId)
+        if (
+          !link ||
+          link._id.toString() !== linkId ||
+          link.personalMergeId !== attemptId
+        )
+          throw changed()
+        requireNoPendingPull(link)
+        return { link, ownershipRevision }
+      }
+      const {
+        link: initialLink,
+        ownershipRevision: expectedOwnershipRevision,
+      } = await readCurrent()
+      const { repoId, repoFullName, defaultBranchName } = initialLink
+      await project.assertHeldFor(1)
+
+      /**
+       * @param {number} minimumMs
+       * @param {{lease: OwnedLease, generation: string | null}} [credential]
+       */
+      const recheck = async (minimumMs, credential) => {
+        if (!Number.isSafeInteger(minimumMs) || minimumMs <= 0)
+          throw permissionDenied()
+        const { link, ownershipRevision } = await readCurrent()
+        if (
+          ownershipRevision !== expectedOwnershipRevision ||
+          link.repoId !== repoId ||
+          link.repoFullName !== repoFullName ||
+          link.defaultBranchName !== defaultBranchName ||
+          (credential &&
+            (await TokenManager.getConnectionGeneration(ownerId)) !==
+              credential.generation)
+        )
+          throw changed()
+        const deadlines = await Promise.all([
+          project.assertHeldFor(minimumMs),
+          ...(credential ? [credential.lease.assertHeldFor(minimumMs)] : []),
+        ])
+        if (!(Math.min(...deadlines) - performance.now() >= minimumMs))
+          throw permissionDenied()
+        return link
+      }
+
+      /** @type {WithRecoveryOwnerCredential} */
+      const withOwnerCredential = async observe => {
+        await recheck(1)
+        return TokenManager.withStoredCredentialLease(
+          ownerId,
+          async (token, generation, lease) => {
+            /** @type {ReauthorizePersonalAppendRecovery} */
+            const reauthorize = minimumMs =>
+              recheck(minimumMs, { lease, generation })
+            await reauthorize(1)
+            return observe(token, reauthorize)
+          }
+        )
+      }
+
+      return operation(
+        initialLink,
+        Object.freeze({
+          ownershipRevision: expectedOwnershipRevision,
+          reauthorize: minimumMs => recheck(minimumMs),
+          withOwnerCredential,
+        })
+      )
+    }
+  )
+}
+
 function requirePersonalAppendPolicy() {
   if (
     Settings.githubSync?.projectDelegationEnabled !== true ||
@@ -806,5 +908,6 @@ export default {
   runAuthorizedMutation,
   runAuthorizedOwnerSettlement,
   runAuthorizedOwnerRecovery,
+  runAuthorizedPersonalAppendRecovery,
   runWithPersonalAppendProjectLease,
 }

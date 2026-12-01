@@ -35,6 +35,14 @@ const refEvidence = z.object({
   target: commitEvidence,
 })
 const noErrors = z.tuple([]).optional()
+const writePermission = z.enum(['WRITE', 'MAINTAIN', 'ADMIN'])
+const readPermission = z.enum([
+  'READ',
+  'TRIAGE',
+  'MODERATE',
+  'TRIAGE_PLUS',
+  ...writePermission.options,
+])
 const readReply = z.object({
   errors: noErrors,
   data: z.object({
@@ -43,7 +51,7 @@ const readReply = z.object({
       nameWithOwner: z.string(),
       isArchived: z.literal(false),
       isDisabled: z.literal(false),
-      viewerPermission: z.enum(['WRITE', 'MAINTAIN', 'ADMIN']),
+      viewerPermission: readPermission,
       defaultBranchRef: z.object({ id: nodeId }),
       ref: refEvidence,
     }),
@@ -90,6 +98,7 @@ const appendQuery = `mutation AppendPersonalCommit($input: CreateCommitOnBranchI
 
 /** @typedef {{ repoId: number, repositoryNodeId: string, repoFullName: string, defaultBranchName: string }} PersonalAppendRepository */
 /** @typedef {PersonalAppendRepository & { refId: string, headOid: string, headTreeOid: string }} PersonalAppendTarget */
+/** @typedef {PersonalAppendRepository & { refId: string, expectedHeadOid: string, expectedTreeOid: string, confirmedCommitOid?: string }} PersonalAppendObservation */
 /** @typedef {{ expectedHeadOid: string, expectedTreeOid: string, clientMutationId: string, message: { headline: string, body?: string }, additions: readonly { path: string, bytes: Buffer }[], deletions: readonly { path: string }[] }} PersonalAppendPlan */
 /** @typedef {(token: string, operationName: string, query: string, variables: Record<string, unknown>) => Promise<unknown>} PersonalGraphql */
 
@@ -223,8 +232,12 @@ function matchesRepositoryRef(ref, repository) {
 
 /** @param {PersonalGraphql} graphql */
 export function createPersonalAppendApi(graphql) {
-  /** @param {string} token @param {PersonalAppendRepository} repository */
-  async function readRef(token, repository) {
+  /**
+   * @param {string} token
+   * @param {PersonalAppendRepository} repository
+   * @param {'write' | 'read'} [access]
+   */
+  async function readRef(token, repository, access = 'write') {
     const route = repositoryRoute(repository.repoFullName)
     if (
       !token ||
@@ -245,6 +258,8 @@ export function createPersonalAppendApi(graphql) {
     if (!parsed.success) throw appendNotDispatched(true)
     const { node } = parsed.data.data
     if (
+      (access === 'write' &&
+        !writePermission.safeParse(node.viewerPermission).success) ||
       node.id !== repository.repositoryNodeId ||
       repositoryRoute(node.nameWithOwner)?.path !== route.path ||
       node.defaultBranchRef.id !== node.ref.id ||
@@ -253,6 +268,44 @@ export function createPersonalAppendApi(graphql) {
     )
       throw appendNotDispatched(true)
     return node.ref
+  }
+
+  /**
+   * Observe an exact, already-present result without dispatch or replay.
+   * A matching tree and parent alone do not establish who created the commit.
+   * @param {string} token
+   * @param {PersonalAppendObservation} observation
+   * @returns {Promise<string | null>}
+   */
+  async function observePersonalAppendCommit(token, observation) {
+    const bound = { ...observation }
+    const { refId, expectedHeadOid, expectedTreeOid, confirmedCommitOid } =
+      bound
+    if (
+      !nodeId.safeParse(refId).success ||
+      !oid.safeParse(expectedHeadOid).success ||
+      !oid.safeParse(expectedTreeOid).success ||
+      expectedTreeOid.length !== expectedHeadOid.length ||
+      (confirmedCommitOid !== undefined &&
+        (!oid.safeParse(confirmedCommitOid).success ||
+          confirmedCommitOid.length !== expectedHeadOid.length ||
+          confirmedCommitOid === expectedHeadOid))
+    )
+      return null
+
+    const observed = await readRef(token, bound, 'read').catch(() => null)
+    if (
+      !observed ||
+      observed.id !== refId ||
+      !matchesCommit(
+        observed.target,
+        confirmedCommitOid ?? observed.target.oid,
+        expectedHeadOid,
+        expectedTreeOid
+      )
+    )
+      return null
+    return observed.target.oid
   }
 
   /** @param {string} token @param {PersonalAppendRepository} repository @returns {Promise<PersonalAppendTarget>} */
@@ -347,5 +400,9 @@ export function createPersonalAppendApi(graphql) {
     return { commitOid }
   }
 
-  return { getPersonalAppendTarget, appendPersonalCommit }
+  return {
+    getPersonalAppendTarget,
+    appendPersonalCommit,
+    observePersonalAppendCommit,
+  }
 }

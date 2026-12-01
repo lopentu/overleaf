@@ -38,6 +38,7 @@ export type GitSyncCapability = {
   personal: 'ready' | 'connect' | 'no-permission' | 'unchecked'
   delegated: { revision: string; cleanWrites?: true } | null
   manage: GitSyncDelegationSettings | null
+  personalAppendRecovery?: true
 }
 
 export type ProjectSyncState = {

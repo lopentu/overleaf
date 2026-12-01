@@ -109,22 +109,20 @@ export default {
         AuthorizationMiddleware.ensureUserCanAdminProject,
         GitHubSyncController.revokeDelegation
       )
-      if (Settings.githubSync.projectDelegationWritesEnabled === true) {
-        const recoveryRoute =
-          '/project/:project_id/github-sync/delegation/recovery'
-        webRouter.get(
-          recoveryRoute,
-          AuthenticationController.requireLogin(),
-          AuthorizationMiddleware.ensureUserCanAdminProject,
-          GitHubSyncController.getDelegationRecovery
-        )
-        webRouter.post(
-          recoveryRoute,
-          AuthenticationController.requireLogin(),
-          AuthorizationMiddleware.ensureUserCanAdminProject,
-          GitHubSyncController.recoverDelegation
-        )
-      }
+      const recoveryRoute =
+        '/project/:project_id/github-sync/delegation/recovery'
+      webRouter.get(
+        recoveryRoute,
+        AuthenticationController.requireLogin(),
+        AuthorizationMiddleware.ensureUserCanAdminProject,
+        GitHubSyncController.getDelegationRecovery
+      )
+      webRouter.post(
+        recoveryRoute,
+        AuthenticationController.requireLogin(),
+        AuthorizationMiddleware.ensureUserCanAdminProject,
+        GitHubSyncController.recoverDelegation
+      )
     }
 
     // unlink Git repo from Git server
