@@ -1287,15 +1287,19 @@ async function exportChangesToGit({
   checkOutgoingPaths?.([...upsertPaths, ...deletePaths])
 
   const limit = pLimit(api.maxConcurrency)
-  const upsertEntries = await Promise.all(
-    upsertPaths.map(path =>
-      limit(async () => {
-        const buffer = await readBlob(path)
-        const sha = await api.uploadBlob(token, repoFullName, buffer)
-        return { path, sha }
-      })
-    )
+  const uploads = upsertPaths.map(path =>
+    limit(async () => {
+      const buffer = await readBlob(path)
+      const sha = await api.uploadBlob(token, repoFullName, buffer)
+      return { path, sha }
+    })
   )
+  const upsertEntries = await Promise.all(uploads).catch(async error => {
+    // The limiter keeps running queued work after a rejection. Wait before
+    // returning the failure to the caller that owns the reservation.
+    await Promise.allSettled(uploads)
+    throw error
+  })
 
   const deleteEntries = deletePaths.map(path => ({ path, sha: null }))
   const entries = [...deleteEntries, ...upsertEntries]

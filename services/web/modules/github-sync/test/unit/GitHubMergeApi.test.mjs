@@ -98,6 +98,30 @@ describe('GitHub merge response and export visibility', () => {
     expect(test.fetchJson).toHaveBeenCalledTimes(3)
   })
 
+  it.each([409, 422])(
+    'treats GraphQL transport status %s as an uncertain ref update',
+    async status => {
+      const target = {
+        repoId: 42,
+        repositoryNodeId: 'R_synthetic',
+        repoFullName: repo,
+        defaultBranchName: 'main',
+      }
+      test.fetchJson.mockRejectedValueOnce(
+        new test.RequestFailedError(status, 'synthetic transport response')
+      )
+      await assert.rejects(
+        test.api.updatePersonalRef(token, target, 'main', source, head),
+        /ref outcome could not be verified/
+      )
+      expect(
+        test.fetchJson.mock.calls.map(
+          ([, request]) => request.json.operationName
+        )
+      ).toEqual(['UpdatePersonalRef'])
+    }
+  )
+
   it('classifies a readback conflict as an uncertain dispatched ref update', async () => {
     const target = {
       repoId: 42,

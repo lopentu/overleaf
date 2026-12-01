@@ -7,6 +7,7 @@ import {
 import { randomUUID } from 'node:crypto'
 import { withProviderHttpsAgent } from '../../../../app/src/Features/Integrations/ProviderHttpsAgent.mjs'
 import logger from '@overleaf/logger'
+import OError from '@overleaf/o-error'
 import Settings from '@overleaf/settings'
 
 import {
@@ -484,7 +485,12 @@ function dispatchPersonalRefMutation(token, operationName, query, variables) {
   return personalRefGraphql(token, operationName, query, variables).catch(
     error => {
       // A transport status does not prove that GraphQL rejected this mutation.
-      if (error instanceof GitConflictError) throw refNotVerified()
+      if (
+        error instanceof GitConflictError ||
+        (error instanceof ProviderRequestError &&
+          OError.getFullInfo(error)?.status === 422)
+      )
+        throw refNotVerified()
       throw error
     }
   )

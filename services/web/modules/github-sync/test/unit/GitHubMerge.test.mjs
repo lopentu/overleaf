@@ -294,6 +294,65 @@ describe('GitHub merge and recovery', () => {
     expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
   })
 
+  it('keeps the personal reservation until running and queued uploads settle after a failure', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    const paths = ['one.tex', 'two.tex', 'three.tex']
+    test.history.getProjectFileTreeDiff.mockResolvedValue(
+      paths.map(pathname => ({ operation: 'edited', pathname }))
+    )
+    test.history.getPathsAtVersion.mockResolvedValue({ paths })
+
+    /** @type {PromiseWithResolvers<string>[]} */
+    const uploads = paths.map(() => Promise.withResolvers())
+    const pairStarted = Promise.withResolvers()
+    const queuedStarted = Promise.withResolvers()
+    test.provider.uploadBlob
+      .mockImplementationOnce(() => uploads[0].promise)
+      .mockImplementationOnce(() => {
+        pairStarted.resolve(undefined)
+        return uploads[1].promise
+      })
+      .mockImplementationOnce(() => {
+        queuedStarted.resolve(undefined)
+        return uploads[2].promise
+      })
+
+    const firstFailure = new Error('first synthetic upload failure')
+    const reported = test
+      .doGitMerge(userId, projectId, 'fixture')
+      .catch(error => error)
+    const nextTurn = () => new Promise(resolve => setImmediate(resolve))
+    try {
+      await pairStarted.promise
+      expect(test.provider.uploadBlob).toHaveBeenCalledTimes(2)
+      uploads[1].reject(firstFailure)
+      await queuedStarted.promise
+      await nextTurn()
+      expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+
+      uploads[0].reject(new Error('later synthetic upload failure'))
+      await nextTurn()
+      expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+    } finally {
+      for (const upload of uploads) upload.resolve('synthetic-blob')
+      await reported
+    }
+    expect(await reported).toBe(firstFailure)
+    expect(test.store.releasePersonalMerge).toHaveBeenCalledOnce()
+    expect(test.provider.createTree).not.toHaveBeenCalled()
+    expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
+  })
+
   it('retains the reservation when the owned local checkpoint cannot be verified', async () => {
     const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
     test.settings.githubSync.projectDelegationWritesEnabled = true
