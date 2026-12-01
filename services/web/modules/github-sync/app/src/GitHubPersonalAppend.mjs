@@ -6,6 +6,8 @@ import {
 } from './GitHubAppInstallationClient.mjs'
 import { ProviderRequestError } from './GitSyncErrors.mjs'
 
+export const personalGraphqlRequestTimeoutMs = 10_000
+
 // Application limits for the first guarded append, pending provider qualification.
 export const personalAppendLimits = Object.freeze({
   files: 32,
@@ -271,7 +273,7 @@ export function createPersonalAppendApi(graphql) {
    * @param {string} token
    * @param {PersonalAppendTarget} target
    * @param {PersonalAppendPlan} plan
-   * @param {() => Promise<void>} beforeDispatch
+   * @param {() => Promise<number>} beforeDispatch Returns the owned deadline on the performance clock.
    */
   async function appendPersonalCommit(token, target, plan, beforeDispatch) {
     if (typeof beforeDispatch !== 'function') throw appendNotDispatched(false)
@@ -290,7 +292,15 @@ export function createPersonalAppendApi(graphql) {
     )
       throw appendNotDispatched(true)
 
-    await beforeDispatch()
+    const deadline = await beforeDispatch()
+    if (
+      !Number.isFinite(deadline) ||
+      !(deadline - performance.now() >= personalGraphqlRequestTimeoutMs)
+    )
+      throw new ProviderRequestError(
+        'GitHub personal append authority expired before dispatch',
+        { status: 409, providerMutation: 'not-dispatched' }
+      )
     const reply = await graphql(
       token,
       'AppendPersonalCommit',

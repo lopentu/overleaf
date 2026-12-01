@@ -4,7 +4,10 @@ import {
   GitHubPersonalMergePendingError,
 } from './GitSyncErrors.mjs'
 import api from './GitHubApiClient.mjs'
-import { personalAppendLimits } from './GitHubPersonalAppend.mjs'
+import {
+  personalAppendLimits,
+  personalGraphqlRequestTimeoutMs,
+} from './GitHubPersonalAppend.mjs'
 import {
   expectedPersonalAppendTree,
   planPersonalAppendFiles,
@@ -13,8 +16,9 @@ import HistoryManager from './HistoryManager.mjs'
 import SyncStateManager from './SyncStateManager.mjs'
 
 const databaseBudgetMs = 5_000
-// GitHubApiClient's personal GraphQL transport bounds a request at 10 seconds.
-const dispatchBudgetMs = 11_000
+// Leave a margin for the handoff from the lease check to the HTTP transport.
+const dispatchBudgetMs = personalGraphqlRequestTimeoutMs + 1_000
+const dispatchBudgetWithCommitMs = dispatchBudgetMs + 3_000
 
 /** @typedef {import('./SyncStateManager.mjs').PersonalAppendIntent} AppendIntent */
 /** @typedef {Omit<AppendIntent, 'refNodeId' | 'expectedTreeOid' | 'snapshotDigest'>} AppendBaseline */
@@ -24,7 +28,7 @@ const dispatchBudgetMs = 11_000
  * and acting credential leases. The ledger owns settlement of both claims.
  * @param {{baseline: AppendBaseline, token: string,
  *   message: {headline: string, body?: string},
- *   assertOwned: (minimumMs: number, attemptId?: string) => Promise<number | void>}} input
+ *   assertOwned: (minimumMs: number, attemptId?: string) => Promise<number>}} input
  * @returns {Promise<boolean>} Whether the append settled both claims.
  */
 export async function runPersonalAppend({
@@ -42,6 +46,10 @@ export async function runPersonalAppend({
   } = baseline
   const authorize = async () => {
     await assertOwned(databaseBudgetMs, attemptId)
+    return true
+  }
+  const authorizeDispatch = async () => {
+    await assertOwned(dispatchBudgetWithCommitMs, attemptId)
     return true
   }
   await authorize()
@@ -109,11 +117,14 @@ export async function runPersonalAppend({
       async () => {
         if (
           dispatchAdmitted ||
-          !(await SyncStateManager.beginPersonalAppend(intent, authorize))
+          !(await SyncStateManager.beginPersonalAppend(
+            intent,
+            authorizeDispatch
+          ))
         )
           throw new GitHubPersonalMergePendingError()
         dispatchAdmitted = true
-        await assertOwned(dispatchBudgetMs, attemptId)
+        return assertOwned(dispatchBudgetMs, attemptId)
       }
     )
     commitOid = result.commitOid

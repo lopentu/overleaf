@@ -128,7 +128,7 @@ describe('guarded personal GitHub append', () => {
     message: 'GitHub personal append outcome could not be verified',
     info: { providerMutation: 'uncertain', status: 502 },
   }
-  const authorize = () => Promise.resolve()
+  const authorize = () => Promise.resolve(performance.now() + 60_000)
 
   it('reads the qualified default ref ID and tree inside the verified repository node', async () => {
     test.fetchJson.mockResolvedValueOnce(initial)
@@ -285,6 +285,30 @@ describe('guarded personal GitHub append', () => {
     expect(
       test.fetchJson.mock.calls.map(([, options]) => options.json.operationName)
     ).toEqual(['ReadPersonalAppendRef'])
+  })
+
+  it.each([
+    ['expired', -1],
+    ['shorter than the full provider timeout', 9_999],
+    ['positive infinity', Infinity],
+    ['negative infinity', -Infinity],
+    ['not a number', NaN],
+  ])('does not dispatch with a deadline that is %s', async (_, remainingMs) => {
+    test.fetchJson
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(written(appended))
+      .mockResolvedValueOnce(read(ref(appended)))
+    const beforeDispatch = vi.fn(async () => performance.now() + remainingMs)
+
+    await assert.rejects(
+      test.api.appendPersonalCommit(token, target, append, beforeDispatch),
+      {
+        message: 'GitHub personal append authority expired before dispatch',
+        info: { providerMutation: 'not-dispatched', status: 409 },
+      }
+    )
+    expect(beforeDispatch).toHaveBeenCalledTimes(1)
+    expect(test.fetchJson).toHaveBeenCalledTimes(1)
   })
 
   it.each([

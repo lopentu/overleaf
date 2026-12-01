@@ -45,6 +45,7 @@ const membershipGeneration = z.uuid()
 const personalAppendActor = z.strictObject({
   actorId: objectId,
   linkId: objectId,
+  attemptId: z.uuid().optional(),
 })
 const enableRequest = ownerChange.extend({
   expectedAuthority: z.strictObject({
@@ -733,7 +734,11 @@ async function runWithPersonalAppendProjectLease(projectId, operation) {
         if (!parsed.success) throw permissionDenied()
         const action = parsed.data
         await project.assertHeldFor(1)
-        const initial = await readPersonalAppendProject(projectId, action)
+        const initial = await readPersonalAppendProject(
+          projectId,
+          action,
+          action.attemptId
+        )
         return TokenManager.withFreshCredentialLease(
           action.actorId,
           async (token, connectionGeneration, credential) => {
@@ -742,8 +747,13 @@ async function runWithPersonalAppendProjectLease(projectId, operation) {
               connectionGeneration,
             })
             /** @type {PersonalAppendAuthority['assertOwned']} */
-            const assertOwned = async (minimumMs, attemptId) => {
+            const assertOwned = async (
+              minimumMs,
+              attemptId = action.attemptId
+            ) => {
               if (
+                (action.attemptId !== undefined &&
+                  attemptId !== action.attemptId) ||
                 !Number.isSafeInteger(minimumMs) ||
                 minimumMs <= 0 ||
                 (attemptId !== undefined &&

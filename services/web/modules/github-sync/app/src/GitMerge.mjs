@@ -117,69 +117,65 @@ async function doPersonalMerge(
   if (!link) throw new GitNotLinkedError(projectId)
   requireNoPendingPull(link)
   requireNoPersonalMerge(link)
-  const run = async (token, appendAuthority) => {
-    const target = await verifyPersonalRepository(token, link)
-    const binding = {
-      repoId: target.repoId,
-      repoFullName: target.repoFullName,
-      defaultBranchName: target.defaultBranchName,
-      ...(link.repoId === undefined ? {} : { storedRepoId: link.repoId }),
-    }
-    const attemptId = randomUUID()
-    if (
-      !(await SyncStateManager.claimPersonalMerge(
-        projectId,
-        link._id,
-        attemptId,
-        binding
-      ))
-    )
-      throw new GitHubPersonalMergePendingError()
-    let mutationStarted = false
-    let settled = false
-    const reservation = {
-      token,
-      target,
-      binding,
-      appendAuthority,
-      linkId: link._id,
-      attemptId,
-      markMutation: () => {
-        mutationStarted = true
-      },
-      markSettled: () => {
-        settled = true
-      },
-    }
-    const release = () =>
-      SyncStateManager.releasePersonalMerge(
-        projectId,
-        link._id,
-        attemptId,
-        binding
-      )
-    let result
-    try {
-      result = await doGitMergeWithoutLock(
-        userId,
-        projectId,
-        message,
-        claimConflictIsResolved,
-        undefined,
-        reservation
-      )
-    } catch (error) {
-      // A failed request can hide a ref mutation or a partial local import.
-      if (!mutationStarted) await release().catch(() => false)
-      throw error
-    }
-    if (!settled && !(await release()))
-      throw new GitHubPersonalMergePendingError()
-    return result
+  const token = await TokenManager.getUserToken(userId)
+  const target = await verifyPersonalRepository(token, link)
+  const binding = {
+    repoId: target.repoId,
+    repoFullName: target.repoFullName,
+    defaultBranchName: target.defaultBranchName,
+    ...(link.repoId === undefined ? {} : { storedRepoId: link.repoId }),
   }
-  if (withAuthority && link.mergeStatus === 'clean' && !claimConflictIsResolved)
-    return withAuthority({ actorId: userId, linkId: link._id.toString() }, run)
-  return run(await TokenManager.getUserToken(userId))
+  const attemptId = randomUUID()
+  if (
+    !(await SyncStateManager.claimPersonalMerge(
+      projectId,
+      link._id,
+      attemptId,
+      binding
+    ))
+  )
+    throw new GitHubPersonalMergePendingError()
+  let mutationStarted = false
+  let settled = false
+  const reservation = {
+    token,
+    target,
+    binding,
+    withAppendAuthority: withAuthority,
+    linkId: link._id,
+    attemptId,
+    markMutation: () => {
+      mutationStarted = true
+    },
+    markSettled: () => {
+      settled = true
+    },
+  }
+  const release = () =>
+    SyncStateManager.releasePersonalMerge(
+      projectId,
+      link._id,
+      attemptId,
+      binding
+    )
+  let result
+  try {
+    result = await doGitMergeWithoutLock(
+      userId,
+      projectId,
+      message,
+      claimConflictIsResolved,
+      undefined,
+      reservation
+    )
+  } catch (error) {
+    // A failed request can hide a ref mutation or a partial local import.
+    if (!mutationStarted) await release().catch(() => false)
+    throw error
+  }
+  if (!settled && !(await release()))
+    throw new GitHubPersonalMergePendingError()
+  return result
 }
 
 async function doGitMergeWithoutLock(
@@ -385,33 +381,42 @@ async function resolveCleanSyncState(
   }
 
   const reservation = projectSyncState.reservation
-  const authority = reservation?.appendAuthority
-  if (authority && defaultBranchHead === projectSyncState.lastSyncCommit) {
-    const { ownerId, actorId, ownershipRevision, connectionGeneration } =
-      authority.binding
+  const withAuthority = reservation?.withAppendAuthority
+  if (withAuthority && defaultBranchHead === projectSyncState.lastSyncCommit) {
     if (typeof message !== 'string')
       throw new OError('Invalid GitHub commit message', { status: 400 })
     const [headline, ...lines] = message.replaceAll('\r\n', '\n').split('\n')
     const body = lines.join('\n').replace(/^\n/, '')
-    const complete = await runPersonalAppend({
-      baseline: {
-        ...reservation.binding,
-        projectId,
+    const complete = await withAuthority(
+      {
+        actorId: userId,
         linkId: reservation.linkId.toString(),
         attemptId: reservation.attemptId,
-        repositoryNodeId: reservation.target.repositoryNodeId,
-        ownerId,
-        actorId,
-        ownershipRevision,
-        connectionGeneration,
-        expectedHead: defaultBranchHead,
-        expectedVersion: projectSyncState.lastSyncVersion,
-        intendedVersion: currentVersion,
       },
-      token,
-      message: { headline, ...(body && { body }) },
-      assertOwned: authority.assertOwned,
-    })
+      (appendToken, authority) => {
+        const { ownerId, actorId, ownershipRevision, connectionGeneration } =
+          authority.binding
+        return runPersonalAppend({
+          baseline: {
+            ...reservation.binding,
+            projectId,
+            linkId: reservation.linkId.toString(),
+            attemptId: reservation.attemptId,
+            repositoryNodeId: reservation.target.repositoryNodeId,
+            ownerId,
+            actorId,
+            ownershipRevision,
+            connectionGeneration,
+            expectedHead: defaultBranchHead,
+            expectedVersion: projectSyncState.lastSyncVersion,
+            intendedVersion: currentVersion,
+          },
+          token: appendToken,
+          message: { headline, ...(body && { body }) },
+          assertOwned: authority.assertOwned,
+        })
+      }
+    )
     if (complete) reservation.markSettled()
     else
       await saveSyncCheckpoint(projectSyncState, {

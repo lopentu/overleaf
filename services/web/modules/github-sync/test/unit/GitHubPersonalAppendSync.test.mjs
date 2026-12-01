@@ -49,7 +49,7 @@ const baseline = {
 const priorTree = '6b4d9612602e59ca4a15aa6c93f7a68ec1dced68'
 const expectedTree = 'ffe1e8d7f112c97c4ba16c2160bb1c82e1aba039'
 const nextCommit = '6'.repeat(40)
-const assertOwned = vi.fn(async () => {})
+const assertOwned = vi.fn(async (/** @type {number} */ minimumMs) => minimumMs)
 const append = vi.mocked(api.appendPersonalCommit)
 const store = vi.mocked(SyncStateManager)
 const history = vi.mocked(HistoryManager)
@@ -67,7 +67,7 @@ function run() {
 beforeEach(() => {
   vi.resetAllMocks()
   events.length = 0
-  assertOwned.mockResolvedValue(undefined)
+  assertOwned.mockResolvedValue(Number.MAX_SAFE_INTEGER)
   vi.mocked(api.getPersonalAppendTarget).mockResolvedValue({
     repoId: 71,
     repoFullName: baseline.repoFullName,
@@ -169,6 +169,27 @@ describe('Personal GitHub append orchestration', () => {
     expect(append).toHaveBeenCalledOnce()
     expect(store.beginPersonalAppend).toHaveBeenCalledOnce()
     expect(store.retirePreparedPersonalAppend).not.toHaveBeenCalled()
+    expect(store.verifyPersonalAppend).not.toHaveBeenCalled()
+  })
+
+  it('retires a prepared attempt when the lease is too short for a complete dispatch', async () => {
+    assertOwned.mockImplementation(async minimumMs => {
+      if (minimumMs > 7_000)
+        throw new Error('too little lease time for the request')
+      return 7_000
+    })
+    store.beginPersonalAppend.mockImplementation((intent, authorize) =>
+      authorize(intent)
+    )
+    append.mockImplementation(async (_, __, ___, beforeDispatch) => {
+      await beforeDispatch()
+      events.push('post')
+      return { commitOid: nextCommit }
+    })
+
+    await assert.rejects(run(), /too little lease time/)
+    expect(events).not.toContain('post')
+    expect(store.retirePreparedPersonalAppend).toHaveBeenCalledOnce()
     expect(store.verifyPersonalAppend).not.toHaveBeenCalled()
   })
 

@@ -1,5 +1,8 @@
 import { parseTokenResponse } from './GitHubOAuthGrant.mjs'
-import { createPersonalAppendApi } from './GitHubPersonalAppend.mjs'
+import {
+  createPersonalAppendApi,
+  personalGraphqlRequestTimeoutMs,
+} from './GitHubPersonalAppend.mjs'
 import {
   repositoryMetadata,
   repositoryNodeId,
@@ -470,7 +473,7 @@ function personalRefGraphql(token, operationName, query, variables) {
       headers: buildHeaders(token),
       redirect: 'error',
       size: 64 * 1024,
-      signal: AbortSignal.timeout(EXACT_REPOSITORY_READ_TIMEOUT_MS),
+      signal: AbortSignal.timeout(personalGraphqlRequestTimeoutMs),
       json: { operationName, query, variables },
     },
     operationName

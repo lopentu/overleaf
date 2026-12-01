@@ -250,7 +250,7 @@ describe('GitHub merge and recovery', () => {
       test.runWithPersonalAppendProjectLease
     ).toHaveBeenCalledExactlyOnceWith(projectId, expect.any(Function))
     expect(test.appendAuthority).toHaveBeenCalledExactlyOnceWith(
-      { actorId: userId, linkId },
+      { actorId: userId, linkId, attemptId: expect.any(String) },
       expect.any(Function)
     )
     expect(test.runPersonalAppend).toHaveBeenCalledExactlyOnceWith({
@@ -278,6 +278,44 @@ describe('GitHub merge and recovery', () => {
     expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
     expect(test.provider.uploadBlob).not.toHaveBeenCalled()
     expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
+  })
+
+  it('keeps no-op and pull sync available without append-specific actor metadata', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    Object.assign(test.settings.githubSync, {
+      projectDelegationEnabled: true,
+      projectDelegationWritesEnabled: true,
+      personalAppendEnabled: true,
+    })
+    test.appendAuthority.mockRejectedValue(
+      new Error('older credential generation')
+    )
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    test.history.latestVersion.mockResolvedValue(1)
+    test.provider.getPersonalRefHead
+      .mockResolvedValueOnce(prior)
+      .mockResolvedValue(remote)
+
+    assert.equal(
+      (await test.doGitMerge(userId, projectId, 'fixture')).mergeStatus,
+      'clean'
+    )
+    test.store.getProjectState.mockResolvedValue(link)
+    assert.equal(
+      (await test.doGitMerge(userId, projectId, 'fixture')).mergeStatus,
+      'clean'
+    )
+    expect(test.appendAuthority).not.toHaveBeenCalled()
+    expect(test.runPersonalAppend).not.toHaveBeenCalled()
+    expect(test.store.releasePersonalMerge).toHaveBeenCalledTimes(2)
   })
 
   it('rejects a stale stored repository ID before reserving or using the linked repo', async () => {
