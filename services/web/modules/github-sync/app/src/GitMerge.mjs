@@ -398,6 +398,19 @@ async function resolveCleanSyncState(
 
   let conflictBase = defaultBranchHead
   if (defaultBranchHead === projectSyncState.lastSyncCommit) {
+    // Git object preparation may outlast the branch head we first observed.
+    if (
+      projectSyncState.target &&
+      (await readSyncBranch(projectSyncState, token, defaultBranchName)) !==
+        defaultBranchHead
+    ) {
+      throw new GitConflictError(
+        'GitHub branch changed before sync. Retry sync.',
+        {
+          status: 409,
+        }
+      )
+    }
     let fastForwarded = false
     try {
       await updateSyncBranch(

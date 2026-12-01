@@ -213,6 +213,34 @@ describe('GitHub merge and recovery', () => {
     expect(test.provider.getPersonalRefHead).not.toHaveBeenCalled()
   })
 
+  it('releases the reservation when the exact head moves before dispatch', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    test.provider.getPersonalRefHead
+      .mockResolvedValueOnce(prior)
+      .mockResolvedValueOnce(remote)
+
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /GitHub branch changed before sync/
+    )
+    expect(test.provider.getPersonalRefHead).toHaveBeenCalledTimes(2)
+    expect(test.provider.createCommit).toHaveBeenCalledOnce()
+    expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
+    expect(test.provider.mergePersonalRef).not.toHaveBeenCalled()
+    expect(test.store.updatePersonalMergeCheckpoint).not.toHaveBeenCalled()
+    expect(test.store.releasePersonalMerge).toHaveBeenCalledOnce()
+  })
+
   it('keeps both reservations on an ambiguous ref update, without retrying it', async () => {
     const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
     test.settings.githubSync.projectDelegationWritesEnabled = true
