@@ -128,10 +128,11 @@ export async function runDelegatedCleanSync(client, input) {
       const ref = `refs/heads/${scope.defaultBranchName}`
 
       async function requireNoPendingRef() {
-        if (
-          (await SyncStateManager.getRefUpdateLedger(scope.repoId, ref))
-            ?.pending
+        const ledger = await SyncStateManager.getRefUpdateLedger(
+          scope.repoId,
+          ref
         )
+        if (ledger?.pending || ledger?.personal)
           throw new OError('GitHub ref requires settlement', {
             status: 409,
             githubDelegationProblem: 'ref-pending',

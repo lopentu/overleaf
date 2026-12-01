@@ -29,6 +29,7 @@ export const pullRecoveryEvidence = z.strictObject({
   repoId: z.number().int().positive(),
   repoFullName: z.string().min(1).max(140),
   defaultBranchName: z.string().min(1).max(1024),
+  installationId: z.number().int().positive().optional(),
   baseCommit: gitHash,
   baseVersion: version,
   snapshotDigest: digest,

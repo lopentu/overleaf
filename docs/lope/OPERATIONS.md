@@ -62,18 +62,32 @@ only after the private acceptance in the release checklist.
 The private write gate is separate. Set
 `GITHUB_SYNC_DELEGATED_WRITES_ENABLED=true` only in the isolated acceptance
 environment after all Web workers serve the same release and earlier personal
-sync operations have drained. With this gate, explicit delegated sync accepts
-clean fast-forwards in one direction. Mixed changes and manual conflict
-resolution require review. The project recovery endpoint uses the logged-in
-owner and exact attempt ID. The owner can list attempts with GET and submit
-a named attempt with CSRF-protected POST at
-`/project/:project_id/github-sync/delegation/recovery`.
+sync operations have drained. While this gate is enabled, personal sync and
+delegated ref writes reserve the exact repository and branch together with the
+project. The connected project owner must prove current GitHub push
+permission on that exact repository and branch before granting delegation
+and admitting a delegated write.
 
-When a personal sync is interrupted and leaves its durable claim, review the
-original operation and its Overleaf and GitHub outcomes. An operator may
-release only the exact claim after verifying that the original Web worker can
-no longer make changes and documenting the verified checkpoints. An expired
-Redis lock alone does not establish either condition.
+Explicit delegated sync accepts clean fast-forwards in one direction.
+Set `GITHUB_SYNC_DELEGATED_MIXED_WRITES_ENABLED=true` in the isolated
+acceptance environment to check disjoint edits to existing text files in
+both directions. Overlapping changes and structural edits require review.
+Delegated publication uses the GitHub App installation token, the exact
+repository node ID and a single non-force update with the expected previous
+head. Read back the exact branch before settling the journal.
+[GitHub atomic ref update](https://docs.github.com/en/graphql/reference/git#updaterefs).
+
+The recovery endpoint uses the logged-in owner and exact attempt ID.
+The owner can list attempts with GET and submit a named attempt with
+CSRF-protected POST at `/project/:project_id/github-sync/delegation/recovery`.
+An exact completed outcome can be settled after scoped reads of both sides.
+An ambiguous outcome remains pending for review.
+
+When a personal sync is interrupted, review the original worker, the project
+attempt, the repository reservation and both checkpoints. Release the
+matching project and repository records together only after verifying the
+original worker has stopped and documenting both sides. A Redis lock expiry
+does not verify the outcome.
 
 ## Recovery and rollback
 
@@ -86,11 +100,10 @@ explicit health and useful-workflow acceptance. Preserve failed evidence private
 
 Read AGENTS.md, DEVELOPMENT.md and the foundation design/plan under
 ../superpowers/. Record exact build/source pins, check coverage, unresolved
-issues and the next acceptance action. Update Git/fleet/Notion after any live
-change and re-fetch every written record. Git, provider, SMTP and Google Drive
-acceptance, untrusted compilation and complete hosted parity remain open;
-accepting the serving image does not qualify those capabilities or promote the
-candidate.
+issues and the next acceptance action. Update Git, fleet and Notion after a
+live change and re-fetch every written record. Use the release checklist in
+the fleet repository for current production acceptance, remaining provider
+and transfer checks, and deployment decisions.
 
 ## GitHub export and conflict recovery
 

@@ -20,6 +20,8 @@ const mocks = vi.hoisted(() => ({
   prepare: vi.fn(),
   fetch: vi.fn(),
   pending: vi.fn(),
+  observedHead: '',
+  observedNodeId: '',
 }))
 vi.mock('@overleaf/settings', () => ({ default: mocks.settings }))
 vi.mock('node:perf_hooks', () => ({ performance: { now: () => mocks.now } }))
@@ -53,6 +55,7 @@ const verified = {
   repoFullName: 'lab/synthetic',
   defaultBranchName: 'release/main',
   installationId: 23,
+  repositoryNodeId: 'R_kgDOSyntheticOnly',
 }
 const scope = { ...verified, revision: request.expectedRevision }
 const token = 'synthetic-scoped-app-token'
@@ -87,9 +90,41 @@ beforeEach(() => {
   mocks.ownerProof.mockResolvedValue(35_000)
   mocks.branch.mockResolvedValue(request.expectedHead)
   mocks.prepare.mockImplementation((_, __, options) => options)
-  mocks.fetch.mockResolvedValue({
-    response: { status: 200 },
-    json: { ref, object: { sha: request.intendedHead } },
+  mocks.observedHead = request.intendedHead
+  mocks.observedNodeId = verified.repositoryNodeId
+  mocks.fetch.mockImplementation((_, options) => {
+    if (options.json.operationName === 'UpdateDelegatedRef') {
+      return {
+        response: { status: 200 },
+        json: {
+          data: {
+            updateRefs: {
+              clientMutationId: options.json.variables.input.clientMutationId,
+            },
+          },
+        },
+      }
+    }
+    return {
+      response: { status: 200 },
+      json: {
+        data: {
+          node: {
+            id: mocks.observedNodeId,
+            nameWithOwner: verified.repoFullName,
+            defaultBranchRef: {
+              name: verified.defaultBranchName,
+              prefix: 'refs/heads/',
+            },
+            ref: {
+              name: verified.defaultBranchName,
+              prefix: 'refs/heads/',
+              target: { oid: mocks.observedHead },
+            },
+          },
+        },
+      },
+    }
   })
 })
 
@@ -104,15 +139,14 @@ it('fails before acquiring credentials with the feature disabled', async () => {
   expect(mocks.fetch).not.toHaveBeenCalled()
 })
 
-it('acknowledges the exact attempt and checks both leases before one non-force ref update', async () => {
-  mocks.fetch.mockImplementationOnce((_, __) => {
+it('uses one atomic expected-head update and verifies the exact ref before confirming', async () => {
+  const fetch = mocks.fetch.getMockImplementation()
+  assert.ok(fetch)
+  mocks.fetch.mockImplementationOnce((url, options) => {
     expect(mocks.pending).toHaveBeenCalledTimes(1)
     expect(mocks.projectProof).toHaveBeenCalledTimes(1)
     expect(mocks.ownerProof).toHaveBeenCalledTimes(1)
-    return {
-      response: { status: 200 },
-      json: { ref, object: { sha: request.intendedHead } },
-    }
+    return fetch(url, options)
   })
   const result = await updateDelegatedRef(client, request, mocks.pending)
   expect(result).toEqual({
@@ -130,16 +164,71 @@ it('acknowledges the exact attempt and checks both leases before one non-force r
     repositoryId: 42,
     contents: 'write',
   })
-  expect(mocks.fetch).toHaveBeenCalledExactlyOnceWith(
-    'https://api.github.com/repos/lab/synthetic/git/refs/heads/release%2Fmain',
+  const origin = 'https://api.github.com/graphql'
+  expect(mocks.fetch).toHaveBeenNthCalledWith(
+    1,
+    origin,
     expect.objectContaining({
-      method: 'PATCH',
+      method: 'POST',
       redirect: 'error',
       signal: expect.any(AbortSignal),
-      json: { force: false, sha: request.intendedHead },
       headers: expect.objectContaining({ Authorization: `Bearer ${token}` }),
+      json: expect.objectContaining({
+        operationName: 'UpdateDelegatedRef',
+        query: expect.stringContaining('updateRefs'),
+        variables: {
+          input: {
+            repositoryId: verified.repositoryNodeId,
+            clientMutationId: result.attemptId,
+            refUpdates: [
+              {
+                name: ref,
+                beforeOid: request.expectedHead,
+                afterOid: request.intendedHead,
+                force: false,
+              },
+            ],
+          },
+        },
+      }),
     })
   )
+  expect(mocks.fetch).toHaveBeenNthCalledWith(
+    2,
+    origin,
+    expect.objectContaining({
+      method: 'POST',
+      redirect: 'error',
+      headers: expect.objectContaining({ Authorization: `Bearer ${token}` }),
+      json: expect.objectContaining({
+        operationName: 'ReadDelegatedRef',
+        variables: { repositoryId: verified.repositoryNodeId, ref },
+      }),
+    })
+  )
+  expect(mocks.fetch).toHaveBeenCalledTimes(2)
+})
+
+it('refuses an absent node ID and either all-zero OID before recording or dispatching', async () => {
+  mocks.verify.mockResolvedValueOnce({
+    ...verified,
+    repositoryNodeId: undefined,
+  })
+  await assert.rejects(
+    updateDelegatedRef(client, request, mocks.pending),
+    /node ID/
+  )
+  for (const input of [
+    { ...request, expectedHead: '0'.repeat(40) },
+    { ...request, intendedHead: '0'.repeat(40) },
+  ]) {
+    await assert.rejects(
+      updateDelegatedRef(client, input, mocks.pending),
+      /Invalid delegated/
+    )
+  }
+  expect(mocks.pending).not.toHaveBeenCalled()
+  expect(mocks.fetch).not.toHaveBeenCalled()
 })
 
 it('declines if awaiting the other lease consumes the earlier deadline', async () => {
@@ -194,25 +283,34 @@ it('does not record or update after the expected provider head changes', async (
   expect(mocks.fetch).not.toHaveBeenCalled()
 })
 
-it('retains the attempt as uncertain after a transport error or malformed provider success, without retry', async () => {
-  mocks.fetch.mockRejectedValueOnce(
-    new Error('synthetic provider response with credential')
-  )
-  const transport = await updateDelegatedRef(client, request, mocks.pending)
-  expect(transport).toEqual({
+it('settles an ambiguous mutation only when a fresh exact read proves the outcome', async () => {
+  mocks.fetch.mockRejectedValueOnce(new Error('synthetic lost acknowledgement'))
+  expect(
+    (await updateDelegatedRef(client, request, mocks.pending)).outcome
+  ).toBe('confirmed')
+  expect(mocks.fetch).toHaveBeenCalledTimes(2)
+
+  mocks.observedNodeId = 'R_wrongRepository'
+  expect(
+    (await updateDelegatedRef(client, request, mocks.pending)).outcome
+  ).toBe('uncertain')
+  expect(mocks.fetch).toHaveBeenCalledTimes(4)
+})
+
+it('keeps a late stale-head refusal pending and performs one read without a fallback mutation', async () => {
+  mocks.observedHead = '3'.repeat(40)
+  mocks.fetch.mockResolvedValueOnce({
+    response: { status: 200 },
+    json: { errors: [{ message: 'synthetic beforeOid mismatch' }] },
+  })
+  const result = await updateDelegatedRef(client, request, mocks.pending)
+  expect(result).toEqual({
     outcome: 'uncertain',
     attemptId: mocks.pending.mock.calls[0][0].attemptId,
   })
-  mocks.fetch.mockResolvedValueOnce({
-    response: { status: 200 },
-    json: { ref, object: { sha: request.expectedHead } },
-  })
-  const mismatch = await updateDelegatedRef(client, request, mocks.pending)
-  expect(mismatch).toEqual({
-    outcome: 'uncertain',
-    attemptId: mocks.pending.mock.calls[1][0].attemptId,
-  })
-  expect(mocks.fetch).toHaveBeenCalledTimes(2)
+  expect(
+    mocks.fetch.mock.calls.map(([, opts]) => opts.json.operationName)
+  ).toEqual(['UpdateDelegatedRef', 'ReadDelegatedRef'])
 })
 
 it('keeps a dispatched attempt uncertain if lease release fails after the provider response', async () => {
@@ -227,7 +325,7 @@ it('keeps a dispatched attempt uncertain if lease release fails after the provid
     outcome: 'uncertain',
     attemptId: mocks.pending.mock.calls[0][0].attemptId,
   })
-  expect(mocks.fetch).toHaveBeenCalledTimes(1)
+  expect(mocks.fetch).toHaveBeenCalledTimes(2)
 })
 
 it('refuses a held lease bound to a different project, link, editor or grant before checking GitHub', async () => {

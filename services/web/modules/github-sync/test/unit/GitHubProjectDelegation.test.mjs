@@ -21,6 +21,7 @@ const repository = {
   defaultBranchName: 'main',
 }
 const installation = { ...repository, installationId: 322 }
+const personalToken = 'synthetic-personal-token'
 const expectedAuthority = {
   linkId,
   ownershipRevision: null,
@@ -43,6 +44,7 @@ const mocks = vi.hoisted(() => ({
   bindLegacy: vi.fn(),
   getUserToken: vi.fn(),
   verifyLegacy: vi.fn(),
+  verifyWritePermission: vi.fn(),
   updateOne: vi.fn(),
   projectUpdate: vi.fn(),
   generation: vi.fn(),
@@ -112,7 +114,10 @@ vi.mock('../../app/src/TokenManager.mjs', () => ({
 }))
 
 vi.mock('../../app/src/GitHubApiClient.mjs', () => ({
-  default: { verifyLegacyRepositoryBinding: mocks.verifyLegacy },
+  default: {
+    verifyLegacyRepositoryBinding: mocks.verifyLegacy,
+    hasRepositoryWritePermission: mocks.verifyWritePermission,
+  },
 }))
 
 beforeEach(() => {
@@ -124,6 +129,8 @@ beforeEach(() => {
   })
   mocks.state.mockResolvedValue({ _id: linkId, ...repository })
   mocks.generation.mockResolvedValue(generation)
+  mocks.getUserToken.mockResolvedValue(personalToken)
+  mocks.verifyWritePermission.mockResolvedValue(true)
   mocks.persist.mockResolvedValue(true)
   mocks.lock.mockImplementation((_name, _id, job) => job())
   mocks.ownerLock.mockImplementation((_id, job) => job())
@@ -150,6 +157,11 @@ describe('GitHub project delegation authority', () => {
       expect.any(Function)
     )
     expect(mocks.ownerLock).toHaveBeenCalledWith(ownerId, expect.any(Function))
+    expect(mocks.getUserToken).toHaveBeenCalledWith(ownerId)
+    expect(mocks.verifyWritePermission).toHaveBeenCalledExactlyOnceWith(
+      personalToken,
+      repository
+    )
     expect(mocks.persist).toHaveBeenCalledWith(
       projectId,
       { _id: linkId, ...repository },
@@ -164,6 +176,21 @@ describe('GitHub project delegation authority', () => {
         editorGenerations: { [editorId]: editorGeneration },
       }
     )
+  })
+
+  it('does not persist an App grant for a read-only repository owner', async () => {
+    mocks.verifyWritePermission.mockResolvedValue(false)
+    await assert.rejects(GitHubProjectDelegation.enable(optIn), /delegation/)
+    expect(mocks.persist).not.toHaveBeenCalled()
+  })
+
+  it('discards an opt-in proof when the owner connection changes during the provider request', async () => {
+    mocks.verifyWritePermission.mockImplementationOnce(async () => {
+      mocks.generation.mockResolvedValue(otherGeneration)
+      return true
+    })
+    await assert.rejects(GitHubProjectDelegation.enable(optIn), /changed/)
+    expect(mocks.persist).not.toHaveBeenCalled()
   })
 
   it('denies a guest owner, an uninvited editor, a legacy link and a substituted repository', async () => {
@@ -512,6 +539,8 @@ describe('GitHub mutation authorization', () => {
   beforeEach(() => {
     mocks.projectLease.mockImplementation((_, __, run) => run(projectLease))
     mocks.ownerLease.mockImplementation((_, run) => run(ownerLease))
+    projectLease.assertHeldFor.mockResolvedValue(Number.MAX_SAFE_INTEGER)
+    ownerLease.assertHeldFor.mockResolvedValue(Number.MAX_SAFE_INTEGER)
   })
 
   it('refuses a delegated runner after taking a new lease while an old personal execution remains', async () => {
@@ -616,6 +645,37 @@ describe('GitHub mutation authorization', () => {
         binding: { projectId, editorId, linkId, expectedRevision: revision },
       }
     )
+  })
+
+  it('denies delegated mutation after GitHub removes the owner push permission without reconnecting OAuth', async () => {
+    const revision = await storedGrant()
+    mocks.verifyWritePermission.mockResolvedValue(false)
+    const operation = vi.fn()
+    await assert.rejects(
+      GitHubProjectDelegation.runAuthorizedMutation(
+        { projectId, editorId, linkId, expectedRevision: revision },
+        operation
+      ),
+      /delegation/
+    )
+    expect(operation).not.toHaveBeenCalled()
+  })
+
+  it('discards a mutation admission proof if the owner credential changes during the provider request', async () => {
+    const revision = await storedGrant()
+    mocks.verifyWritePermission.mockImplementationOnce(async () => {
+      mocks.generation.mockResolvedValue(otherGeneration)
+      return true
+    })
+    const operation = vi.fn()
+    await assert.rejects(
+      GitHubProjectDelegation.runAuthorizedMutation(
+        { projectId, editorId, linkId, expectedRevision: revision },
+        operation
+      ),
+      /delegation/
+    )
+    expect(operation).not.toHaveBeenCalled()
   })
 
   it('lets the current owner hold exact settlement authority after the original editor is removed', async () => {

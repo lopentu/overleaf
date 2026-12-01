@@ -65,6 +65,7 @@ async function setup() {
   }
   const provider = {
     maxConcurrency: 2,
+    getRepositoryImportId: vi.fn().mockResolvedValue(42),
     getBranchHead: vi.fn().mockResolvedValue(remote),
     isCommitIncluded: vi.fn().mockResolvedValue(false),
     getCommitTree: vi.fn().mockResolvedValue('base-tree'),
@@ -180,7 +181,7 @@ beforeEach(async () => {
 
 describe('GitHub merge and recovery', () => {
   it('keeps the exact durable personal attempt until personal execution finishes', async () => {
-    const link = { ...state, _id: 'e'.repeat(24) }
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
     test.settings.githubSync.projectDelegationWritesEnabled = true
     test.store.getProjectState.mockResolvedValue(link)
     test.store.claimPersonalMerge.mockImplementation(
@@ -198,7 +199,13 @@ describe('GitHub merge and recovery', () => {
     expect(test.store.releasePersonalMerge).toHaveBeenCalledExactlyOnceWith(
       projectId,
       link._id,
-      attempt
+      attempt,
+      {
+        repoId: 42,
+        repoFullName: repo,
+        defaultBranchName: branch,
+        storedRepoId: 42,
+      }
     )
     expect(
       test.store.claimPersonalMerge.mock.invocationCallOrder[0]
@@ -225,7 +232,6 @@ describe('GitHub merge and recovery', () => {
     test.store.getProjectState.mockResolvedValue({
       ...state,
       repoId: 42,
-      delegationRevision: delegatedScope.revision,
     })
     test.store.getRefUpdateLedger.mockResolvedValue({
       pending: { attemptId: 'fixture' },
@@ -233,6 +239,30 @@ describe('GitHub merge and recovery', () => {
     await assert.rejects(
       test.doGitMerge(userId, projectId, ''),
       /ref requires settlement/i
+    )
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+  })
+
+  it('resolves a legacy link to the same repository reservation before personal sync', async () => {
+    const link = { ...state, _id: 'e'.repeat(24) }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockResolvedValue(false)
+
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, ''),
+      /personal GitHub sync/i
+    )
+    expect(test.provider.getRepositoryImportId).toHaveBeenCalledExactlyOnceWith(
+      token,
+      repo,
+      branch
+    )
+    expect(test.store.claimPersonalMerge).toHaveBeenCalledExactlyOnceWith(
+      projectId,
+      link._id,
+      expect.any(String),
+      { repoId: 42, repoFullName: repo, defaultBranchName: branch }
     )
     expect(test.provider.getBranchHead).not.toHaveBeenCalled()
   })

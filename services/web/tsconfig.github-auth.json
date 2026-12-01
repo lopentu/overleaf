@@ -11,6 +11,7 @@
     "modules/github-sync/app/src/GitHubDelegatedMixedJournal.mjs",
     "modules/github-sync/app/src/GitHubDelegatedMixedLocal.mjs",
     "modules/github-sync/app/src/GitHubDelegatedMixedSync.mjs",
+    "modules/github-sync/app/src/GitHubDelegatedMixedRecovery.mjs",
     "modules/github-sync/app/src/GitHubDelegatedCleanSync.mjs",
     "modules/github-sync/app/src/GitHubDelegatedSync.mjs",
     "modules/github-sync/app/src/GitHubDelegatedPull.mjs",

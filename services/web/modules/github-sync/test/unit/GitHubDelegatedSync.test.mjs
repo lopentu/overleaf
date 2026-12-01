@@ -15,6 +15,7 @@ const mocked = vi.hoisted(() => ({
   getConnectionGeneration: vi.fn(),
   getProjectState: vi.fn(),
   refLedger: vi.fn(),
+  recoverMixed: vi.fn(),
   getMergeOverview: vi.fn(),
   gitMerge: vi.fn(),
   runAuthorized: vi.fn(),
@@ -60,6 +61,9 @@ vi.mock(
     },
   })
 )
+vi.mock('../../app/src/GitHubDelegatedMixedRecovery.mjs', () => ({
+  recoverMixedOperationAsOwner: mocked.recoverMixed,
+}))
 vi.mock('../../app/src/TokenManager.mjs', () => ({
   default: { getConnectionGeneration: mocked.getConnectionGeneration },
 }))
@@ -593,9 +597,57 @@ it('registers recovery only with the private gate and discloses attempts only to
   const mixed = response()
   await Controller.getDelegationRecovery(ownerRequest, mixed, assert.fail)
   expect(mixed.json).toHaveBeenCalledExactlyOnceWith({
-    attempts: [],
+    attempts: [
+      {
+        direction: 'mixed',
+        attemptId: ownerGeneration,
+        expectedRevision: revision,
+      },
+    ],
     personalSyncInFlight: false,
   })
+  expect(mocked.recoverMixed).not.toHaveBeenCalled()
+  expect(mocked.lookup).not.toHaveBeenCalled()
+  expect(mocked.mint).not.toHaveBeenCalled()
+
+  const mixedBody = {
+    direction: 'mixed',
+    attemptId: ownerGeneration,
+    expectedRevision: revision,
+  }
+  const deniedMixed = response()
+  await Controller.recoverDelegation(
+    { ...editorRequest, body: mixedBody },
+    deniedMixed,
+    assert.fail
+  )
+  expect(deniedMixed.status).toHaveBeenCalledExactlyOnceWith(403)
+  const wrongDirection = response()
+  await Controller.recoverDelegation(
+    { ...ownerRequest, body: { ...mixedBody, direction: 'incoming' } },
+    wrongDirection,
+    assert.fail
+  )
+  expect(wrongDirection.status).toHaveBeenCalledExactlyOnceWith(409)
+  expect(mocked.recoverMixed).not.toHaveBeenCalled()
+  mocked.recoverMixed.mockResolvedValue({ outcome: 'settled' })
+  const settled = response()
+  await Controller.recoverDelegation(
+    { ...ownerRequest, body: mixedBody },
+    settled,
+    assert.fail
+  )
+  expect(mocked.recoverMixed).toHaveBeenCalledExactlyOnceWith(
+    expect.any(Object),
+    {
+      projectId,
+      ownerId: owner,
+      linkId,
+      attemptId: ownerGeneration,
+      expectedRevision: revision,
+    }
+  )
+  expect(settled.json).toHaveBeenCalledExactlyOnceWith({ outcome: 'settled' })
 
   const stale = response()
   await Controller.recoverDelegation(

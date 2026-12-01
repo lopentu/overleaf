@@ -6,6 +6,7 @@ import { z } from 'zod'
 import { writeDelegatedFastForwardCommit } from './GitHubDelegatedCommit.mjs'
 import { updateDelegatedRefWithCheckpoint } from './GitHubDelegatedRefLedger.mjs'
 import { planGitExportChanges } from './GitHubExportPlan.mjs'
+import { outgoingRefAuthority } from './GitHubOutgoingRefAuthority.mjs'
 import GitHubProjectDelegation from './GitHubProjectDelegation.mjs'
 import SyncStateManager from './SyncStateManager.mjs'
 
@@ -79,7 +80,16 @@ export async function runDelegatedCleanOutgoingUnderLease(
   const authority = leases.binding
   const { projectId, linkId, expectedRevision } = authority
   const baseline = cleanLink.safeParse(link)
+  const grant = link?.delegation
+  const recoveryAuthority = outgoingRefAuthority.safeParse({
+    ownerId: grant?.ownerId,
+    ownershipRevision: grant?.ownershipRevision ?? null,
+    connectionGeneration: grant?.connectionGeneration,
+    installationId: grant?.installationId,
+  })
   if (
+    !recoveryAuthority.success ||
+    recoveryAuthority.data.installationId !== scope.installationId ||
     !link ||
     !baseline.success ||
     link._id.toString() !== linkId ||
@@ -100,7 +110,8 @@ export async function runDelegatedCleanOutgoingUnderLease(
 
   const { lastSyncCommit, lastSyncVersion } = baseline.data
   const ref = `refs/heads/${scope.defaultBranchName}`
-  if ((await SyncStateManager.getRefUpdateLedger(scope.repoId, ref))?.pending)
+  const ledger = await SyncStateManager.getRefUpdateLedger(scope.repoId, ref)
+  if (ledger?.pending || ledger?.personal)
     throw new OError('GitHub ref requires settlement', {
       status: 409,
       githubDelegationProblem: 'ref-pending',
@@ -119,14 +130,20 @@ export async function runDelegatedCleanOutgoingUnderLease(
   })
   if (!commit) return null
 
-  const result = await updateDelegatedRefWithCheckpoint(client, scope, leases, {
-    ...authority,
-    repoFullName: link.repoFullName,
-    expectedHead: lastSyncCommit,
-    intendedHead: commit,
-    expectedVersion: lastSyncVersion,
-    intendedVersion: currentVersion,
-  })
+  const result = await updateDelegatedRefWithCheckpoint(
+    client,
+    scope,
+    leases,
+    {
+      ...authority,
+      repoFullName: link.repoFullName,
+      expectedHead: lastSyncCommit,
+      intendedHead: commit,
+      expectedVersion: lastSyncVersion,
+      intendedVersion: currentVersion,
+    },
+    recoveryAuthority.data
+  )
   if (result.outcome === 'uncertain')
     throw new OError('GitHub ref requires settlement', {
       status: 409,

@@ -10,6 +10,8 @@ import { repositoryRoute } from './GitHubAppInstallationClient.mjs'
 
 const maxTreeEntries = 10_000
 const requestTimeoutMs = 10_000
+// Three installation checks, a scoped token request, and the branch read.
+export const branchObservationTimeoutMs = 5 * requestTimeoutMs
 const readTimeoutMs = 45_000
 const maxMetadataBytes = 256 * 1024
 const maxCompareBytes = 2 * 1024 * 1024
@@ -170,94 +172,119 @@ function requireEnabled() {
     })
 }
 
+/** @param {InstallationClient} client @param {AuthorizedInstallation} scope */
+async function openRepositoryReader(client, scope) {
+  requireEnabled()
+  const { installationId, repoId, repoFullName, defaultBranchName } = scope
+  const route = repositoryRoute(repoFullName)
+  if (
+    !route ||
+    !defaultBranchName ||
+    defaultBranchName.length > 1024 ||
+    defaultBranchName === '.' ||
+    defaultBranchName === '..'
+  )
+    throw new OError('Invalid GitHub repository observation', { status: 409 })
+
+  const verified = await client.verifyRepositoryInstallation({
+    repoId,
+    repoFullName,
+    defaultBranchName,
+  })
+  if (
+    verified.installationId !== installationId ||
+    verified.repoId !== repoId ||
+    verified.repoFullName !== repoFullName ||
+    verified.defaultBranchName !== defaultBranchName
+  )
+    throw new OError('GitHub snapshot installation changed', { status: 409 })
+
+  const grant = await client.mintToken({
+    repositoryId: verified.repoId,
+    installationId: verified.installationId,
+    contents: 'read',
+  })
+  if (
+    grant.contents !== 'read' ||
+    grant.repositoryId !== repoId ||
+    !(grant.expiresAt > Date.now())
+  )
+    throw new OError('GitHub snapshot grant changed', { status: 409 })
+
+  const origin = `https://api.github.com/repos/${route.path}/`
+  const deadline = AbortSignal.timeout(readTimeoutMs)
+
+  /** @param {string} operation @param {number} size */
+  async function get(operation, size) {
+    requireEnabled()
+    const url = origin + operation
+    try {
+      const reply = await fetchJsonWithResponse(
+        url,
+        withProviderHttpsAgent('github', url, {
+          method: 'GET',
+          redirect: 'error',
+          size,
+          signal: AbortSignal.any([
+            deadline,
+            AbortSignal.timeout(requestTimeoutMs),
+          ]),
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${grant.getAccessToken()}`,
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'Overleaf-CEP-GitHub-Sync',
+          },
+        })
+      )
+      if (reply.response.status === 200) return reply.json
+    } catch {
+      // Provider failures can carry the response or authorization details.
+    }
+    throw new OError('GitHub snapshot request failed', { status: 502 })
+  }
+
+  return get
+}
+
+/** @param {Awaited<ReturnType<typeof openRepositoryReader>>} get @param {string} defaultBranchName */
+async function readBranch(get, defaultBranchName) {
+  const branch = branchReply.safeParse(
+    await get(
+      `branches/${encodeURIComponent(defaultBranchName)}`,
+      maxMetadataBytes
+    )
+  )
+  if (!branch.success || branch.data.name !== defaultBranchName)
+    throw new OError('GitHub snapshot branch changed', { status: 409 })
+  return branch.data.commit.sha
+}
+
+/** @typedef {(scope: AuthorizedInstallation) => Promise<string>} ReadBranchHead */
+
+/** @param {InstallationClient} client @returns {ReadBranchHead} */
+export function createGitHubAppBranchReader(client) {
+  return async scope =>
+    readBranch(
+      await openRepositoryReader(client, scope),
+      scope.defaultBranchName
+    )
+}
+
 /**
  * Accept only the installation scope returned by local project authorization.
  * Freeze the observed default head to an immutable SHA for all content reads.
  * @param {InstallationClient} client
- * @returns {(scope: AuthorizedInstallation, baseCommit: string) => Promise<{snapshot: VerifiedSnapshot, treeHeads: SnapshotTreeHeads, readBlob: ReadSnapshotBlob}>}
+ * @returns {(scope: AuthorizedInstallation, baseCommit: string) => Promise<{snapshot: VerifiedSnapshot, treeHeads: SnapshotTreeHeads, readBlob: ReadSnapshotBlob, readHead: () => Promise<string>}>}
  */
 export function createGitHubAppSnapshotReader(client) {
+  const readHead = createGitHubAppBranchReader(client)
   return async (scope, baseCommit) => {
     requireEnabled()
-    const { installationId, repoId, repoFullName, defaultBranchName } = scope
-    const route = repositoryRoute(repoFullName)
-    if (
-      !route ||
-      !sha.safeParse(baseCommit).success ||
-      !defaultBranchName ||
-      defaultBranchName.length > 1024 ||
-      defaultBranchName === '.' ||
-      defaultBranchName === '..'
-    )
+    if (!sha.safeParse(baseCommit).success)
       throw new OError('Invalid GitHub snapshot checkout', { status: 409 })
-
-    const verified = await client.verifyRepositoryInstallation({
-      repoId,
-      repoFullName,
-      defaultBranchName,
-    })
-    if (
-      verified.installationId !== installationId ||
-      verified.repoId !== repoId ||
-      verified.repoFullName !== repoFullName ||
-      verified.defaultBranchName !== defaultBranchName
-    )
-      throw new OError('GitHub snapshot installation changed', { status: 409 })
-
-    const grant = await client.mintToken({
-      repositoryId: verified.repoId,
-      installationId: verified.installationId,
-      contents: 'read',
-    })
-    if (
-      grant.contents !== 'read' ||
-      grant.repositoryId !== repoId ||
-      !(grant.expiresAt > Date.now())
-    )
-      throw new OError('GitHub snapshot grant changed', { status: 409 })
-
-    const origin = `https://api.github.com/repos/${route.path}/`
-    const deadline = AbortSignal.timeout(readTimeoutMs)
-
-    /** @param {string} operation @param {number} size */
-    async function get(operation, size) {
-      requireEnabled()
-      const url = origin + operation
-      try {
-        const reply = await fetchJsonWithResponse(
-          url,
-          withProviderHttpsAgent('github', url, {
-            method: 'GET',
-            redirect: 'error',
-            size,
-            signal: AbortSignal.any([
-              deadline,
-              AbortSignal.timeout(requestTimeoutMs),
-            ]),
-            headers: {
-              Accept: 'application/vnd.github+json',
-              Authorization: `Bearer ${grant.getAccessToken()}`,
-              'X-GitHub-Api-Version': '2022-11-28',
-              'User-Agent': 'Overleaf-CEP-GitHub-Sync',
-            },
-          })
-        )
-        if (reply.response.status === 200) return reply.json
-      } catch {
-        // Provider failures can carry the response or authorization details.
-      }
-      throw new OError('GitHub snapshot request failed', { status: 502 })
-    }
-
-    const branch = branchReply.safeParse(
-      await get(
-        `branches/${encodeURIComponent(defaultBranchName)}`,
-        maxMetadataBytes
-      )
-    )
-    if (!branch.success || branch.data.name !== defaultBranchName)
-      throw new OError('GitHub snapshot branch changed', { status: 409 })
-    const remoteCommit = branch.data.commit.sha
+    const get = await openRepositoryReader(client, scope)
+    const remoteCommit = await readBranch(get, scope.defaultBranchName)
 
     if (remoteCommit !== baseCommit) {
       const comparison = compareReply.safeParse(
@@ -336,6 +363,7 @@ export function createGitHubAppSnapshotReader(client) {
       },
       treeHeads: { base: base.treeSha, remote: remote.treeSha },
       readBlob,
+      readHead: () => readHead(scope),
     }
   }
 }

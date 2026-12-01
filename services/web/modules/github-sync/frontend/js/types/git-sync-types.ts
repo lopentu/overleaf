@@ -31,6 +31,7 @@ export type GitSyncDelegationSettings = {
   revision: string | null
   editorIds: string[]
   legacyBinding?: GitSyncLegacyBindingSelection
+  mixedRecovery?: true
 }
 
 export type GitSyncCapability = {

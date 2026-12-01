@@ -260,3 +260,15 @@ export function observeMixedLocalCheckpoint(
           )
   )
 }
+
+/** Read the complete local outcome for the owner recovery workflow.
+ * @param {MixedPlan} plan @param {() => Promise<boolean>} stillHeld
+ */
+export function observeMixedRecoveryCheckpoint(plan, stillHeld) {
+  return observeLocalCheckpoint(
+    plan,
+    plan.incoming.length,
+    plan.resultContentDigest,
+    stillHeld
+  )
+}

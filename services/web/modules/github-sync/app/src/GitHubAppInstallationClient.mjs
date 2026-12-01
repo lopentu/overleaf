@@ -11,6 +11,7 @@ const jwtHeader = Buffer.from('{"alg":"RS256","typ":"JWT"}').toString(
   'base64url'
 )
 const id = z.number().int().positive()
+export const repositoryNodeId = z.string().regex(/^[!-~]{1,256}$/)
 const contents = z.enum(['read', 'write'])
 const repositoryLink = z.strictObject({
   repoId: id,
@@ -76,7 +77,7 @@ export function repositoryRoute(fullName) {
 
 /** @typedef {{ appId: number, privateKey: KeyObject }} GitHubAppConfiguration */
 /** @typedef {z.infer<typeof scopeSchema>} GitHubInstallationScope */
-/** @typedef {z.infer<typeof repositoryLink> & { installationId: number }} VerifiedRepositoryInstallation */
+/** @typedef {z.infer<typeof repositoryLink> & { installationId: number, repositoryNodeId?: string }} VerifiedRepositoryInstallation */
 /**
  * @typedef {Readonly<{
  *   repositoryId: number,
@@ -156,9 +157,13 @@ export class GitHubAppInstallationClient {
    * Supply the current approved link from project state. An installation lookup
    * is name-based, so also prove the stored numeric identity and default branch.
    * @param {{ repoId?: number | null, repoFullName: string, defaultBranchName?: string | null }} approvedLink
+   * @param {{ includeNodeId?: boolean }} [options]
    * @returns {Promise<VerifiedRepositoryInstallation>}
    */
-  async verifyRepositoryInstallation(approvedLink) {
+  async verifyRepositoryInstallation(
+    approvedLink,
+    { includeNodeId = false } = {}
+  ) {
     const link = repositoryLink.safeParse(approvedLink)
     const route = link.success ? repositoryRoute(link.data.repoFullName) : null
     if (!link.success || !route)
@@ -209,7 +214,19 @@ export class GitHubAppInstallationClient {
         { status: 502 }
       )
     }
-    return { ...link.data, installationId }
+    const binding = { ...link.data, installationId }
+    if (!includeNodeId) return binding
+
+    // Read the opaque GraphQL ID from the same response as the verified REST ID.
+    const node = repositoryNodeId.safeParse(metadata.json?.node_id)
+    if (!node.success)
+      throw new ProviderRequestError(
+        'GitHub repository node ID is unavailable',
+        {
+          status: 502,
+        }
+      )
+    return { ...binding, repositoryNodeId: node.data }
   }
 
   /**

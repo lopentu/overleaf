@@ -4,6 +4,7 @@ import OError from '@overleaf/o-error'
 import { z } from 'zod'
 
 import DocumentUpdaterHandler from '../../../../app/src/Features/DocumentUpdater/DocumentUpdaterHandler.mjs'
+import { branchObservationTimeoutMs } from './GitHubAppSnapshotReader.mjs'
 import GitHubProjectDelegation from './GitHubProjectDelegation.mjs'
 import {
   capturePullVersions,
@@ -33,12 +34,13 @@ function unresolved(reason) {
 }
 
 /**
- * Recover only a previously sealed pull. Never issue a GitHub request, write
- * a document or infer completion from a new branch tip. An authenticated
+ * Recover only a previously sealed pull. Read the approved GitHub branch
+ * without writing a document or changing any GitHub ref. An authenticated
  * caller must supply the current project owner's session identity.
  * @param {unknown} input
+ * @param {import('./GitHubAppSnapshotReader.mjs').ReadBranchHead} readHead
  */
-export async function recoverDelegatedPull(input) {
+export async function recoverDelegatedPull(input, readHead) {
   const parsed = requestSchema.safeParse(input)
   if (!parsed.success)
     throw new OError('Invalid delegated GitHub pull recovery request', {
@@ -61,6 +63,12 @@ export async function recoverDelegatedPull(input) {
       if (!prepared.success || !verified.success)
         return unresolved('verification-missing')
       const evidence = prepared.data
+      const activeRevision = z.uuid().safeParse(link.delegationRevision)
+      const approvedInstallation = z
+        .number()
+        .int()
+        .positive()
+        .safeParse(evidence.installationId ?? link.delegation?.installationId)
       const { version, documentVersionsDigest } = verified.data
       const pull = {
         attemptId: record.attemptId,
@@ -77,7 +85,8 @@ export async function recoverDelegatedPull(input) {
         link.defaultBranchName !== evidence.defaultBranchName ||
         link.lastSyncCommit !== evidence.baseCommit ||
         link.lastSyncVersion !== evidence.baseVersion ||
-        !z.uuid().safeParse(link.delegationRevision).success ||
+        !activeRevision.success ||
+        !approvedInstallation.success ||
         link.mergeStatus !== 'clean' ||
         link.unmergedBranchName != null ||
         link.unmergedBranchHead != null ||
@@ -88,9 +97,37 @@ export async function recoverDelegatedPull(input) {
       )
         return unresolved('checkpoint-changed')
 
+      const scope = {
+        repoId: evidence.repoId,
+        repoFullName: evidence.repoFullName,
+        defaultBranchName: evidence.defaultBranchName,
+        installationId: approvedInstallation.data,
+        revision: activeRevision.data,
+      }
+
+      /** @param {typeof link} current */
+      function matchesInstallationBinding(current) {
+        const grant = current.delegation
+        return grant
+          ? grant.repoId === scope.repoId &&
+              grant.repoFullName === scope.repoFullName &&
+              grant.defaultBranchName === scope.defaultBranchName &&
+              grant.installationId === scope.installationId
+          : evidence.installationId !== undefined
+      }
+
       /** @param {number} budget */
       async function stillAuthorized(budget) {
-        await leases.reauthorize()
+        const current = await leases.reauthorize()
+        if (
+          current._id.toString() !== evidence.linkId ||
+          current.delegationRevision !== scope.revision ||
+          current.repoId !== scope.repoId ||
+          current.repoFullName !== scope.repoFullName ||
+          current.defaultBranchName !== scope.defaultBranchName ||
+          !matchesInstallationBinding(current)
+        )
+          return false
         const existingRef = await SyncStateManager.getRefUpdateLedger(
           evidence.repoId,
           `refs/heads/${evidence.defaultBranchName}`
@@ -129,7 +166,19 @@ export async function recoverDelegatedPull(input) {
         (await HistoryManager.latestVersion(projectId)) !== version
       )
         return unresolved('proof-mismatch')
-      if (!(await stillAuthorized(checkpointBudgetMs)))
+      if (!(await stillAuthorized(branchObservationTimeoutMs + 250)))
+        return unresolved('checkpoint-changed')
+      try {
+        if ((await readHead(scope)) !== pull.remoteCommit)
+          return unresolved('proof-mismatch')
+      } catch {
+        return unresolved('proof-mismatch')
+      }
+      const freshUntil = performance.now() + 10_000
+      if (
+        !(await stillAuthorized(checkpointBudgetMs)) ||
+        !(performance.now() < freshUntil)
+      )
         return unresolved('checkpoint-changed')
       // Advance to the exact sealed version. Any edits after that version
       // stay ahead of the checkpoint and remain available to sync separately.

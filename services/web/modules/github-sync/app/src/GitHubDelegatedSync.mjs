@@ -14,7 +14,7 @@ import TokenManager from './TokenManager.mjs'
 
 const revision = z.uuid()
 const recoverBody = z.strictObject({
-  direction: z.enum(['incoming', 'outgoing']),
+  direction: z.enum(['incoming', 'outgoing', 'mixed']),
   attemptId: z.uuid(),
   expectedRevision: revision,
 })
@@ -189,6 +189,9 @@ async function state(projectId, actorId, requested) {
       ? {
           revision: link.delegationRevision ?? null,
           editorIds: link.delegation?.editorIds ?? [],
+          ...(Settings.githubSync?.projectDelegationWritesEnabled === true
+            ? { mixedRecovery: /** @type {const} */ (true) }
+            : {}),
         }
       : null
   if (requested.mode === 'delegated') {
@@ -441,7 +444,7 @@ async function recoveryState(projectId, ownerId) {
   requireWrites()
   projectId = projectId.toLowerCase()
   const link = await ownerRecoveryLink(projectId, ownerId)
-  /** @type {{direction: 'incoming' | 'outgoing', attemptId: string, expectedRevision: string}[]} */
+  /** @type {{direction: 'incoming' | 'outgoing' | 'mixed', attemptId: string, expectedRevision: string}[]} */
   const attempts = []
   const currentRevision = revision.safeParse(link?.delegationRevision)
   if (!currentRevision.success || !link)
@@ -451,9 +454,11 @@ async function recoveryState(projectId, ownerId) {
     }
 
   const incoming = z.uuid().safeParse(link.pendingPull?.attemptId)
-  if (incoming.success && !Object.hasOwn(link.pendingPull ?? {}, 'mixed')) {
+  if (incoming.success) {
     attempts.push({
-      direction: 'incoming',
+      direction: Object.hasOwn(link.pendingPull ?? {}, 'mixed')
+        ? 'mixed'
+        : 'incoming',
       attemptId: incoming.data,
       expectedRevision: currentRevision.data,
     })
@@ -499,7 +504,7 @@ async function recover(projectId, ownerId, body) {
   if (
     !link ||
     link.delegationRevision !== expectedRevision ||
-    Object.hasOwn(link.pendingPull ?? {}, 'mixed')
+    (direction === 'mixed') !== Object.hasOwn(link.pendingPull ?? {}, 'mixed')
   )
     return /** @type {const} */ ({
       outcome: 'unresolved',
@@ -507,10 +512,28 @@ async function recover(projectId, ownerId, body) {
     })
 
   const input = { projectId, ownerId, attemptId, expectedRevision }
+  if (direction === 'mixed') {
+    if (link.pendingPull?.attemptId !== attemptId)
+      return /** @type {const} */ ({
+        outcome: 'unresolved',
+        reason: 'attempt-changed',
+      })
+    const { recoverMixedOperationAsOwner } =
+      await import('./GitHubDelegatedMixedRecovery.mjs')
+    return recoverMixedOperationAsOwner(requireClient(), {
+      ...input,
+      linkId: link._id.toString(),
+    })
+  }
   if (direction === 'incoming') {
     const { recoverDelegatedPull } =
       await import('./GitHubDelegatedPullRecovery.mjs')
-    return recoverDelegatedPull(input)
+    const { createGitHubAppBranchReader } =
+      await import('./GitHubAppSnapshotReader.mjs')
+    return recoverDelegatedPull(
+      input,
+      createGitHubAppBranchReader(requireClient())
+    )
   }
   const client = requireClient()
   const { settlePendingOutgoingRefAsOwner } =

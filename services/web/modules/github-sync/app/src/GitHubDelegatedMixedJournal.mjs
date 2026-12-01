@@ -102,7 +102,10 @@ const writeOptions = /** @type {const} */ ({
 /** @typedef {z.infer<typeof intentSchema>} Intent */
 /** @typedef {import('./GitHubProjectDelegation.mjs').AuthorizedInstallation} Scope */
 /** @typedef {import('./GitHubProjectDelegation.mjs').BoundMutationAuthority} EditorAuthority */
-/** @typedef {import('./GitHubProjectDelegation.mjs').OwnerSettlementAuthority} OwnerAuthority */
+/** @typedef {NonNullable<Awaited<ReturnType<typeof import('./SyncStateManager.mjs').default.getProjectState>>>} CurrentLink */
+/** @typedef {import('./GitHubProjectDelegation.mjs').OwnedLease} OwnedLease */
+/** @typedef {{link: CurrentLink, ownershipRevision: string | null, connectionGeneration: string | null}} OwnerRecoveryState */
+/** @typedef {Readonly<{binding: Readonly<{projectId: string, ownerId: string, linkId: string, expectedRevision: string}>, project: OwnedLease, owner: OwnedLease, reauthorize: () => Promise<OwnerRecoveryState>}>} OwnerAuthority */
 
 /** @param {unknown} input */
 function readIntent(input) {
@@ -166,10 +169,13 @@ function matchesActor(intent, leases, role) {
   return (
     binding.projectId === intent.plan.checkpoint.projectId &&
     binding.linkId === intent.linkId &&
-    binding.expectedRevision === intent.scope.revision &&
     ('editorId' in binding
-      ? role === 'editor' && binding.editorId === intent.editorId
-      : role === 'owner' && binding.ownerId === intent.grant.ownerId)
+      ? role === 'editor' &&
+        binding.editorId === intent.editorId &&
+        binding.expectedRevision === intent.scope.revision
+      : role === 'owner' &&
+        binding.ownerId === intent.grant.ownerId &&
+        z.uuid().safeParse(binding.expectedRevision).success)
   )
 }
 
@@ -181,34 +187,37 @@ async function assertAuthorized(intent, leases, role, minimumMs = budget) {
     leases.project.assertHeldFor(minimumMs),
     leases.owner.assertHeldFor(minimumMs),
   ])
+  const link =
+    'link' in actual
+      ? role === 'owner' &&
+        currentOwnerLinkFilter(intent, leases.binding.expectedRevision, actual)
+      : role === 'editor' &&
+        actual.revision === expected.revision &&
+        actual.repoId === expected.repoId &&
+        actual.repoFullName === expected.repoFullName &&
+        actual.defaultBranchName === expected.defaultBranchName &&
+        actual.installationId === expected.installationId &&
+        cleanLink(intent)
   if (
     !matchesActor(intent, leases, role) ||
-    actual.revision !== expected.revision ||
-    actual.repoId !== expected.repoId ||
-    actual.repoFullName !== expected.repoFullName ||
-    actual.defaultBranchName !== expected.defaultBranchName ||
-    actual.installationId !== expected.installationId ||
+    !link ||
     !(Math.min(...expires) - performance.now() >= minimumMs)
   )
     throw new OError('Mixed GitHub operation authority changed', {
       status: 409,
     })
+  return link
 }
 
 /** @param {Intent} intent */
-function cleanLink(intent) {
-  const { linkId, scope, grant, plan } = intent
+function linkAnchor(intent) {
+  const { linkId, scope, plan } = intent
   return normalizeQuery({
     _id: linkId,
     projectId: plan.checkpoint.projectId,
     repoId: scope.repoId,
     repoFullName: scope.repoFullName,
     defaultBranchName: scope.defaultBranchName,
-    delegationRevision: scope.revision,
-    'delegation.ownerId': grant.ownerId,
-    'delegation.ownershipRevision': grant.ownershipRevision,
-    'delegation.connectionGeneration': grant.connectionGeneration,
-    'delegation.installationId': scope.installationId,
     mergeStatus: 'clean',
     unmergedBranchName: null,
     unmergedBranchHead: null,
@@ -220,9 +229,70 @@ function cleanLink(intent) {
 }
 
 /** @param {Intent} intent */
-function journalFilter(intent) {
+function grantIdentityFilter(intent) {
+  const { scope, grant } = intent
   return {
-    ...cleanLink(intent),
+    'delegation.ownerId': grant.ownerId,
+    'delegation.ownershipRevision': grant.ownershipRevision,
+    'delegation.connectionGeneration': grant.connectionGeneration,
+    'delegation.installationId': scope.installationId,
+  }
+}
+
+/** @param {Intent} intent */
+function cleanLink(intent) {
+  return {
+    ...linkAnchor(intent),
+    delegationRevision: intent.scope.revision,
+    ...grantIdentityFilter(intent),
+  }
+}
+
+/** @param {Intent} intent @param {string} revision @param {OwnerRecoveryState} actual */
+function currentOwnerLinkFilter(intent, revision, actual) {
+  const { link, ownershipRevision, connectionGeneration } = actual
+  const { scope, grant } = intent
+  if (
+    ownershipRevision !== grant.ownershipRevision ||
+    connectionGeneration !== grant.connectionGeneration ||
+    link._id.toString() !== intent.linkId ||
+    link.projectId.toString() !== intent.plan.checkpoint.projectId ||
+    link.delegationRevision !== revision ||
+    link.repoId !== scope.repoId ||
+    link.repoFullName !== scope.repoFullName ||
+    link.defaultBranchName !== scope.defaultBranchName
+  )
+    return null
+  const currentGrant = link.delegation
+  if (
+    currentGrant &&
+    (currentGrant.ownerId !== grant.ownerId ||
+      currentGrant.ownershipRevision !== grant.ownershipRevision ||
+      currentGrant.connectionGeneration !== grant.connectionGeneration ||
+      currentGrant.installationId !== scope.installationId ||
+      currentGrant.repoId !== scope.repoId ||
+      currentGrant.repoFullName !== scope.repoFullName ||
+      currentGrant.defaultBranchName !== scope.defaultBranchName)
+  )
+    return null
+  return {
+    ...linkAnchor(intent),
+    delegationRevision: revision,
+    ...(currentGrant
+      ? {
+          ...grantIdentityFilter(intent),
+          'delegation.repoId': scope.repoId,
+          'delegation.repoFullName': scope.repoFullName,
+          'delegation.defaultBranchName': scope.defaultBranchName,
+        }
+      : { delegation: { $exists: false } }),
+  }
+}
+
+/** @param {Intent} intent @param {Record<string, unknown>} [link] */
+function journalFilter(intent, link = cleanLink(intent)) {
+  return {
+    ...link,
     'pendingPull.attemptId': intent.attemptId,
     'pendingPull.editorId': intent.editorId,
     'pendingPull.remoteCommit': intent.plan.checkpoint.remoteCommit,
@@ -321,6 +391,7 @@ export async function admitMixedOperation(input, scope, leases) {
         {
           ...key,
           pending: { $exists: false },
+          personal: { $exists: false },
           'lastOutcome.intent.attemptId': { $ne: intent.attemptId },
         },
         { $setOnInsert: key, $set: { pending, pendingSince: startedAt } },
@@ -754,12 +825,11 @@ export async function claimMixedRefDispatch(
   }, authorize)
 }
 
-/** @param {string} commit @param {string | undefined} publicationId */
+/** @param {string} commit @param {string} publicationId */
 function publicationLedgerFilter(commit, publicationId) {
   return {
-    'pending.intendedHead':
-      publicationId === undefined ? { $exists: false } : commit,
-    'pending.mixedDispatchId': publicationId ?? { $exists: false },
+    'pending.intendedHead': commit,
+    'pending.mixedDispatchId': publicationId,
   }
 }
 
@@ -771,21 +841,67 @@ export async function matchesMixedPublication(
   leases,
   minimumMs = budget
 ) {
+  return matchesArmedMixedPublication(
+    stored,
+    gitProof,
+    publicationId,
+    leases,
+    'editor',
+    minimumMs
+  )
+}
+
+/** @param {unknown} stored @param {unknown} gitProof @param {string} publicationId @param {OwnerAuthority} leases @param {number} [minimumMs] */
+export function matchesOwnerMixedPublication(
+  stored,
+  gitProof,
+  publicationId,
+  leases,
+  minimumMs = budget
+) {
+  return matchesArmedMixedPublication(
+    stored,
+    gitProof,
+    publicationId,
+    leases,
+    'owner',
+    minimumMs
+  )
+}
+
+/** @param {unknown} stored @param {unknown} gitProof @param {string} publicationId @param {EditorAuthority | OwnerAuthority} leases @param {'editor'|'owner'} role @param {number} minimumMs */
+async function matchesArmedMixedPublication(
+  stored,
+  gitProof,
+  publicationId,
+  leases,
+  role,
+  minimumMs
+) {
   const intent = readIntent(stored)
   const commit = intendedCommit(intent, gitProof)
   if (
     !commit ||
     !z.uuid().safeParse(publicationId).success ||
-    !matchesActor(intent, leases, 'editor')
+    !matchesActor(intent, leases, role)
   )
     return false
+  const currentLink =
+    role === 'owner'
+      ? await assertAuthorized(intent, leases, role, minimumMs)
+      : cleanLink(intent)
   const { key, match } = refReservation(intent)
   const [link, ref] = await Promise.all([
     GitHubSyncProjectStates.exists({
-      ...journalFilter(intent),
+      ...journalFilter(intent, currentLink),
       'pendingPull.mixed.commit': commit,
       'pendingPull.mixed.refDispatch': publicationId,
-      'pendingPull.mixed.verified': { $exists: false },
+      ...(role === 'editor'
+        ? { 'pendingPull.mixed.verified': { $exists: false } }
+        : {}),
+      ...completedPrefix(intent, intent.plan.incoming.length),
+      [`${documentSlot(intent.plan.incoming.length - 1)}.verified.historyDigest`]:
+        intent.plan.resultContentDigest,
     })
       .read('primary')
       .readConcern('majority')
@@ -800,8 +916,59 @@ export async function matchesMixedPublication(
       .maxTimeMS(timeout),
   ])
   if (!link || !ref) return false
-  await assertAuthorized(intent, leases, 'editor', minimumMs)
+  await assertAuthorized(intent, leases, role, minimumMs)
   return true
+}
+
+/** Read an armed publication without treating an offered attempt ID as authority.
+ * @param {string} attemptId @param {OwnerAuthority} leases
+ */
+export async function loadOwnerMixedPublication(attemptId, leases) {
+  const { projectId, linkId, expectedRevision } = leases.binding
+  if (!z.uuid().safeParse(attemptId).success) return null
+  const link = await GitHubSyncProjectStates.findOne(
+    normalizeQuery({
+      _id: linkId,
+      projectId,
+      delegationRevision: expectedRevision,
+      'pendingPull.attemptId': attemptId,
+    }),
+    { 'pendingPull.mixed': 1 }
+  )
+    .read('primary')
+    .readConcern('majority')
+    .maxTimeMS(timeout)
+    .lean()
+  const mixed = link?.pendingPull?.mixed
+  if (
+    !mixed ||
+    typeof mixed.commit !== 'string' ||
+    typeof mixed.refDispatch !== 'string'
+  )
+    return null
+  let intent
+  try {
+    intent = readIntent(mixed.intent)
+  } catch {
+    return null
+  }
+  const gitProof = {
+    commit: mixed.commit,
+    parentCommit: intent.plan.checkpoint.remoteCommit,
+    treeSha: intent.plan.resultTreeSha,
+  }
+  if (
+    intent.attemptId !== attemptId ||
+    mixed.intentDigest !== intentDigest(intent) ||
+    !(await matchesOwnerMixedPublication(
+      intent,
+      gitProof,
+      mixed.refDispatch,
+      leases
+    ))
+  )
+    return null
+  return { intent, gitProof, publicationId: mixed.refDispatch }
 }
 
 /** @param {unknown} stored @param {unknown} gitProof @param {unknown} observed @param {EditorAuthority} leases @param {string} [publicationId] */
@@ -842,9 +1009,30 @@ export async function verifyMixedOutcome(
  * Confirm only the original current owner after a new observation exactly
  * matches the sealed outcome. A failed transaction leaves both reservations.
  * @param {unknown} stored @param {unknown} gitProof @param {unknown} observed @param {OwnerAuthority} leases
+ * @param {string} publicationId @param {number} freshUntil
  */
-export function settleMixedOperation(stored, gitProof, observed, leases) {
-  return finishMixedOperation(stored, gitProof, observed, leases, 'owner')
+export function settleMixedOperation(
+  stored,
+  gitProof,
+  observed,
+  leases,
+  publicationId,
+  freshUntil
+) {
+  if (
+    !z.uuid().safeParse(publicationId).success ||
+    !Number.isFinite(freshUntil)
+  )
+    return Promise.resolve(false)
+  return finishMixedOperation(
+    stored,
+    gitProof,
+    observed,
+    leases,
+    'owner',
+    publicationId,
+    freshUntil
+  )
 }
 
 /**
@@ -877,7 +1065,7 @@ export function finishMixedOperationUnderLease(
   )
 }
 
-/** @param {unknown} stored @param {unknown} gitProof @param {unknown} observed @param {EditorAuthority|OwnerAuthority} leases @param {'owner'|'editor'} role @param {string} [publicationId] @param {number} [freshUntil] */
+/** @param {unknown} stored @param {unknown} gitProof @param {unknown} observed @param {EditorAuthority|OwnerAuthority} leases @param {'owner'|'editor'} role @param {string} publicationId @param {number} freshUntil */
 async function finishMixedOperation(
   stored,
   gitProof,
@@ -892,56 +1080,72 @@ async function finishMixedOperation(
   const verified = commit && exactOutcome(intent, commit, observed)
   if (!commit || !verified || !matchesActor(intent, leases, role)) return false
   const authorize = async () => {
-    await assertAuthorized(intent, leases, role)
-    if (freshUntil !== undefined && !(performance.now() < freshUntil))
+    const currentLink = await assertAuthorized(intent, leases, role)
+    if (!(performance.now() < freshUntil))
       throw new OError('Mixed GitHub completion proof expired', { status: 409 })
+    return currentLink
   }
-  await authorize()
+  const currentLink = await authorize()
   const { key, pending, match } = refReservation(intent)
-  return transact(async session => {
-    const options = { session, runValidators: true, maxTimeMS: timeout }
-    const link = await GitHubSyncProjectStates.updateOne(
-      {
-        ...journalFilter(intent),
-        'pendingPull.mixed.commit': commit,
-        'pendingPull.mixed.verified': verified,
-        'pendingPull.mixed.refDispatch': publicationId ?? { $exists: false },
-      },
-      {
-        $set: {
-          lastSyncCommit: commit,
-          lastSyncVersion: verified.historyVersion,
-          lastSettledMixedAttemptId: intent.attemptId,
+  return transact(
+    async session => {
+      const options = { session, runValidators: true, maxTimeMS: timeout }
+      const link = await GitHubSyncProjectStates.updateOne(
+        {
+          ...journalFilter(intent, currentLink),
+          'pendingPull.mixed.commit': commit,
+          ...(role === 'owner'
+            ? {
+                ...completedPrefix(intent, intent.plan.incoming.length),
+                [`${documentSlot(intent.plan.incoming.length - 1)}.verified.historyDigest`]:
+                  verified.historyDigest,
+                $or: [
+                  { 'pendingPull.mixed.verified': verified },
+                  { 'pendingPull.mixed.verified': { $exists: false } },
+                ],
+              }
+            : { 'pendingPull.mixed.verified': verified }),
+          'pendingPull.mixed.refDispatch': publicationId,
         },
-        $unset: { pendingPull: '' },
-      },
-      options
-    )
-    if (!link.acknowledged || link.modifiedCount !== 1) return false
-    const ref = await GitHubSyncRefUpdateLedgers.updateOne(
-      { ...key, ...match, ...publicationLedgerFilter(commit, publicationId) },
-      {
-        $set: {
-          lastOutcome: {
-            intent: {
-              ...pending,
-              repoFullName: intent.scope.repoFullName,
-              intendedHead: commit,
-              ...(publicationId ? { mixedDispatchId: publicationId } : {}),
-              expectedVersion: intent.plan.checkpoint.baseVersion,
-              intendedVersion: verified.historyVersion,
-            },
-            outcome: 'confirmed',
-            finishedAt: new Date(),
-            ...('ownerId' in leases.binding
-              ? { settledByOwnerId: leases.binding.ownerId }
-              : {}),
+        {
+          $set: {
+            lastSyncCommit: commit,
+            lastSyncVersion: verified.historyVersion,
+            lastSettledMixedAttemptId: intent.attemptId,
           },
+          $unset: { pendingPull: '' },
         },
-        $unset: { pending: '', pendingSince: '' },
-      },
-      options
-    )
-    return ref.acknowledged && ref.modifiedCount === 1
-  }, authorize)
+        options
+      )
+      if (!link.acknowledged || link.modifiedCount !== 1) return false
+      const ref = await GitHubSyncRefUpdateLedgers.updateOne(
+        { ...key, ...match, ...publicationLedgerFilter(commit, publicationId) },
+        {
+          $set: {
+            lastOutcome: {
+              intent: {
+                ...pending,
+                repoFullName: intent.scope.repoFullName,
+                intendedHead: commit,
+                mixedDispatchId: publicationId,
+                expectedVersion: intent.plan.checkpoint.baseVersion,
+                intendedVersion: verified.historyVersion,
+              },
+              outcome: 'confirmed',
+              finishedAt: new Date(),
+              ...('ownerId' in leases.binding
+                ? { settledByOwnerId: leases.binding.ownerId }
+                : {}),
+            },
+          },
+          $unset: { pending: '', pendingSince: '' },
+        },
+        options
+      )
+      return ref.acknowledged && ref.modifiedCount === 1
+    },
+    async () => {
+      await authorize()
+    }
+  )
 }

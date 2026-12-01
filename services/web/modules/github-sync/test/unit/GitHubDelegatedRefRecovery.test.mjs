@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   settings: { githubSync: { projectDelegationEnabled: true } },
   lock: vi.fn(),
   ownerLock: vi.fn(),
+  ownerReauthorize: vi.fn(),
+  generation: vi.fn(),
   settle: vi.fn(),
   reauthorize: vi.fn(),
   projectProof: vi.fn(),
@@ -36,8 +38,11 @@ vi.mock(
 vi.mock('../../app/src/GitHubProjectDelegation.mjs', () => ({
   default: {
     runAuthorizedMutation: mocks.lock,
-    runAuthorizedOwnerSettlement: mocks.ownerLock,
+    runAuthorizedOwnerRecovery: mocks.ownerLock,
   },
+}))
+vi.mock('../../app/src/TokenManager.mjs', () => ({
+  default: { getConnectionGeneration: mocks.generation },
 }))
 vi.mock('../../app/src/SyncStateManager.mjs', () => ({
   default: {
@@ -67,6 +72,17 @@ const old = '1'.repeat(40)
 const next = '2'.repeat(40)
 const different = '3'.repeat(40)
 const ref = 'refs/heads/release/main'
+const recoveryAuthority = {
+  ownerId: 'f'.repeat(24),
+  ownershipRevision: null,
+  connectionGeneration: '41d95b24-f0b5-495f-9d78-6ebc09b6a78b',
+  installationId: repo.installationId,
+}
+const ownerLink = {
+  ...repo,
+  _id: request.linkId,
+  delegationRevision: request.expectedRevision,
+}
 const intent = {
   ...request,
   repoId: repo.repoId,
@@ -76,6 +92,7 @@ const intent = {
   intendedHead: next,
   expectedVersion: 19,
   intendedVersion: 23,
+  recoveryAuthority,
 }
 const oldLink = {
   lastSyncCommit: old,
@@ -93,7 +110,7 @@ const client = {
 }
 const ownerRequest = {
   projectId: request.projectId,
-  ownerId: 'f'.repeat(24),
+  ownerId: recoveryAuthority.ownerId,
   linkId: request.linkId,
   expectedRevision: request.expectedRevision,
   attemptId: request.attemptId,
@@ -118,14 +135,16 @@ beforeEach(() => {
       binding,
     })
   )
-  mocks.ownerLock.mockImplementation((binding, operation) =>
-    operation(scope, {
+  mocks.ownerLock.mockImplementation((_, operation) =>
+    operation(ownerLink, {
       project: { assertHeldFor: mocks.projectProof },
       owner: { assertHeldFor: mocks.ownerProof },
-      reauthorize: mocks.reauthorize,
-      binding,
+      ownershipRevision: recoveryAuthority.ownershipRevision,
+      reauthorize: mocks.ownerReauthorize,
     })
   )
+  mocks.ownerReauthorize.mockResolvedValue(ownerLink)
+  mocks.generation.mockResolvedValue(recoveryAuthority.connectionGeneration)
   mocks.settle.mockImplementation(async (_intent, _owner, authorize) => {
     await authorize()
     return true
@@ -157,7 +176,10 @@ it('lets the bound current owner settle only exact intended evidence with a read
   expect(mocks.lock).not.toHaveBeenCalled()
   expect(mocks.settle).toHaveBeenCalledExactlyOnceWith(
     intent,
-    ownerRequest.ownerId,
+    {
+      ownerId: ownerRequest.ownerId,
+      linkRevision: ownerRequest.expectedRevision,
+    },
     expect.any(Function)
   )
   expect(mocks.fetch).toHaveBeenCalledExactlyOnceWith(
@@ -167,6 +189,121 @@ it('lets the bound current owner settle only exact intended evidence with a read
   expect(mocks.mint).toHaveBeenCalledWith(
     expect.objectContaining({ contents: 'read' })
   )
+})
+
+it.each(['revoked', 'replaced'])(
+  'settles exact completed evidence after the grant is %s',
+  async grantState => {
+    const revision = 'c5a2c500-5ee6-422c-8e4d-47ef61eb32b8'
+    const current = {
+      ...ownerLink,
+      delegationRevision: revision,
+      ...(grantState === 'replaced' && { delegation: { installationId: 900 } }),
+    }
+    mocks.fetch.mockResolvedValue(reply(next))
+    mocks.lean.mockResolvedValue(newLink)
+    mocks.ownerReauthorize.mockResolvedValue(current)
+    mocks.ownerLock.mockImplementationOnce((_, operation) =>
+      operation(current, {
+        project: { assertHeldFor: mocks.projectProof },
+        owner: { assertHeldFor: mocks.ownerProof },
+        reauthorize: mocks.ownerReauthorize,
+        ownershipRevision: null,
+      })
+    )
+    expect(
+      await settlePendingOutgoingRefAsOwner(client, {
+        ...ownerRequest,
+        expectedRevision: revision,
+      })
+    ).toBe(true)
+    expect(mocks.local).toHaveBeenCalledWith(
+      expect.objectContaining({ delegationRevision: revision }),
+      expect.any(Object),
+      expect.any(Object)
+    )
+    expect(mocks.settle).toHaveBeenCalledWith(
+      intent,
+      { ownerId: ownerRequest.ownerId, linkRevision: revision },
+      expect.any(Function)
+    )
+    expect(mocks.mint).toHaveBeenCalledWith({
+      repositoryId: repo.repoId,
+      installationId: repo.installationId,
+      contents: 'read',
+    })
+  }
+)
+
+it('keeps a pre-existing receipt without recorded owner authority pending', async () => {
+  const { recoveryAuthority: _, ...legacy } = intent
+  mocks.pending.mockResolvedValue({ pending: legacy })
+  mocks.fetch.mockResolvedValue(reply(next))
+  mocks.lean.mockResolvedValue(newLink)
+  expect(await settlePendingOutgoingRefAsOwner(client, ownerRequest)).toBe(
+    false
+  )
+  expect(mocks.fetch).not.toHaveBeenCalled()
+  expect(mocks.settle).not.toHaveBeenCalled()
+})
+
+it('keeps the hold when the authenticated owner is different from the original owner', async () => {
+  mocks.lean.mockResolvedValue(newLink)
+  expect(
+    await settlePendingOutgoingRefAsOwner(client, {
+      ...ownerRequest,
+      ownerId: 'e'.repeat(24),
+    })
+  ).toBe(false)
+  expect(mocks.verify).not.toHaveBeenCalled()
+  expect(mocks.settle).not.toHaveBeenCalled()
+})
+
+it('keeps the hold when the original owner has a different GitHub connection', async () => {
+  mocks.generation.mockResolvedValue('c5a2c500-5ee6-422c-8e4d-47ef61eb32b8')
+  mocks.lean.mockResolvedValue(newLink)
+  await assert.rejects(
+    settlePendingOutgoingRefAsOwner(client, ownerRequest),
+    /pending/
+  )
+  expect(mocks.verify).not.toHaveBeenCalled()
+  expect(mocks.settle).not.toHaveBeenCalled()
+})
+
+it('keeps the hold after an ownership change even if the same owner subsequently returns', async () => {
+  mocks.pending.mockResolvedValue({
+    pending: {
+      ...intent,
+      recoveryAuthority: {
+        ...recoveryAuthority,
+        ownershipRevision: 'c5a2c500-5ee6-422c-8e4d-47ef61eb32b8',
+      },
+    },
+  })
+  expect(await settlePendingOutgoingRefAsOwner(client, ownerRequest)).toBe(
+    false
+  )
+  expect(mocks.verify).not.toHaveBeenCalled()
+  expect(mocks.settle).not.toHaveBeenCalled()
+})
+
+it('declines read-back against a substituted installation or ref', async () => {
+  mocks.lean.mockResolvedValue(newLink)
+  mocks.verify.mockResolvedValueOnce({ ...repo, installationId: 999 })
+  await assert.rejects(
+    settlePendingOutgoingRefAsOwner(client, ownerRequest),
+    /pending/
+  )
+  expect(mocks.mint).not.toHaveBeenCalled()
+  mocks.fetch.mockResolvedValueOnce({
+    ...reply(next),
+    json: { ...reply(next).json, ref: 'refs/heads/another' },
+  })
+  await assert.rejects(
+    settlePendingOutgoingRefAsOwner(client, ownerRequest),
+    /could not be verified/
+  )
+  expect(mocks.settle).not.toHaveBeenCalled()
 })
 
 it('leaves an old or changed local checkpoint fenced even if the ref could match', async () => {
@@ -203,9 +340,10 @@ it('does not settle old or unrelated remote heads with an already-intended check
 it('keeps exact intended evidence fenced if the grant changes at the final commit boundary', async () => {
   mocks.fetch.mockResolvedValue(reply(next))
   mocks.lean.mockResolvedValue(newLink)
-  mocks.reauthorize
-    .mockResolvedValueOnce(scope)
-    .mockResolvedValueOnce(scope)
+  mocks.ownerReauthorize
+    .mockResolvedValueOnce(ownerLink)
+    .mockResolvedValueOnce(ownerLink)
+    .mockResolvedValueOnce(ownerLink)
     .mockRejectedValueOnce(new Error('synthetic lost ownership'))
   await assert.rejects(
     settlePendingOutgoingRefAsOwner(client, ownerRequest),

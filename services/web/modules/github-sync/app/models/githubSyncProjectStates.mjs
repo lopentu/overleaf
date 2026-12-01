@@ -32,6 +32,7 @@ const pendingPullRecoverySchema = new Schema(
     repoId: { type: Number, required: true },
     repoFullName: { type: String, required: true },
     defaultBranchName: { type: String, required: true },
+    installationId: Number,
     baseCommit: { type: String, required: true },
     baseVersion: { type: Number, required: true },
     snapshotDigest: { type: String, required: true },
@@ -137,6 +138,16 @@ export const GitHubSyncExportClaims = mongoose.model(
   exportClaimSchema
 )
 
+const outgoingRefAuthoritySchema = new Schema(
+  {
+    ownerId: { type: String, required: true },
+    ownershipRevision: { type: String, default: null },
+    connectionGeneration: { type: String, required: true },
+    installationId: { type: Number, required: true },
+  },
+  { _id: false }
+)
+
 const refUpdateIntentSchema = new Schema(
   {
     attemptId: { type: String, required: true },
@@ -155,6 +166,7 @@ const refUpdateIntentSchema = new Schema(
     },
     mixedIntentDigest: { type: String, match: /^[0-9a-f]{64}$/ },
     mixedDispatchId: String,
+    recoveryAuthority: outgoingRefAuthoritySchema,
     repoFullName: String,
     expectedVersion: Number,
     intendedVersion: Number,
@@ -176,6 +188,15 @@ const refUpdateOutcomeSchema = new Schema(
   { _id: false }
 )
 
+const personalMergeReservationSchema = new Schema(
+  {
+    attemptId: { type: String, required: true },
+    projectId: { type: String, required: true },
+    linkId: { type: String, required: true },
+  },
+  { _id: false }
+)
+
 const refUpdateLedgerSchema = new Schema(
   {
     _id: { type: String, required: true },
@@ -183,6 +204,7 @@ const refUpdateLedgerSchema = new Schema(
     ref: { type: String, required: true },
     pending: refUpdateIntentSchema,
     pendingSince: Date,
+    personal: personalMergeReservationSchema,
     lastOutcome: refUpdateOutcomeSchema,
   },
   {

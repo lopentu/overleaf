@@ -12,6 +12,7 @@ import {
   requireNoPendingPull,
   requireNoPersonalMerge,
 } from './GitSyncErrors.mjs'
+import { outgoingRefAuthority } from './GitHubOutgoingRefAuthority.mjs'
 const { normalizeQuery } = Mongo
 
 /** @typedef {string | import('mongoose').Types.ObjectId | import('mongodb-legacy').ObjectId} ProjectId */
@@ -255,35 +256,107 @@ async function removeProjectState(projectId) {
   return result
 }
 
+/** @typedef {{repoId: number, repoFullName: string, defaultBranchName: string, storedRepoId?: number}} PersonalRefBinding */
+
+/** @param {(options: {session: import('mongoose').ClientSession, maxTimeMS: number, runValidators: true}) => Promise<boolean>} operation */
+async function withPersonalMergeTransaction(operation) {
+  const session = await GitHubSyncProjectStates.startSession()
+  try {
+    session.startTransaction({
+      readPreference: 'primary',
+      readConcern: { level: 'snapshot' },
+      writeConcern: { w: 'majority' },
+      maxCommitTimeMS: 3_000,
+    })
+    if (!(await operation({ session, maxTimeMS: 3_000, runValidators: true })))
+      return false
+    await session.commitTransaction()
+    return true
+  } finally {
+    try {
+      if (session.inTransaction()) await session.abortTransaction()
+    } finally {
+      await session.endSession()
+    }
+  }
+}
+
 /**
- * Fence delegated actions while ordinary sync can still be executing after
- * its Redis lock deadline. A stopped process leaves the exact claim in place.
+ * Keep the project and the exact repository ref reserved together, including
+ * for a legacy link whose repository ID was just resolved with its own token.
  * @param {ProjectId} projectId
  * @param {CleanPullBaseline['_id']} linkId
  * @param {string} attemptId
+ * @param {PersonalRefBinding} binding
  */
-async function claimPersonalMerge(projectId, linkId, attemptId) {
-  const result = await GitHubSyncProjectStates.updateOne(
-    normalizeQuery({
-      projectId,
-      _id: linkId,
-      pendingPull: { $exists: false },
-      personalMergeId: { $exists: false },
-    }),
-    { $set: { personalMergeId: attemptId } },
-    { maxTimeMS: 3_000 }
-  )
-  return result.acknowledged && result.modifiedCount === 1
+async function claimPersonalMerge(projectId, linkId, attemptId, binding) {
+  const { repoId, repoFullName, defaultBranchName, storedRepoId } = binding
+  const key = refLedgerKey(repoId, `refs/heads/${defaultBranchName}`)
+  const personal = {
+    projectId: projectId.toString(),
+    linkId: linkId.toString(),
+    attemptId,
+  }
+  try {
+    return await withPersonalMergeTransaction(async options => {
+      const project = await GitHubSyncProjectStates.updateOne(
+        normalizeQuery({
+          projectId,
+          _id: linkId,
+          repoFullName,
+          defaultBranchName,
+          repoId: storedRepoId ?? { $exists: false },
+          pendingPull: { $exists: false },
+          personalMergeId: { $exists: false },
+        }),
+        { $set: { personalMergeId: attemptId } },
+        options
+      )
+      if (!project.acknowledged || project.modifiedCount !== 1) return false
+      const ledger = await GitHubSyncRefUpdateLedgers.updateOne(
+        { ...key, pending: { $exists: false }, personal: { $exists: false } },
+        { $setOnInsert: key, $set: { personal } },
+        { ...options, upsert: true }
+      )
+      return (
+        ledger.acknowledged && ledger.upsertedCount + ledger.modifiedCount === 1
+      )
+    })
+  } catch (error) {
+    if (error instanceof Error && 'code' in error && error.code === 11000)
+      throw new OError('GitHub ref requires settlement', {
+        status: 409,
+        githubDelegationProblem: 'ref-pending',
+      })
+    throw error
+  }
 }
 
-/** @param {ProjectId} projectId @param {CleanPullBaseline['_id']} linkId @param {string} attemptId */
-async function releasePersonalMerge(projectId, linkId, attemptId) {
-  const result = await GitHubSyncProjectStates.updateOne(
-    normalizeQuery({ projectId, _id: linkId, personalMergeId: attemptId }),
-    { $unset: { personalMergeId: '' } },
-    { maxTimeMS: 3_000 }
+/** @param {ProjectId} projectId @param {CleanPullBaseline['_id']} linkId @param {string} attemptId @param {PersonalRefBinding} binding */
+async function releasePersonalMerge(projectId, linkId, attemptId, binding) {
+  const key = refLedgerKey(
+    binding.repoId,
+    `refs/heads/${binding.defaultBranchName}`
   )
-  return result.acknowledged && result.modifiedCount === 1
+  return await withPersonalMergeTransaction(async options => {
+    const project = await GitHubSyncProjectStates.updateOne(
+      normalizeQuery({ projectId, _id: linkId, personalMergeId: attemptId }),
+      { $unset: { personalMergeId: '' } },
+      options
+    )
+    if (!project.acknowledged || project.modifiedCount !== 1) return false
+    const ledger = await GitHubSyncRefUpdateLedgers.updateOne(
+      {
+        ...key,
+        'personal.projectId': projectId.toString(),
+        'personal.linkId': linkId.toString(),
+        'personal.attemptId': attemptId,
+      },
+      { $unset: { personal: '' } },
+      options
+    )
+    return ledger.acknowledged && ledger.modifiedCount === 1
+  })
 }
 
 /**
@@ -355,6 +428,7 @@ const outgoingRefIntent = refUpdateIntent.extend({
   repoFullName: z.string().min(1).max(140),
   expectedVersion: z.number().int().nonnegative(),
   intendedVersion: z.number().int().nonnegative(),
+  recoveryAuthority: outgoingRefAuthority.optional(),
 })
 const refUpdateOutcome = z.enum(['confirmed', 'not-dispatched'])
 const refLedgerWriteOptions = /** @type {const} */ ({
@@ -362,7 +436,7 @@ const refLedgerWriteOptions = /** @type {const} */ ({
   runValidators: true,
 })
 
-/** @typedef {import('./GitHubDelegatedRefUpdate.mjs').PendingRefUpdate} PendingRefUpdate */
+/** @typedef {import('./GitHubDelegatedRefUpdate.mjs').PendingRefUpdate & {recoveryAuthority?: import('./GitHubOutgoingRefAuthority.mjs').OutgoingRefAuthority}} PendingRefUpdate */
 
 /** @param {number} repoId @param {string} ref */
 export function refLedgerKey(repoId, ref) {
@@ -397,6 +471,7 @@ async function claimRefUpdate(input) {
       {
         ...key,
         pending: { $exists: false },
+        personal: { $exists: false },
         'lastOutcome.intent.attemptId': { $ne: intent.attemptId },
       },
       {
@@ -424,14 +499,18 @@ async function claimRefUpdate(input) {
 
 /** @param {string} prefix @param {PendingRefUpdate} intent */
 function matchRefUpdateIntent(prefix, intent) {
-  /** @type {Record<string, string | number | {$exists: boolean}>} */
+  const { recoveryAuthority, ...checkpoints } = intent
+  /** @type {Record<string, string | number | NonNullable<PendingRefUpdate['recoveryAuthority']> | {$exists: boolean}>} */
   const fields = Object.fromEntries(
-    Object.entries(intent).map(([field, value]) => [
+    Object.entries(checkpoints).map(([field, value]) => [
       `${prefix}.${field}`,
       value,
     ])
   )
   fields[`${prefix}.mixedIntentDigest`] = { $exists: false }
+  fields[`${prefix}.recoveryAuthority`] = recoveryAuthority ?? {
+    $exists: false,
+  }
   if (!('repoFullName' in intent)) {
     for (const field of ['repoFullName', 'expectedVersion', 'intendedVersion'])
       fields[`${prefix}.${field}`] = { $exists: false }
@@ -490,15 +569,18 @@ async function finishRefUpdate(input, requestedOutcome) {
   throw new OError('GitHub ref update attempt changed', { status: 409 })
 }
 
-/** @param {z.infer<typeof outgoingRefIntent>} intent */
-function outgoingCheckpointFilter(intent) {
+/** @param {z.infer<typeof outgoingRefIntent>} intent @param {string} [linkRevision] */
+function outgoingCheckpointFilter(
+  intent,
+  linkRevision = intent.expectedRevision
+) {
   return normalizeQuery({
     _id: intent.linkId,
     projectId: intent.projectId,
     repoId: intent.repoId,
     repoFullName: intent.repoFullName,
     defaultBranchName: intent.ref.slice('refs/heads/'.length),
-    delegationRevision: intent.expectedRevision,
+    delegationRevision: linkRevision,
     mergeStatus: 'clean',
     unmergedBranchName: null,
     unmergedBranchHead: null,
@@ -540,12 +622,17 @@ async function commitOutgoingCheckpoint(input) {
  * checkpoint still exists. Update both documents in one transaction so a
  * concurrent checkpoint change conflicts with the CAS, even if a lease expires.
  * @param {PendingRefUpdate} input
- * @param {string} ownerId
+ * @param {{ownerId: string, linkRevision: string}} authority
  * @param {() => Promise<void>} authorizeCommit
  */
-async function settleConfirmedOutgoingRef(input, ownerId, authorizeCommit) {
+async function settleConfirmedOutgoingRef(input, authority, authorizeCommit) {
   const intent = parseRefUpdateIntent(input)
-  if (!('repoFullName' in intent) || !objectId.safeParse(ownerId).success)
+  const { ownerId, linkRevision } = authority
+  if (
+    !('repoFullName' in intent) ||
+    intent.recoveryAuthority?.ownerId !== ownerId ||
+    !z.uuid().safeParse(linkRevision).success
+  )
     throw new OError('Invalid GitHub outgoing settlement', { status: 400 })
   const key = refLedgerKey(intent.repoId, intent.ref)
   const session = await GitHubSyncProjectStates.startSession()
@@ -559,8 +646,7 @@ async function settleConfirmedOutgoingRef(input, ownerId, authorizeCommit) {
     const options = { session, runValidators: true, maxTimeMS: 3_000 }
     const checkpoint = await GitHubSyncProjectStates.updateOne(
       {
-        ...outgoingCheckpointFilter(intent),
-        'delegation.ownerId': ownerId,
+        ...outgoingCheckpointFilter(intent, linkRevision),
         lastSyncCommit: intent.intendedHead,
         lastSyncVersion: intent.intendedVersion,
         lastSettledOutgoingAttemptId: { $ne: intent.attemptId },

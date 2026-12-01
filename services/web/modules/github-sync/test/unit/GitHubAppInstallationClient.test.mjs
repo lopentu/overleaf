@@ -265,6 +265,39 @@ describe('verifying the installation for an existing repository link', () => {
     ).toBe(true)
   })
 
+  it('binds the atomic write node ID only from the verified scoped REST repository', async () => {
+    const repositoryNodeId = 'R_kgDOSyntheticOnly'
+    acceptInstallation()
+    mocks.request.mockResolvedValueOnce(
+      reply({ ...repository, node_id: repositoryNodeId })
+    )
+    expect(
+      await client().verifyRepositoryInstallation(link, { includeNodeId: true })
+    ).toEqual({
+      ...link,
+      installationId,
+      repositoryNodeId,
+    })
+
+    acceptInstallation()
+    mocks.request.mockResolvedValueOnce(
+      reply({ ...repository, node_id: 'invalid whitespace' })
+    )
+    await assert.rejects(
+      client().verifyRepositoryInstallation(link, { includeNodeId: true }),
+      /node ID/
+    )
+
+    acceptInstallation()
+    mocks.request.mockResolvedValueOnce(
+      reply({ ...repository, id: repositoryId + 1, node_id: repositoryNodeId })
+    )
+    await assert.rejects(
+      client().verifyRepositoryInstallation(link, { includeNodeId: true }),
+      /approved link/
+    )
+  })
+
   it.each([
     'https://github.com/Lab-Group/Synthetic.Project',
     'lab/repo/other',

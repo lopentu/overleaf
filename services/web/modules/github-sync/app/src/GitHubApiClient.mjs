@@ -434,6 +434,23 @@ async function getRepositoryImportId(
 }
 
 /**
+ * Prove current personal write permission for the exact project binding.
+ * @param {string} token
+ * @param {{repoId: number, repoFullName: string, defaultBranchName: string}} link
+ */
+async function hasRepositoryWritePermission(
+  token,
+  { repoId, repoFullName, defaultBranchName }
+) {
+  const identity = await readRepositoryIdentity(
+    token,
+    repoFullName,
+    defaultBranchName
+  )
+  return identity?.canPush === true && identity.id === repoId
+}
+
+/**
  * Bind the explicitly selected current repository, never reconstruct history.
  * @param {string} token
  * @param {string} repoFullName
@@ -854,6 +871,7 @@ export default {
   getUserAndOrgs,
   getPushPermission,
   getRepositoryImportId,
+  hasRepositoryWritePermission,
   verifyLegacyRepositoryBinding,
   createRepo,
   listUserRepos,

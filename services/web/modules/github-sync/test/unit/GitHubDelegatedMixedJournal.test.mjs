@@ -9,6 +9,8 @@ import {
   finishMixedOperationUnderLease,
   confirmMixedDocumentDispatch,
   matchesMixedJournal,
+  matchesMixedPublication,
+  loadOwnerMixedPublication,
   sealMixedCommit,
   verifyMixedOutcome,
   settleMixedOperation,
@@ -123,6 +125,21 @@ const attempt = {
 function lease() {
   return { assertHeldFor: vi.fn(async () => Infinity) }
 }
+const currentLink = {
+  _id: ids.linkId,
+  projectId: ids.projectId,
+  repoId: scope.repoId,
+  repoFullName: scope.repoFullName,
+  defaultBranchName: scope.defaultBranchName,
+  delegationRevision: scope.revision,
+  delegation: { ...scope, ...grant },
+}
+const currentOwner = {
+  link: currentLink,
+  ownershipRevision: grant.ownershipRevision,
+  connectionGeneration: grant.connectionGeneration,
+}
+
 function authority() {
   const { ownerId, editorId, ...shared } = ids
   const authority = {
@@ -132,7 +149,16 @@ function authority() {
   }
   return {
     editor: { ...authority, binding: { ...shared, editorId } },
-    owner: { ...authority, binding: { ...shared, ownerId } },
+    owner: {
+      ...authority,
+      binding: { ...shared, ownerId },
+      reauthorize: vi.fn(
+        async () =>
+          /** @type {Awaited<ReturnType<Parameters<typeof settleMixedOperation>[3]['reauthorize']>>} */ (
+            /** @type {unknown} */ (currentOwner)
+          )
+      ),
+    },
   }
 }
 function transaction() {
@@ -313,25 +339,53 @@ it('requires the original owner and settles both reservations only on matching p
   const session = transaction()
   mocks.projectUpdate.mockClear()
   expect(
-    await settleMixedOperation(intent, commit, verified, {
-      ...owner,
-      binding: { ...owner.binding, ownerId: 'f'.repeat(24) },
-    })
+    await settleMixedOperation(
+      intent,
+      commit,
+      verified,
+      {
+        ...owner,
+        binding: { ...owner.binding, ownerId: 'f'.repeat(24) },
+      },
+      publicationId,
+      Number.MAX_SAFE_INTEGER
+    )
   ).toBe(false)
   const wrongRole = /** @type {typeof owner} */ (
     /** @type {unknown} */ (editor)
   )
-  expect(await settleMixedOperation(intent, commit, verified, wrongRole)).toBe(
-    false
-  )
+  expect(
+    await settleMixedOperation(
+      intent,
+      commit,
+      verified,
+      wrongRole,
+      publicationId,
+      Number.MAX_SAFE_INTEGER
+    )
+  ).toBe(false)
   expect(mocks.projectUpdate).not.toHaveBeenCalled()
-  expect(await settleMixedOperation(intent, commit, verified, owner)).toBe(true)
+  expect(
+    await settleMixedOperation(
+      intent,
+      commit,
+      verified,
+      owner,
+      publicationId,
+      Number.MAX_SAFE_INTEGER
+    )
+  ).toBe(true)
   expect(mocks.projectUpdate).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({
       'pendingPull.attemptId': uuid,
-      'pendingPull.mixed.verified': expect.objectContaining({
-        historyVersion: 9,
-      }),
+      'pendingPull.mixed.refDispatch': publicationId,
+      $or: expect.arrayContaining([
+        expect.objectContaining({
+          'pendingPull.mixed.verified': expect.objectContaining({
+            historyVersion: 9,
+          }),
+        }),
+      ]),
     }),
     {
       $set: {
@@ -359,9 +413,16 @@ it('retains both sides when either exact final CAS fails or transaction acknowle
   assert(intent)
   const session = transaction()
   mocks.refUpdate.mockResolvedValueOnce({ ...written, modifiedCount: 0 })
-  expect(await settleMixedOperation(intent, commit, verified, owner)).toBe(
-    false
-  )
+  expect(
+    await settleMixedOperation(
+      intent,
+      commit,
+      verified,
+      owner,
+      publicationId,
+      Number.MAX_SAFE_INTEGER
+    )
+  ).toBe(false)
   expect(session.abortTransaction).toHaveBeenCalledOnce()
   expect(session.commitTransaction).not.toHaveBeenCalled()
 
@@ -369,7 +430,14 @@ it('retains both sides when either exact final CAS fails or transaction acknowle
     new Error('UnknownTransactionCommitResult')
   )
   await assert.rejects(
-    settleMixedOperation(intent, commit, verified, owner),
+    settleMixedOperation(
+      intent,
+      commit,
+      verified,
+      owner,
+      publicationId,
+      Number.MAX_SAFE_INTEGER
+    ),
     /UnknownTransactionCommitResult/
   )
   expect(session.commitTransaction).toHaveBeenCalledOnce()
@@ -792,4 +860,234 @@ it('settles the original editor only against both matching service records and a
     'pending.mixedDispatchId': publicationId,
   })
   expect(session.commitTransaction).toHaveBeenCalledOnce()
+})
+
+it('loads the exact armed intent with both original owner epochs and rejects a different owner', async () => {
+  const { editor, owner } = authority()
+  const intent = await admitMixedOperation(attempt, scope, editor)
+  assert(intent)
+  const stored = mocks.projectUpdate.mock.calls[0][1].$set.pendingPull.mixed
+  const project = majorityExists()
+  const ref = majorityExists()
+  const lean = vi.fn(async () => ({
+    pendingPull: {
+      mixed: { ...stored, commit: commit.commit, refDispatch: publicationId },
+    },
+  }))
+  const find = majorityExists()
+  find.maxTimeMS.mockReturnValue({ lean })
+  mocks.projectFind.mockReturnValue(find)
+  mocks.projectExists.mockReturnValue(project)
+  mocks.refExists.mockReturnValue(ref)
+  expect(await loadOwnerMixedPublication(uuid, owner)).toEqual({
+    intent,
+    gitProof: commit,
+    publicationId,
+  })
+  expect(find.readConcern).toHaveBeenCalledWith('majority')
+  expect(mocks.projectExists).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      'delegation.ownerId': ids.ownerId,
+      'delegation.ownershipRevision': null,
+      'delegation.connectionGeneration': grant.connectionGeneration,
+      'pendingPull.mixed.refDispatch': publicationId,
+    })
+  )
+  expect(mocks.refExists).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      'pending.intendedHead': commit.commit,
+      'pending.mixedDispatchId': publicationId,
+    })
+  )
+  expect(
+    await loadOwnerMixedPublication(uuid, {
+      ...owner,
+      binding: { ...owner.binding, ownerId: 'f'.repeat(24) },
+    })
+  ).toBeNull()
+  project.maxTimeMS.mockResolvedValueOnce(null)
+  expect(await loadOwnerMixedPublication(uuid, owner)).toBeNull()
+})
+
+it('settles a published owner recovery with absent or exact verification, retaining the receipt predicates', async () => {
+  const { editor, owner } = authority()
+  const intent = await admitMixedOperation(attempt, scope, editor)
+  assert(intent)
+  transaction()
+  mocks.projectUpdate.mockClear()
+  expect(
+    await settleMixedOperation(
+      intent,
+      commit,
+      verified,
+      owner,
+      publicationId,
+      Number.MAX_SAFE_INTEGER
+    )
+  ).toBe(true)
+  expect(mocks.projectUpdate.mock.calls[0][0]).toMatchObject({
+    'pendingPull.mixed.refDispatch': publicationId,
+    'pendingPull.mixed.documentDispatches.doc0.verified.historyDigest':
+      verified.historyDigest,
+    $or: [
+      { 'pendingPull.mixed.verified': verified },
+      { 'pendingPull.mixed.verified': { $exists: false } },
+    ],
+  })
+  expect(mocks.refUpdate.mock.calls.at(-1)?.[0]).toMatchObject({
+    'pending.intendedHead': commit.commit,
+    'pending.mixedDispatchId': publicationId,
+  })
+})
+
+const regrantedRevision = '968a4f44-7a42-4c1e-b33a-fa0cc776c79e'
+
+it.each(['revoked', 'regranted'])(
+  'settles only the original exact operation while preserving %s grant fields',
+  async mode => {
+    const { editor, owner } = authority()
+    const intent = await admitMixedOperation(attempt, scope, editor)
+    assert(intent)
+    const approved = {
+      ...currentLink,
+      delegationRevision: regrantedRevision,
+      delegation:
+        mode === 'revoked'
+          ? undefined
+          : { ...currentLink.delegation, editorIds: ['8'.repeat(24)] },
+    }
+    owner.reauthorize.mockResolvedValue(
+      /** @type {Awaited<ReturnType<typeof owner.reauthorize>>} */ (
+        /** @type {unknown} */ ({ ...currentOwner, link: approved })
+      )
+    )
+    const recoveryOwner = {
+      ...owner,
+      binding: { ...owner.binding, expectedRevision: regrantedRevision },
+    }
+    const session = transaction()
+    mocks.projectUpdate.mockClear()
+    expect(
+      await settleMixedOperation(
+        intent,
+        commit,
+        verified,
+        recoveryOwner,
+        publicationId,
+        Number.MAX_SAFE_INTEGER
+      )
+    ).toBe(true)
+    const [filter, update] = mocks.projectUpdate.mock.calls[0]
+    expect(filter).toMatchObject({
+      delegationRevision: regrantedRevision,
+      'pendingPull.attemptId': uuid,
+      'pendingPull.mixed.refDispatch': publicationId,
+      'pendingPull.mixed.intentDigest': expect.stringMatching(/^[a-f0-9]{64}$/),
+    })
+    if (mode === 'revoked')
+      expect(filter.delegation).toEqual({ $exists: false })
+    else expect(filter['delegation.installationId']).toBe(scope.installationId)
+    expect(update).toEqual({
+      $set: {
+        lastSyncCommit: commit.commit,
+        lastSyncVersion: verified.historyVersion,
+        lastSettledMixedAttemptId: uuid,
+      },
+      $unset: { pendingPull: '' },
+    })
+    expect(mocks.refUpdate.mock.calls.at(-1)?.[0]).toMatchObject({
+      'pending.expectedRevision': ids.expectedRevision,
+      'pending.mixedDispatchId': publicationId,
+    })
+    expect(session.commitTransaction).toHaveBeenCalledOnce()
+    expect(
+      await matchesMixedPublication(intent, commit, publicationId, {
+        ...editor,
+        binding: { ...editor.binding, expectedRevision: regrantedRevision },
+      })
+    ).toBe(false)
+  }
+)
+
+it.each(['ownership', 'credential', 'link', 'installation', 'repository'])(
+  'keeps regranted work pending when the %s identity changed',
+  async identity => {
+    const { editor, owner } = authority()
+    const intent = await admitMixedOperation(attempt, scope, editor)
+    assert(intent)
+    const link = {
+      ...currentLink,
+      delegationRevision: regrantedRevision,
+      delegation: { ...currentLink.delegation },
+    }
+    const active = { ...currentOwner, link }
+    if (identity === 'ownership')
+      Object.assign(active, { ownershipRevision: regrantedRevision })
+    if (identity === 'credential')
+      active.connectionGeneration = regrantedRevision
+    if (identity === 'link') link._id = '8'.repeat(24)
+    if (identity === 'project') link.projectId = '8'.repeat(24)
+    if (identity === 'installation') link.delegation.installationId++
+    if (identity === 'repository') link.defaultBranchName = 'other'
+    owner.reauthorize.mockResolvedValue(
+      /** @type {Awaited<ReturnType<typeof owner.reauthorize>>} */ (
+        /** @type {unknown} */ (active)
+      )
+    )
+    mocks.projectUpdate.mockClear()
+    await assert.rejects(
+      settleMixedOperation(
+        intent,
+        commit,
+        verified,
+        {
+          ...owner,
+          binding: { ...owner.binding, expectedRevision: regrantedRevision },
+        },
+        publicationId,
+        Number.MAX_SAFE_INTEGER
+      ),
+      /authority changed/
+    )
+    expect(mocks.projectUpdate).not.toHaveBeenCalled()
+  }
+)
+
+it('aborts both settlement records if the original credential epoch changes before transaction commit', async () => {
+  const { editor, owner } = authority()
+  const intent = await admitMixedOperation(attempt, scope, editor)
+  assert(intent)
+  const active = {
+    ...currentOwner,
+    link: {
+      ...currentLink,
+      delegationRevision: regrantedRevision,
+      delegation: undefined,
+    },
+  }
+  const observed =
+    /** @type {Awaited<ReturnType<typeof owner.reauthorize>>} */ (
+      /** @type {unknown} */ (active)
+    )
+  owner.reauthorize.mockResolvedValueOnce(observed).mockResolvedValueOnce({
+    ...observed,
+    connectionGeneration: regrantedRevision,
+  })
+  const session = transaction()
+  await assert.rejects(
+    settleMixedOperation(
+      intent,
+      commit,
+      verified,
+      {
+        ...owner,
+        binding: { ...owner.binding, expectedRevision: regrantedRevision },
+      },
+      publicationId,
+      Number.MAX_SAFE_INTEGER
+    ),
+    /authority changed/
+  )
+  expect(session.commitTransaction).not.toHaveBeenCalled()
+  expect(session.abortTransaction).toHaveBeenCalledOnce()
 })

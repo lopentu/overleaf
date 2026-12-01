@@ -94,13 +94,14 @@ describe('GitHub merge response and export visibility', () => {
     )
   })
 
-  it('reads an exact repository and branch identity without following redirects', async () => {
+  it('binds a read-only import to its exact identity without following redirects', async () => {
     const identity = {
       id: 42,
       full_name: repo,
       default_branch: 'main',
       archived: false,
       disabled: false,
+      permissions: { push: false },
     }
     test.fetchJson.mockResolvedValueOnce(identity)
     assert.equal(await test.api.getRepositoryImportId(token, repo, 'main'), 42)
@@ -129,6 +130,44 @@ describe('GitHub merge response and export visibility', () => {
       null
     )
     expect(test.fetchJson).toHaveBeenCalledTimes(5)
+  })
+
+  it('proves personal push permission only for the exact linked repository and branch', async () => {
+    const linked = { repoId: 42, repoFullName: repo, defaultBranchName: 'main' }
+    const writable = {
+      id: 42,
+      full_name: repo,
+      default_branch: 'main',
+      archived: false,
+      disabled: false,
+      permissions: { push: true },
+    }
+    test.fetchJson.mockResolvedValueOnce(writable)
+    assert.equal(
+      await test.api.hasRepositoryWritePermission(token, linked),
+      true
+    )
+    for (const metadata of [
+      { ...writable, permissions: { push: false } },
+      { ...writable, permissions: undefined },
+      { ...writable, id: 43 },
+      { ...writable, full_name: 'test-account/replacement' },
+      { ...writable, default_branch: 'renamed-main' },
+    ]) {
+      test.fetchJson.mockResolvedValueOnce(metadata)
+      assert.equal(
+        await test.api.hasRepositoryWritePermission(token, linked),
+        false
+      )
+    }
+    expect(test.fetchJson).toHaveBeenLastCalledWith(
+      provider,
+      expect.objectContaining({
+        redirect: 'error',
+        signal: expect.any(AbortSignal),
+        headers: expect.objectContaining({ Authorization: `Bearer ${token}` }),
+      })
+    )
   })
 
   it('confirms the archive commit with a bounded, nonredirecting branch read before re-reading the identity', async () => {

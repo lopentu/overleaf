@@ -7,14 +7,31 @@ import { fetchJsonWithResponse } from '@overleaf/fetch-utils'
 import { z } from 'zod'
 
 import { withProviderHttpsAgent } from '../../../../app/src/Features/Integrations/ProviderHttpsAgent.mjs'
-import { repositoryRoute } from './GitHubAppInstallationClient.mjs'
+import {
+  repositoryNodeId,
+  repositoryRoute,
+} from './GitHubAppInstallationClient.mjs'
 import api from './GitHubApiClient.mjs'
 import GitHubProjectDelegation from './GitHubProjectDelegation.mjs'
 
 const requestTimeoutMs = 10_000
 const dispatchBudgetMs = requestTimeoutMs + 250
 const objectId = z.string().regex(/^[0-9a-f]{24}$/)
-const objectHash = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+const objectHash = z.string().regex(/^(?!0+$)(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+const graphqlUrl = 'https://api.github.com/graphql'
+const updateRefMutation = `mutation UpdateDelegatedRef($input: UpdateRefsInput!) {
+  updateRefs(input: $input) { clientMutationId }
+}`
+const readRefQuery = `query ReadDelegatedRef($repositoryId: ID!, $ref: String!) {
+  node(id: $repositoryId) {
+    id
+    ... on Repository {
+      nameWithOwner
+      defaultBranchRef { name prefix }
+      ref(qualifiedName: $ref) { name prefix target { oid } }
+    }
+  }
+}`
 const requestSchema = z.strictObject({
   projectId: objectId,
   editorId: objectId,
@@ -28,11 +45,24 @@ const checkpointRequestSchema = requestSchema.extend({
   expectedVersion: z.number().int().nonnegative(),
   intendedVersion: z.number().int().nonnegative(),
 })
+const branchIdentity = z.object({
+  name: z.string(),
+  prefix: z.literal('refs/heads/'),
+})
 const refResponse = z.object({
-  ref: z.string(),
-  object: z.object({ sha: objectHash }),
+  errors: z.array(z.unknown()).length(0).optional(),
+  data: z.object({
+    node: z.object({
+      id: repositoryNodeId,
+      nameWithOwner: z.string(),
+      defaultBranchRef: branchIdentity,
+      ref: branchIdentity.extend({ target: z.object({ oid: objectHash }) }),
+    }),
+  }),
 })
 
+/** @typedef {{ name: string, beforeOid: string, afterOid: string, force: false }} AtomicRefUpdate */
+/** @typedef {{ operationName: 'UpdateDelegatedRef', query: string, variables: { input: { repositoryId: string, clientMutationId: string, refUpdates: [AtomicRefUpdate] } } } | { operationName: 'ReadDelegatedRef', query: string, variables: { repositoryId: string, ref: string } }} RefGraphqlBody */
 /** @typedef {Pick<import('./GitHubAppInstallationClient.mjs').GitHubAppInstallationClient, 'verifyRepositoryInstallation' | 'mintToken'>} InstallationClient */
 /** @typedef {z.infer<typeof requestSchema>} RefUpdate */
 /** @typedef {z.infer<typeof checkpointRequestSchema>} CheckpointedRefUpdate */
@@ -61,12 +91,10 @@ function requireAvailable() {
 }
 
 /**
- * Internal, unwired non-force update of the approved default branch.
+ * Atomically fast-forward the approved default branch from the expected head.
  * The ledger must atomically reject pending updates for the same repository
  * ID and ref across projects and acknowledge this intent durably before dispatch.
- * Resolve the exact
- * attempt on known outcomes. An uncertain result or a crash keeps it pending
- * until the ref is reconciled. GitHub's non-force update is not a head CAS.
+ * An uncertain result or a crash keeps it pending until the ref is reconciled.
  * @param {InstallationClient} client
  * @param {RefUpdate} input
  * @param {(intent: PendingRefUpdate) => Promise<void>} recordPending
@@ -146,11 +174,19 @@ async function dispatchDelegatedRef(
         (checkpointed && request.repoFullName !== scope.repoFullName)
       )
         throw new OError('GitHub project link changed', { status: 409 })
-      const verified = await client.verifyRepositoryInstallation({
-        repoId: scope.repoId,
-        repoFullName: scope.repoFullName,
-        defaultBranchName: scope.defaultBranchName,
-      })
+      const verified = await client.verifyRepositoryInstallation(
+        {
+          repoId: scope.repoId,
+          repoFullName: scope.repoFullName,
+          defaultBranchName: scope.defaultBranchName,
+        },
+        { includeNodeId: true }
+      )
+      const nodeId = repositoryNodeId.safeParse(verified.repositoryNodeId)
+      if (!nodeId.success)
+        throw new OError('GitHub repository node ID is unavailable', {
+          status: 502,
+        })
       const route = repositoryRoute(verified.repoFullName)
       const branch = verified.defaultBranchName
       if (
@@ -180,56 +216,93 @@ async function dispatchDelegatedRef(
       }
       await checkHead()
 
-      const url = `https://api.github.com/repos/${route.path}/git/refs/heads/${encodeURIComponent(branch)}`
       recording = true
       await recordPending(
         Object.freeze({ ...request, attemptId, repoId: verified.repoId, ref })
       )
       if (checkpointed) await checkHead()
-      const current = await leases.reauthorize()
-      if (
-        current.revision !== expectedRevision ||
-        !sameInstallation(current, verified)
-      )
-        throw new OError('GitHub project link changed', { status: 409 })
-      const [projectDeadline, ownerDeadline] = await Promise.all([
-        leases.project.assertHeldFor(dispatchBudgetMs),
-        leases.owner.assertHeldFor(dispatchBudgetMs),
-      ])
-      const options = withProviderHttpsAgent('github', url, {
-        method: 'PATCH',
-        redirect: 'error',
-        size: 64 * 1024,
-        signal: AbortSignal.timeout(requestTimeoutMs),
-        headers: {
-          Accept: 'application/vnd.github+json',
-          Authorization: `Bearer ${grant.getAccessToken()}`,
-          'X-GitHub-Api-Version': '2022-11-28',
-          'User-Agent': 'Overleaf-CEP-GitHub-Sync',
-        },
-        json: { sha: intendedHead, force: false },
-      })
-      requireAvailable()
-      if (
-        !(
-          Math.min(projectDeadline, ownerDeadline) - performance.now() >=
-          dispatchBudgetMs
-        ) ||
-        !(grant.expiresAt - Date.now() >= dispatchBudgetMs)
-      ) {
-        throw new OError('GitHub ref update lost its dispatch window', {
-          status: 409,
+      /** @param {RefGraphqlBody} body */
+      async function requestGraphql(body) {
+        const current = await leases.reauthorize()
+        if (
+          current.revision !== expectedRevision ||
+          !sameInstallation(current, verified)
+        )
+          throw new OError('GitHub project link changed', { status: 409 })
+        const [projectDeadline, ownerDeadline] = await Promise.all([
+          leases.project.assertHeldFor(dispatchBudgetMs),
+          leases.owner.assertHeldFor(dispatchBudgetMs),
+        ])
+        const options = withProviderHttpsAgent('github', graphqlUrl, {
+          method: 'POST',
+          redirect: 'error',
+          size: 64 * 1024,
+          signal: AbortSignal.timeout(requestTimeoutMs),
+          headers: {
+            Accept: 'application/vnd.github+json',
+            Authorization: `Bearer ${grant.getAccessToken()}`,
+            'X-GitHub-Api-Version': '2022-11-28',
+            'User-Agent': 'Overleaf-CEP-GitHub-Sync',
+          },
+          json: body,
         })
+        requireAvailable()
+        if (
+          !(
+            Math.min(projectDeadline, ownerDeadline) - performance.now() >=
+            dispatchBudgetMs
+          ) ||
+          !(grant.expiresAt - Date.now() >= dispatchBudgetMs)
+        ) {
+          throw new OError('GitHub ref update lost its dispatch window', {
+            status: 409,
+          })
+        }
+        if (body.operationName === 'UpdateDelegatedRef') dispatched = true
+        return fetchJsonWithResponse(graphqlUrl, options)
       }
 
-      dispatched = true
-      const reply = await fetchJsonWithResponse(url, options)
-      const result = refResponse.safeParse(reply.json)
+      try {
+        await requestGraphql({
+          operationName: 'UpdateDelegatedRef',
+          query: updateRefMutation,
+          variables: {
+            input: {
+              repositoryId: nodeId.data,
+              clientMutationId: attemptId,
+              refUpdates: [
+                {
+                  name: ref,
+                  beforeOid: expectedHead,
+                  afterOid: intendedHead,
+                  force: false,
+                },
+              ],
+            },
+          },
+        })
+      } catch (error) {
+        if (!dispatched) throw error
+        // A transport failure may hide a completed update. Read the ref once.
+      }
+
+      // The mutation returns only its correlation ID, even when successful.
+      // Transport and GraphQL errors can both leave the outcome ambiguous.
+      const reply = await requestGraphql({
+        operationName: 'ReadDelegatedRef',
+        query: readRefQuery,
+        variables: { repositoryId: nodeId.data, ref },
+      })
+      const observed = refResponse.safeParse(reply.json)
       if (
         reply.response.status !== 200 ||
-        !result.success ||
-        result.data.ref !== ref ||
-        result.data.object.sha !== intendedHead
+        !observed.success ||
+        observed.data.data.node.id !== nodeId.data ||
+        repositoryRoute(observed.data.data.node.nameWithOwner)?.path !==
+          route.path ||
+        observed.data.data.node.defaultBranchRef.name !== branch ||
+        observed.data.data.node.ref.name !== branch ||
+        observed.data.data.node.ref.target.oid !== intendedHead
       ) {
         throw new OError('GitHub ref update could not be confirmed', {
           status: 502,

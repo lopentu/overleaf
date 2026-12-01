@@ -27,6 +27,7 @@ const mocks = vi.hoisted(() => ({
   ownerRecovery: vi.fn(),
   verify: vi.fn(),
   reader: vi.fn(),
+  head: vi.fn(),
   provider: vi.fn(),
   targets: vi.fn(),
   snapshot: vi.fn(),
@@ -88,6 +89,7 @@ vi.mock('../../app/src/GitHubProjectDelegation.mjs', () => ({
 vi.mock('../../app/src/GitHubAppSnapshotReader.mjs', async importOriginal => ({
   ...(await importOriginal()),
   createGitHubAppSnapshotReader: mocks.reader,
+  createGitHubAppBranchReader: () => mocks.head,
 }))
 vi.mock('../../app/src/HistoryManager.mjs', () => ({
   default: {
@@ -266,7 +268,12 @@ beforeEach(() => {
     await target.authorizeWrite(30_000)
     liveTargets.set(path, { docId: target.docId, version: target.version + 1 })
   })
-  read.mockResolvedValue({ snapshot, readBlob })
+  read.mockResolvedValue({
+    snapshot,
+    readBlob,
+    readHead: () => mocks.head(scope),
+  })
+  mocks.head.mockResolvedValue(remoteCommit)
   mocks.reader.mockReturnValue(read)
   readBlob.mockResolvedValue(Buffer.from(newBytes))
 })
@@ -278,6 +285,9 @@ it('recovers only a checkpoint sealed by the real pull worker', async () => {
   expect(pendingPull.recovery.snapshotDigest).toMatch(/^[0-9a-f]{64}$/)
   expect(pendingPull.verified.version).toBe(5)
   mocks.settings.githubSync.projectDelegationWritesEnabled = true
+  const { default: DelegatedSync } =
+    await import('../../app/src/GitHubDelegatedSync.mjs')
+  DelegatedSync.configureInstallationClient(app)
   const { default: Controller } =
     await import('../../app/src/GitHubSyncController.mjs')
   const response = { status: vi.fn().mockReturnThis(), json: vi.fn() }
@@ -309,10 +319,13 @@ it('preserves a prepared-only pull when application stopped before complete veri
   await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
   const { pendingPull } = await mocks.state()
   expect(
-    await recoverDelegatedPull({
-      ...recovery,
-      attemptId: pendingPull.attemptId,
-    })
+    await recoverDelegatedPull(
+      {
+        ...recovery,
+        attemptId: pendingPull.attemptId,
+      },
+      mocks.head
+    )
   ).toMatchObject({
     outcome: 'unresolved',
     reason: 'verification-missing',
@@ -337,10 +350,13 @@ it.each(['content', 'document-version', 'history-version'])(
     }
     if (difference === 'history-version') mocks.latest.mockResolvedValue(800)
     expect(
-      await recoverDelegatedPull({
-        ...recovery,
-        attemptId: pendingPull.attemptId,
-      })
+      await recoverDelegatedPull(
+        {
+          ...recovery,
+          attemptId: pendingPull.attemptId,
+        },
+        mocks.head
+      )
     ).toMatchObject({
       outcome: 'unresolved',
     })
@@ -450,7 +466,12 @@ it('dispatches the verified remote-only case through one held scope and the real
     expect.any(Function)
   )
   expect(mocks.authorized).not.toHaveBeenCalled()
-  expect(mocks.provider).toHaveBeenCalledTimes(payloads.size)
+  expect(mocks.provider).toHaveBeenCalledTimes(payloads.size + 2)
+  expect(
+    mocks.provider.mock.calls.filter(
+      ([url]) => url === origin + 'branches/main'
+    )
+  ).toHaveLength(3)
   expect(read).not.toHaveBeenCalled()
   expect(mocks.personalMerge).not.toHaveBeenCalled()
   expect(mocks.claim).toHaveBeenCalledTimes(1)
@@ -550,6 +571,19 @@ it('requires the verified journal to settle before opening another sync', async 
   expect(mocks.claim).not.toHaveBeenCalled()
 })
 
+it('waits for a personal sync holding the same repository and ref', async () => {
+  mocks.outgoing.mockResolvedValue({
+    personal: { projectId: 'f'.repeat(24), attemptId: 'fixture' },
+  })
+  await assert.rejects(
+    runDelegatedCleanSync(app, dispatch),
+    /ref requires settlement/
+  )
+  expect(read).not.toHaveBeenCalled()
+  expect(mocks.flush).not.toHaveBeenCalled()
+  expect(mocks.claim).not.toHaveBeenCalled()
+})
+
 it('refuses to use delegated access for a manual conflict claim', async () => {
   await assert.rejects(
     runDelegatedCleanSync(app, { ...dispatch, claimConflictIsResolved: true }),
@@ -567,6 +601,7 @@ it('returns clean on an exact local and remote checkpoint without journaling or 
       remote: base,
     },
     readBlob,
+    readHead: () => mocks.head(scope),
   })
   expect(await runDelegatedCleanSync(app, dispatch)).toEqual({
     mergeStatus: 'clean',
@@ -620,6 +655,7 @@ it('does not change anything when a later planned update would require a binary 
       remote: [leaf('main.tex', newBytes), leaf('second.tex', newBytes)],
     },
     readBlob,
+    readHead: () => mocks.head(scope),
   })
   mocks.fileType
     .mockResolvedValueOnce({ binary: false, encoding: 'utf-8' })
@@ -640,6 +676,7 @@ it('retains pending after a role revocation between documents and refuses to app
       remote: [leaf('main.tex', newBytes), leaf('second.tex', newBytes)],
     },
     readBlob,
+    readHead: () => mocks.head(scope),
   })
   const actualWrites = vi.fn()
   mocks.apply.mockImplementation(async (_, __, ___, ____, _____, target) => {
@@ -659,6 +696,7 @@ it('fails before staging on unsupported repository changes or an unresolved outg
   read.mockResolvedValueOnce({
     snapshot: { ...snapshot, remote: [remote[0]] },
     readBlob,
+    readHead: () => mocks.head(scope),
   })
   await assert.rejects(
     applyDelegatedPull(authority, read),
@@ -773,3 +811,88 @@ it('finalizes only the matching pull and original binding in the atomic checkpoi
     JSON.stringify(saved.verified)
   )
 })
+
+it.each(['moved', 'removed'])(
+  'refuses a %s branch before any delegated local write or pending claim',
+  async problem => {
+    if (problem === 'removed')
+      mocks.head.mockRejectedValueOnce(new Error('synthetic missing ref'))
+    else mocks.head.mockResolvedValueOnce('0'.repeat(40))
+    await assert.rejects(
+      applyDelegatedPull(authority, read),
+      /branch could not be verified/
+    )
+    expect(mocks.claim).not.toHaveBeenCalled()
+    expect(mocks.apply).not.toHaveBeenCalled()
+    expect(mocks.finish).not.toHaveBeenCalled()
+  }
+)
+
+it('keeps the locally verified pull pending if the branch moves before the clean checkpoint', async () => {
+  mocks.head
+    .mockResolvedValueOnce(remoteCommit)
+    .mockResolvedValueOnce('0'.repeat(40))
+  await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+  expect(mocks.apply).toHaveBeenCalledOnce()
+  expect(mocks.verify).toHaveBeenCalledOnce()
+  expect(mocks.finish).not.toHaveBeenCalled()
+  expect((await mocks.state()).pendingPull.recovery.installationId).toBe(
+    scope.installationId
+  )
+})
+
+it.each(['old', 'removed', 'matching'])(
+  'rechecks the approved %s ref in owner recovery of a sealed pull',
+  async result => {
+    mocks.finish.mockResolvedValueOnce(false)
+    await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+    const { pendingPull } = await mocks.state()
+    mocks.head.mockClear()
+    if (result === 'old')
+      mocks.head.mockResolvedValueOnce(baseline.lastSyncCommit)
+    if (result === 'removed')
+      mocks.head.mockRejectedValueOnce(new Error('synthetic missing ref'))
+    const recovered = await recoverDelegatedPull(
+      { ...recovery, attemptId: pendingPull.attemptId },
+      mocks.head
+    )
+    expect(mocks.head).toHaveBeenCalledExactlyOnceWith(scope)
+    expect(recovered).toMatchObject({
+      outcome: result === 'matching' ? 'settled' : 'unresolved',
+    })
+    expect(mocks.finish).toHaveBeenCalledTimes(result === 'matching' ? 2 : 1)
+    expect(mocks.apply).toHaveBeenCalledOnce()
+  }
+)
+
+it.each(['missing', 'unchanged', 'different'])(
+  'requires an approved installation for a legacy sealed pull with %s grant evidence',
+  async binding => {
+    mocks.finish.mockResolvedValueOnce(false)
+    await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+    const { pendingPull } = await mocks.state()
+    delete pendingPull.recovery.installationId
+    const link = { ...baseline, pendingPull }
+    mocks.state.mockResolvedValue(
+      binding === 'missing'
+        ? link
+        : {
+            ...link,
+            delegation: {
+              ...scope,
+              repoId: binding === 'different' ? scope.repoId + 1 : scope.repoId,
+            },
+          }
+    )
+    mocks.head.mockClear()
+    const result = await recoverDelegatedPull(
+      { ...recovery, attemptId: pendingPull.attemptId },
+      mocks.head
+    )
+    expect(result.outcome).toBe(
+      binding === 'unchanged' ? 'settled' : 'unresolved'
+    )
+    expect(mocks.head).toHaveBeenCalledTimes(binding === 'unchanged' ? 1 : 0)
+    expect(mocks.apply).toHaveBeenCalledOnce()
+  }
+)

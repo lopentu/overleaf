@@ -17,6 +17,7 @@ import {
   validateFileName,
 } from './GitMerge.mjs'
 import {
+  branchObservationTimeoutMs,
   maxSnapshotBlobBytes,
   pullSnapshotSchema,
   snapshotGitHash,
@@ -49,7 +50,7 @@ const inputSchema = z.strictObject({
 /** @typedef {import('./GitHubProjectDelegation.mjs').MutationAuthority} MutationAuthority */
 /** @typedef {import('./SyncStateManager.mjs').PendingPull} PendingPull */
 /** @typedef {import('./GitHubAppSnapshotReader.mjs').ReadSnapshotBlob} ReadSnapshotBlob */
-/** @typedef {(scope: Scope, baseCommit: string) => Promise<{snapshot: unknown, readBlob: ReadSnapshotBlob}>} ReadVerifiedSnapshot */
+/** @typedef {(scope: Scope, baseCommit: string) => Promise<{snapshot: unknown, readBlob: ReadSnapshotBlob, readHead: () => Promise<string>}>} ReadVerifiedSnapshot */
 /** @typedef {Awaited<ReturnType<typeof SyncStateManager.getProjectState>>} Link */
 /** @typedef {{lastSyncCommit: string, lastSyncVersion: number}} PullCheckpoint */
 /** @typedef {z.infer<typeof inputSchema>} PullRequest */
@@ -66,6 +67,13 @@ function unsupported() {
     'Delegated GitHub pull requires a clean fast-forward of existing editable documents',
     { status: 409 }
   )
+}
+
+function branchChanged() {
+  return new OError('The approved GitHub branch could not be verified', {
+    status: 409,
+    githubDelegationProblem: 'checkpoint-changed',
+  })
 }
 
 /** @param {Scope} a @param {Scope} b */
@@ -298,6 +306,22 @@ async function applyBoundPull(
             throw unsupported()
         }
 
+        /** @param {number} nextTimeoutMs */
+        async function requireCurrentBranch(nextTimeoutMs) {
+          await authorize(branchObservationTimeoutMs)
+          let current
+          try {
+            current = await read.readHead()
+          } catch {
+            throw branchChanged()
+          }
+          if (current !== remoteCommit) throw branchChanged()
+          const freshUntil = performance.now() + 10_000
+          await authorize(nextTimeoutMs)
+          if (!(performance.now() < freshUntil)) throw branchChanged()
+          return freshUntil
+        }
+
         const targets = await captureImportTargets(
           projectId,
           staged.map(({ path }) => path)
@@ -321,12 +345,13 @@ async function applyBoundPull(
           repoId: scope.repoId,
           repoFullName: scope.repoFullName,
           defaultBranchName: scope.defaultBranchName,
+          installationId: scope.installationId,
           baseCommit: lastSyncCommit,
           baseVersion: lastSyncVersion,
           snapshotDigest,
           documents,
         }
-        await authorize(10_000)
+        const startProofDeadline = await requireCurrentBranch(10_000)
         pendingMayExist = true
         if (
           !(await SyncStateManager.claimDelegatedPull(
@@ -347,7 +372,17 @@ async function applyBoundPull(
             '/' + path,
             fsPath,
             'github',
-            { ...target, authorizeWrite: authorize }
+            {
+              ...target,
+              authorizeWrite: async (/** @type {number} */ timeoutMs) => {
+                await authorize(timeoutMs)
+                if (
+                  path === staged[0]?.path &&
+                  !(performance.now() < startProofDeadline)
+                )
+                  throw branchChanged()
+              },
+            }
           )
         }
 
@@ -383,7 +418,7 @@ async function applyBoundPull(
         )
           throw new GitHubPullPendingError()
         pull.verified = verified
-        await authorize(10_000)
+        await requireCurrentBranch(10_000)
         if (
           !(await SyncStateManager.finishDelegatedPull(
             projectId,

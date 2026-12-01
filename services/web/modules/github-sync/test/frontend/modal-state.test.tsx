@@ -680,4 +680,58 @@ describe('GitHub project sync access', function () {
       })
     ).to.have.property('checked', false)
   })
+
+  it('previews pending mixed recovery read-only and requires an owner action to settle', async function () {
+    const recovery = `${projectUrl}/delegation/recovery`
+    const attempt = {
+      direction: 'mixed',
+      attemptId: '3aec54b7-9acb-4d4d-a692-d2f133742792',
+      expectedRevision: grantRevision,
+    }
+    let provable = false
+    fetchMock.get(`${projectUrl}/state`, {
+      ...projectSyncState,
+      capability: {
+        personal: 'ready',
+        delegated: null,
+        manage: { revision: grantRevision, editorIds: [], mixedRecovery: true },
+      },
+    })
+    fetchMock.get(`${projectUrl}/merge/overview`, emptyPreview)
+    fetchMock.get(
+      recovery,
+      { attempts: [attempt], personalSyncInFlight: false },
+      { name: 'recovery-preview' }
+    )
+    fetchMock.post(recovery, () => (provable ? { outcome: 'settled' } : 409), {
+      name: 'recovery-settle',
+    })
+    renderGitSyncModal()
+    expect(fetchMock.callHistory.called('recovery-preview')).to.equal(false)
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Manage editor access' })
+    )
+    const button = async () =>
+      screen.findByRole('button', {
+        name: t('github_sync_delegated_mixed_recovery_check'),
+      })
+    await button()
+    expect(fetchMock.callHistory.calls('recovery-preview')).to.have.length(1)
+    expect(fetchMock.callHistory.called('recovery-settle')).to.equal(false)
+    fireEvent.click(await button())
+    await screen.findByText(t('github_sync_delegated_mixed_recovery_pending'))
+    expect(
+      fetchMock.callHistory.lastCall('recovery-settle')?.options?.body
+    ).to.equal(JSON.stringify(attempt))
+    provable = true
+    fireEvent.click(await button())
+    await screen.findByText(t('github_sync_delegated_mixed_recovery_settled'))
+    expect(
+      screen.queryByRole('button', {
+        name: t('github_sync_delegated_mixed_recovery_check'),
+      })
+    ).to.equal(null)
+    expect(fetchMock.callHistory.calls('recovery-settle')).to.have.length(2)
+    expect(fetchMock.callHistory.called(`${projectUrl}/merge`)).to.equal(false)
+  })
 })

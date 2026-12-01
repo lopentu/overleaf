@@ -10,7 +10,9 @@ import { withProviderHttpsAgent } from '../../../../app/src/Features/Integration
 import { GitHubSyncProjectStates } from '../models/githubSyncProjectStates.mjs'
 import { repositoryRoute } from './GitHubAppInstallationClient.mjs'
 import GitHubProjectDelegation from './GitHubProjectDelegation.mjs'
+import { outgoingRefAuthority } from './GitHubOutgoingRefAuthority.mjs'
 import SyncStateManager from './SyncStateManager.mjs'
+import TokenManager from './TokenManager.mjs'
 
 const objectId = z.string().regex(/^[0-9a-f]{24}$/)
 const sha = z.string().regex(/^[0-9a-f]{40}$/)
@@ -33,6 +35,7 @@ const outgoingIntent = requestSchema.extend({
   intendedHead: sha,
   expectedVersion: version,
   intendedVersion: version,
+  recoveryAuthority: outgoingRefAuthority.optional(),
 })
 const githubRef = z.object({
   ref: z.string(),
@@ -45,6 +48,7 @@ const settlementBudgetMs = 5_000
 /** @typedef {z.infer<typeof requestSchema>} RecoveryRequest */
 /** @typedef {z.infer<typeof ownerRequestSchema>} OwnerSettlementRequest */
 /** @typedef {z.infer<typeof outgoingIntent>} Intent */
+/** @typedef {NonNullable<Awaited<ReturnType<typeof SyncStateManager.getProjectState>>>} Link */
 /** @typedef {import('./GitHubDelegatedRefUpdate.mjs').InstallationClient} InstallationClient */
 /** @typedef {import('./GitHubAppInstallationClient.mjs').VerifiedRepositoryInstallation} Installation */
 /** @typedef {import('./GitHubProjectDelegation.mjs').AuthorizedInstallation} AuthorizedInstallation */
@@ -74,30 +78,71 @@ function matchesInstallation(current, expected) {
   )
 }
 
+/** @param {number} repoId @param {string} ref */
+async function readPendingRef(repoId, ref) {
+  const record = await SyncStateManager.getRefUpdateLedger(repoId, ref)
+  const parsed = outgoingIntent.safeParse(record?.pending)
+  if (
+    !parsed.success ||
+    parsed.data.repoId !== repoId ||
+    parsed.data.ref !== ref ||
+    parsed.data.expectedHead === parsed.data.intendedHead ||
+    parsed.data.expectedVersion >= parsed.data.intendedVersion
+  )
+    return null
+  return parsed.data
+}
+
 /**
- * @param {RecoveryRequest | OwnerSettlementRequest} input
+ * @param {RecoveryRequest} input
  * @param {AuthorizedInstallation} scope
  */
 async function readExactIntent(input, scope) {
-  const ref = `refs/heads/${scope.defaultBranchName}`
-  const record = await SyncStateManager.getRefUpdateLedger(scope.repoId, ref)
-  const parsed = outgoingIntent.safeParse(record?.pending)
-  if (!parsed.success) throw pendingChanged()
-  const attempt = parsed.data
+  const attempt = await readPendingRef(
+    scope.repoId,
+    `refs/heads/${scope.defaultBranchName}`
+  )
   if (
+    !attempt ||
     attempt.projectId !== input.projectId ||
-    ('editorId' in input && attempt.editorId !== input.editorId) ||
+    attempt.editorId !== input.editorId ||
     attempt.linkId !== input.linkId ||
     attempt.attemptId !== input.attemptId ||
     attempt.expectedRevision !== input.expectedRevision ||
     attempt.expectedRevision !== scope.revision ||
-    attempt.repoId !== scope.repoId ||
-    attempt.repoFullName !== scope.repoFullName ||
-    attempt.ref !== ref ||
-    attempt.expectedHead === attempt.intendedHead ||
-    attempt.expectedVersion >= attempt.intendedVersion
+    attempt.repoFullName !== scope.repoFullName
   )
     throw pendingChanged()
+  return attempt
+}
+
+/** @param {OwnerSettlementRequest} input @param {Link} link @param {Intent} intent */
+function matchesOwnerLink(input, link, intent) {
+  return (
+    link._id.toString() === input.linkId &&
+    link.delegationRevision === input.expectedRevision &&
+    link.repoId === intent.repoId &&
+    link.repoFullName === intent.repoFullName &&
+    `refs/heads/${link.defaultBranchName}` === intent.ref
+  )
+}
+
+/** @param {OwnerSettlementRequest} input @param {Link} link */
+async function readOwnerIntent(input, link) {
+  if (!link.repoId || !link.defaultBranchName) return null
+  const attempt = await readPendingRef(
+    link.repoId,
+    `refs/heads/${link.defaultBranchName}`
+  )
+  if (
+    !attempt ||
+    attempt.attemptId !== input.attemptId ||
+    attempt.projectId !== input.projectId ||
+    attempt.linkId !== input.linkId ||
+    attempt.recoveryAuthority?.ownerId !== input.ownerId ||
+    !matchesOwnerLink(input, link, attempt)
+  )
+    return null
   return attempt
 }
 
@@ -202,7 +247,7 @@ async function readLocalCheckpoint(intent, scope) {
       repoId: intent.repoId,
       repoFullName: intent.repoFullName,
       defaultBranchName: scope.defaultBranchName,
-      delegationRevision: intent.expectedRevision,
+      delegationRevision: scope.revision,
     },
     {
       mergeStatus: 1,
@@ -210,6 +255,7 @@ async function readLocalCheckpoint(intent, scope) {
       unmergedBranchHead: 1,
       conflictVersion: 1,
       pendingPull: 1,
+      personalMergeId: 1,
       lastSyncCommit: 1,
       lastSyncVersion: 1,
     },
@@ -224,7 +270,8 @@ async function readLocalCheckpoint(intent, scope) {
     link.unmergedBranchName != null ||
     link.unmergedBranchHead != null ||
     link.conflictVersion != null ||
-    'pendingPull' in link
+    'pendingPull' in link ||
+    'personalMergeId' in link
   )
     return 'other'
   if (
@@ -288,20 +335,53 @@ export async function settlePendingOutgoingRefAsOwner(client, input) {
   requireAvailable()
   const parsed = ownerRequestSchema.safeParse(input)
   if (!parsed.success) throw pendingChanged()
-  const { attemptId, ...authority } = parsed.data
-  return GitHubProjectDelegation.runAuthorizedOwnerSettlement(
-    authority,
-    async (scope, leases) => {
-      const initial = await readExactIntent(parsed.data, scope)
+  const request = parsed.data
+  const { projectId, ownerId, expectedRevision } = request
+  return GitHubProjectDelegation.runAuthorizedOwnerRecovery(
+    { projectId, ownerId, expectedRevision },
+    async (link, leases) => {
+      const initial = await readOwnerIntent(request, link)
+      const original = initial?.recoveryAuthority
+      if (
+        !initial ||
+        !original ||
+        original.ownershipRevision !== leases.ownershipRevision ||
+        !link.defaultBranchName
+      )
+        return false
+      const scope = {
+        repoId: initial.repoId,
+        repoFullName: initial.repoFullName,
+        defaultBranchName: link.defaultBranchName,
+        installationId: original.installationId,
+        revision: expectedRevision,
+      }
+      const reauthorize = async () => {
+        const latest = await leases.reauthorize()
+        if (
+          !matchesOwnerLink(request, latest, initial) ||
+          (await TokenManager.getConnectionGeneration(ownerId)) !==
+            original.connectionGeneration
+        )
+          throw pendingChanged()
+        return scope
+      }
+      const scopedLeases = { ...leases, reauthorize }
+      await reauthorize()
       if ((await readLocalCheckpoint(initial, scope)) !== 'intended')
         return false
-      const head = await observeRemoteHead(client, scope, leases, initial.ref)
+      const head = await observeRemoteHead(
+        client,
+        scope,
+        scopedLeases,
+        initial.ref
+      )
       if (head !== initial.intendedHead) return false
       const observedAt = performance.now()
-      const latest = await readExactIntent({ ...authority, attemptId }, scope)
+      const latest = await readOwnerIntent(request, link)
       if (!isDeepStrictEqual(initial, latest)) throw pendingChanged()
       const authorizeCommit = async () => {
-        await checkReadAuthority(scope, leases, settlementBudgetMs)
+        await checkReadAuthority(scope, scopedLeases, settlementBudgetMs)
         if (!(performance.now() - observedAt < requestTimeoutMs))
           throw pendingChanged()
       }
@@ -309,7 +389,7 @@ export async function settlePendingOutgoingRefAsOwner(client, input) {
       try {
         return await SyncStateManager.settleConfirmedOutgoingRef(
           initial,
-          leases.binding.ownerId,
+          { ownerId, linkRevision: expectedRevision },
           authorizeCommit
         )
       } catch {

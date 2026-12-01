@@ -9,6 +9,8 @@ import {
 import SyncStateManager from './SyncStateManager.mjs'
 
 /** @typedef {import('./GitHubDelegatedRefUpdate.mjs').PendingRefUpdate} PendingRefUpdate */
+/** @typedef {import('./GitHubOutgoingRefAuthority.mjs').OutgoingRefAuthority} OutgoingRefAuthority */
+/** @typedef {PendingRefUpdate & {recoveryAuthority?: OutgoingRefAuthority}} JournaledRefUpdate */
 /** @typedef {(recordPending: (intent: PendingRefUpdate) => Promise<void>) => ReturnType<typeof updateDelegatedRef>} RefDispatcher */
 
 /**
@@ -30,12 +32,14 @@ export async function updateDelegatedRefWithLedger(client, request) {
  * @param {Parameters<typeof updateDelegatedRefUnderLease>[1]} scope
  * @param {Parameters<typeof updateDelegatedRefUnderLease>[2]} leases
  * @param {Parameters<typeof updateDelegatedRefUnderLease>[3]} request
+ * @param {OutgoingRefAuthority} recoveryAuthority
  */
 export async function updateDelegatedRefWithCheckpoint(
   client,
   scope,
   leases,
-  request
+  request,
+  recoveryAuthority
 ) {
   return withRefLedger(
     record =>
@@ -70,16 +74,18 @@ export async function updateDelegatedRefWithCheckpoint(
           status: 409,
           githubDelegationProblem: 'ref-pending',
         })
-    }
+    },
+    recoveryAuthority
   )
 }
 
 /**
  * @param {RefDispatcher} dispatch
- * @param {(intent: PendingRefUpdate) => Promise<void>} [settleConfirmed]
+ * @param {(intent: JournaledRefUpdate) => Promise<void>} [settleConfirmed]
+ * @param {OutgoingRefAuthority} [recoveryAuthority]
  */
-async function withRefLedger(dispatch, settleConfirmed) {
-  /** @type {{intent?: PendingRefUpdate}} */
+async function withRefLedger(dispatch, settleConfirmed, recoveryAuthority) {
+  /** @type {{intent?: JournaledRefUpdate}} */
   const claim = {}
   let attemptedClaim = false
   const result = await dispatch(async intent => {
@@ -88,8 +94,11 @@ async function withRefLedger(dispatch, settleConfirmed) {
         status: 409,
       })
     attemptedClaim = true
-    await SyncStateManager.claimRefUpdate(intent)
-    claim.intent = intent
+    const journaled = recoveryAuthority
+      ? { ...intent, recoveryAuthority }
+      : intent
+    await SyncStateManager.claimRefUpdate(journaled)
+    claim.intent = journaled
   })
 
   const { intent } = claim

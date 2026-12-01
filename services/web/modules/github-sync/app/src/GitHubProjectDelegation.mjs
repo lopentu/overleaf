@@ -1,5 +1,6 @@
 // @ts-check
 import { randomUUID } from 'node:crypto'
+import { performance } from 'node:perf_hooks'
 import OError from '@overleaf/o-error'
 import Settings from '@overleaf/settings'
 import { z } from 'zod'
@@ -83,6 +84,30 @@ function permissionDenied() {
   })
 }
 
+/** @param {string} ownerId */
+async function getOwnerToken(ownerId) {
+  try {
+    return await TokenManager.getUserToken(ownerId)
+  } catch {
+    throw permissionDenied()
+  }
+}
+
+/** @param {string} token @param {z.infer<typeof verifiedInstallation>} repository */
+async function requirePersonalRepositoryWrite(
+  token,
+  { repoId, repoFullName, defaultBranchName }
+) {
+  const writable = await api
+    .hasRepositoryWritePermission(token, {
+      repoId,
+      repoFullName,
+      defaultBranchName,
+    })
+    .catch(() => false)
+  if (!writable) throw permissionDenied()
+}
+
 function changed() {
   return new OError('GitHub project delegation changed', { status: 409 })
 }
@@ -115,7 +140,7 @@ function isNamedEditor(access, userId) {
   )
 }
 
-/** @param {Link} link @param {z.infer<typeof verifiedInstallation>} binding */
+/** @param {Pick<Link, 'repoId' | 'repoFullName' | 'defaultBranchName'>} link @param {z.infer<typeof verifiedInstallation>} binding */
 function sameRepository(link, binding) {
   return (
     link.repoId === binding.repoId &&
@@ -199,8 +224,8 @@ async function enable(request) {
     editorIds,
     installation,
   } = parsed.data
-  return syncLock.promises.runWithLock('gitSync', projectId, () =>
-    TokenManager.withCredentialLock(ownerId, async () => {
+  return syncLock.promises.runWithLock('gitSync', projectId, async () => {
+    const currentAuthority = async () => {
       const { access, link, ownershipRevision, namedEditorGenerations } =
         await currentOwnerLink(parsed.data)
       if (
@@ -231,6 +256,25 @@ async function enable(request) {
         await TokenManager.getConnectionGeneration(ownerId)
       if (connectionGeneration !== expectedAuthority.connectionGeneration)
         throw changed()
+      return {
+        link,
+        connectionGeneration,
+        ownershipRevision,
+        namedEditorGenerations,
+      }
+    }
+    await currentAuthority()
+    // Token renewal acquires the credential lock internally.
+    const token = await getOwnerToken(ownerId)
+    return TokenManager.withCredentialLock(ownerId, async () => {
+      await currentAuthority()
+      await requirePersonalRepositoryWrite(token, installation)
+      const {
+        link,
+        connectionGeneration,
+        ownershipRevision,
+        namedEditorGenerations,
+      } = await currentAuthority()
       const grant = {
         ...installation,
         ownerId,
@@ -258,7 +302,7 @@ async function enable(request) {
         throw changed()
       return revision
     })
-  )
+  })
 }
 
 /** @param {Link} link @param {z.infer<typeof legacyBindingRequest>} request */
@@ -463,25 +507,44 @@ async function runAuthorizedMutation(request, operation) {
       requireNoPersonalMerge(initial.link)
       if (initial.link._id.toString() !== action.linkId)
         throw permissionDenied()
-      return TokenManager.withCredentialLease(
-        initial.grant.ownerId,
-        async owner => {
-          const reauthorize = async () => {
-            const { link, grant } = await readDispatchGrant(action)
-            requireNoPersonalMerge(link)
-            if (
-              link._id.toString() !== action.linkId ||
-              grant.ownerId !== initial.grant.ownerId
-            )
-              throw permissionDenied()
-            return authorizeEditor(action, grant)
-          }
-          return operation(
-            await reauthorize(),
-            Object.freeze({ project, owner, reauthorize, binding: action })
-          )
-        }
-      )
+      const { ownerId, connectionGeneration } = initial.grant
+      const reauthorize = async () => {
+        const { link, grant } = await readDispatchGrant(action)
+        requireNoPersonalMerge(link)
+        if (
+          link._id.toString() !== action.linkId ||
+          grant.ownerId !== ownerId ||
+          grant.connectionGeneration !== connectionGeneration
+        )
+          throw permissionDenied()
+        return authorizeEditor(action, grant)
+      }
+      await reauthorize()
+      // Token renewal acquires the credential lock internally.
+      const token = await getOwnerToken(ownerId)
+      return TokenManager.withCredentialLease(ownerId, async owner => {
+        const scope = await reauthorize()
+        // Repository metadata has a 10-second provider timeout.
+        const budget = 10_250
+        const deadlines = await Promise.all([
+          project.assertHeldFor(budget),
+          owner.assertHeldFor(budget),
+        ])
+        const deadline = Math.min(...deadlines)
+        if (!(deadline - performance.now() >= budget)) throw permissionDenied()
+        await requirePersonalRepositoryWrite(token, scope)
+        const current = await reauthorize()
+        if (
+          !(deadline > performance.now()) ||
+          !sameRepository(current, scope) ||
+          current.installationId !== scope.installationId
+        )
+          throw permissionDenied()
+        return operation(
+          current,
+          Object.freeze({ project, owner, reauthorize, binding: action })
+        )
+      })
     }
   )
 }
@@ -547,7 +610,7 @@ async function runAuthorizedOwnerSettlement(request, operation) {
  * ordering applies while delegation is enabled.
  * @template T
  * @param {unknown} input
- * @param {(link: Link, authority: {project: OwnedLease, owner: OwnedLease, reauthorize: () => Promise<Link>}) => Promise<T>} operation
+ * @param {(link: Link, authority: {project: OwnedLease, owner: OwnedLease, ownershipRevision: string | null, reauthorize: () => Promise<Link>}) => Promise<T>} operation
  * @returns {Promise<T>}
  */
 async function runAuthorizedOwnerRecovery(input, operation) {
@@ -574,7 +637,12 @@ async function runAuthorizedOwnerRecovery(input, operation) {
             throw changed()
           return current.link
         }
-        return operation(await reauthorize(), { project, owner, reauthorize })
+        return operation(await reauthorize(), {
+          project,
+          owner,
+          ownershipRevision: before.ownershipRevision,
+          reauthorize,
+        })
       })
     }
   )

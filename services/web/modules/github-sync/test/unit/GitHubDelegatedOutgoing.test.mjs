@@ -85,15 +85,23 @@ const verified = {
   repoFullName: 'test/synthetic',
   defaultBranchName: 'release/main',
   installationId: 744,
+  repositoryNodeId: 'R_kgDOSyntheticOnly',
 }
 const ref = 'refs/heads/release/main'
 const scope = { ...verified, revision }
+const recoveryAuthority = {
+  ownerId: 'd'.repeat(24),
+  ownershipRevision: null,
+  connectionGeneration: '41d95b24-f0b5-495f-9d78-6ebc09b6a78b',
+  installationId: verified.installationId,
+}
 const baseline = {
   _id: linkId,
   repoId: verified.repoId,
   repoFullName: verified.repoFullName,
   defaultBranchName: verified.defaultBranchName,
   delegationRevision: revision,
+  delegation: recoveryAuthority,
   mergeStatus: 'clean',
   lastSyncCommit: oldCommit,
   lastSyncVersion: 17,
@@ -124,6 +132,7 @@ const binding = {
   intendedHead: newCommit,
   expectedVersion: 17,
   intendedVersion: 19,
+  recoveryAuthority,
 }
 
 /** @param {number} status @param {unknown} json */
@@ -131,7 +140,7 @@ function response(status, json) {
   return { response: { status }, json }
 }
 
-function queueOutgoingResponses() {
+function queueOutgoingObjects() {
   mock.http
     .mockResolvedValueOnce(
       response(200, { sha: oldCommit, tree: { sha: baseTree } })
@@ -145,7 +154,36 @@ function queueOutgoingResponses() {
         parents: [{ sha: oldCommit }],
       })
     )
-    .mockResolvedValueOnce(response(200, { ref, object: { sha: newCommit } }))
+}
+
+/** @param {string} oid */
+function observedRef(oid) {
+  const branch = { name: verified.defaultBranchName, prefix: 'refs/heads/' }
+  return response(200, {
+    data: {
+      node: {
+        id: verified.repositoryNodeId,
+        nameWithOwner: verified.repoFullName,
+        defaultBranchRef: branch,
+        ref: { ...branch, target: { oid } },
+      },
+    },
+  })
+}
+
+function queueOutgoingResponses() {
+  queueOutgoingObjects()
+  mock.http
+    .mockImplementationOnce((_, options) =>
+      response(200, {
+        data: {
+          updateRefs: {
+            clientMutationId: options.json.variables.input.clientMutationId,
+          },
+        },
+      })
+    )
+    .mockResolvedValueOnce(observedRef(newCommit))
 }
 
 beforeEach(() => {
@@ -229,8 +267,11 @@ it('captures the local history version on the server and dispatches it through t
     mock.http.mock.calls.slice(0, 3).map(([, options]) => options.method)
   ).toEqual(['GET', 'GET', 'GET'])
   expect(mock.http.mock.calls.at(-1)?.[1]).toMatchObject({
-    method: 'PATCH',
-    json: { force: false, sha: newCommit },
+    method: 'POST',
+    json: {
+      operationName: 'ReadDelegatedRef',
+      variables: { repositoryId: verified.repositoryNodeId, ref },
+    },
   })
 })
 
@@ -251,15 +292,30 @@ it('uses one held scope for immutable writes and the ledger-backed ref, then con
   expect(mock.claim.mock.invocationCallOrder[0]).toBeLessThan(
     mock.http.mock.invocationCallOrder[4]
   )
-  expect(mock.http.mock.invocationCallOrder[4]).toBeLessThan(
+  expect(mock.http.mock.invocationCallOrder[5]).toBeLessThan(
     mock.checkpoint.mock.invocationCallOrder[0]
   )
   expect(mock.checkpoint.mock.invocationCallOrder[0]).toBeLessThan(
     mock.finish.mock.invocationCallOrder[0]
   )
   expect(mock.http.mock.calls[4][1]).toMatchObject({
-    method: 'PATCH',
-    json: { force: false, sha: newCommit },
+    method: 'POST',
+    json: {
+      operationName: 'UpdateDelegatedRef',
+      variables: {
+        input: {
+          repositoryId: verified.repositoryNodeId,
+          refUpdates: [
+            {
+              name: ref,
+              beforeOid: oldCommit,
+              afterOid: newCommit,
+              force: false,
+            },
+          ],
+        },
+      },
+    },
   })
 })
 
@@ -344,21 +400,11 @@ it('does not dispatch a ref or release an ambiguous pending-claim acknowledgemen
 })
 
 it('retains the exact intent after an ambiguous ref response', async () => {
+  mock.http.mockReset()
+  queueOutgoingObjects()
   mock.http
-    .mockReset()
-    .mockResolvedValueOnce(
-      response(200, { sha: oldCommit, tree: { sha: baseTree } })
-    )
-    .mockResolvedValueOnce(response(201, { sha: blobSha }))
-    .mockResolvedValueOnce(response(201, { sha: newTree }))
-    .mockResolvedValueOnce(
-      response(201, {
-        sha: newCommit,
-        tree: { sha: newTree },
-        parents: [{ sha: oldCommit }],
-      })
-    )
     .mockRejectedValueOnce(new Error('synthetic uncertain ref acknowledgement'))
+    .mockResolvedValueOnce(observedRef(oldCommit))
   await assert.rejects(
     runDelegatedCleanOutgoing(app, request),
     /requires settlement/
@@ -367,7 +413,7 @@ it('retains the exact intent after an ambiguous ref response', async () => {
     ...binding,
     attemptId: expect.any(String),
   })
-  expect(mock.http).toHaveBeenCalledTimes(5)
+  expect(mock.http).toHaveBeenCalledTimes(6)
   expect(mock.checkpoint).not.toHaveBeenCalled()
   expect(mock.finish).not.toHaveBeenCalled()
 })
@@ -378,7 +424,7 @@ it('retains the exact intent after a confirmed remote ref and a failed local che
     runDelegatedCleanOutgoing(app, request),
     /requires local settlement/
   )
-  expect(mock.http).toHaveBeenCalledTimes(5)
+  expect(mock.http).toHaveBeenCalledTimes(6)
   expect(mock.checkpoint).toHaveBeenCalledExactlyOnceWith(
     mock.claim.mock.calls[0][0]
   )
@@ -405,7 +451,7 @@ it('keeps the exact pending intent if authority expires after ref confirmation',
     runDelegatedCleanOutgoing(app, request),
     /requires local settlement/
   )
-  expect(mock.http).toHaveBeenCalledTimes(5)
+  expect(mock.http).toHaveBeenCalledTimes(6)
   expect(mock.claim).toHaveBeenCalledOnce()
   expect(mock.checkpoint).not.toHaveBeenCalled()
   expect(mock.finish).not.toHaveBeenCalled()

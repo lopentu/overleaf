@@ -3,7 +3,10 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { beforeEach, expect, it, vi } from 'vitest'
 
-import { createGitHubAppSnapshotReader } from '../../app/src/GitHubAppSnapshotReader.mjs'
+import {
+  createGitHubAppBranchReader,
+  createGitHubAppSnapshotReader,
+} from '../../app/src/GitHubAppSnapshotReader.mjs'
 
 const mocks = vi.hoisted(() => ({
   fetch: vi.fn(),
@@ -249,4 +252,46 @@ it('loads the same pinned tree once when the remote head is already current', as
   expect(snapshot.remoteCommit).toBe(baseCommit)
   expect(snapshot.remote).toEqual(snapshot.base)
   expect(mocks.fetch).toHaveBeenCalledTimes(3)
+})
+
+it('re-observes the exact already-approved branch with a fresh scoped provider read', async () => {
+  const { readHead } = await configureReader()(scope, baseCommit)
+  mocks.fetch.mockClear()
+  mocks.verify.mockClear()
+  mocks.mint.mockClear()
+  const newHead = '9'.repeat(40)
+  mocks.fetch.mockResolvedValueOnce(
+    reply({ name: 'release/main', commit: { sha: newHead } })
+  )
+  expect(await readHead()).toBe(newHead)
+  expect(mocks.verify).toHaveBeenCalledExactlyOnceWith(repositoryLink)
+  expect(mocks.mint).toHaveBeenCalledExactlyOnceWith({
+    repositoryId: repositoryLink.repoId,
+    installationId: installation.installationId,
+    contents: 'read',
+  })
+  expect(mocks.fetch).toHaveBeenCalledExactlyOnceWith(
+    origin + 'branches/release%2Fmain',
+    expect.objectContaining({
+      method: 'GET',
+      redirect: 'error',
+      signal: expect.any(AbortSignal),
+    })
+  )
+})
+
+it('rejects a missing branch or changed approved installation during direct observation', async () => {
+  const observe = createGitHubAppBranchReader({
+    verifyRepositoryInstallation: mocks.verify,
+    mintToken: mocks.mint,
+  })
+  mocks.fetch.mockResolvedValueOnce(reply({}, 404))
+  await assert.rejects(observe(scope), /snapshot request failed/)
+  mocks.fetch.mockClear()
+  mocks.verify.mockResolvedValueOnce({
+    ...installation,
+    installationId: installation.installationId + 1,
+  })
+  await assert.rejects(observe(scope), /installation changed/)
+  expect(mocks.fetch).not.toHaveBeenCalled()
 })

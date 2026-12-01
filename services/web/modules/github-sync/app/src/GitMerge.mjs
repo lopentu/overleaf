@@ -80,9 +80,32 @@ async function doPersonalMerge(
   if (!link) throw new GitNotLinkedError(projectId)
   requireNoPendingPull(link)
   requireNoPersonalMerge(link)
+  const { repoFullName, defaultBranchName } = link
+  const repoId =
+    link.repoId ??
+    (await api.getRepositoryImportId(
+      await TokenManager.getUserToken(userId),
+      repoFullName,
+      defaultBranchName
+    ))
+  if (repoId == null)
+    throw new OError('GitHub repository identity could not be verified', {
+      status: 409,
+    })
+  const binding = {
+    repoId,
+    repoFullName,
+    defaultBranchName,
+    ...(link.repoId === undefined ? {} : { storedRepoId: link.repoId }),
+  }
   const attemptId = randomUUID()
   if (
-    !(await SyncStateManager.claimPersonalMerge(projectId, link._id, attemptId))
+    !(await SyncStateManager.claimPersonalMerge(
+      projectId,
+      link._id,
+      attemptId,
+      binding
+    ))
   )
     throw new GitHubPersonalMergePendingError()
   let result
@@ -99,7 +122,8 @@ async function doPersonalMerge(
     await SyncStateManager.releasePersonalMerge(
       projectId,
       link._id,
-      attemptId
+      attemptId,
+      binding
     ).catch(() => false)
     throw error
   }
@@ -107,7 +131,8 @@ async function doPersonalMerge(
     !(await SyncStateManager.releasePersonalMerge(
       projectId,
       link._id,
-      attemptId
+      attemptId,
+      binding
     ))
   )
     throw new GitHubPersonalMergePendingError()
@@ -128,20 +153,20 @@ async function doGitMergeWithoutLock(
   requireNoPersonalMerge(storedState, personalMergeId)
   if (
     !delegated &&
-    storedState.delegationRevision &&
+    !personalMergeId &&
     storedState.repoId &&
-    storedState.defaultBranchName &&
-    (
-      await SyncStateManager.getRefUpdateLedger(
-        storedState.repoId,
-        `refs/heads/${storedState.defaultBranchName}`
-      )
-    )?.pending
-  )
-    throw new OError('GitHub ref requires settlement', {
-      status: 409,
-      githubDelegationProblem: 'ref-pending',
-    })
+    storedState.defaultBranchName
+  ) {
+    const ledger = await SyncStateManager.getRefUpdateLedger(
+      storedState.repoId,
+      `refs/heads/${storedState.defaultBranchName}`
+    )
+    if (ledger?.pending || ledger?.personal)
+      throw new OError('GitHub ref requires settlement', {
+        status: 409,
+        githubDelegationProblem: 'ref-pending',
+      })
+  }
   // The stored ID is a Mongo ObjectId. The editor and updater use string IDs.
   const projectSyncState = { ...storedState, projectId }
   const { repoFullName, defaultBranchName, mergeStatus, unmergedBranchName } =

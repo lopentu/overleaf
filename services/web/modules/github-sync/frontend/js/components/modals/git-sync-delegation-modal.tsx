@@ -9,6 +9,7 @@ import type { ProjectMember } from '@/shared/context/types/project-metadata'
 import useAsync from '@/shared/hooks/use-async'
 import useIsMounted from '@/shared/hooks/use-is-mounted'
 import type { GitSyncDelegationSettings } from '../../types/git-sync-types'
+import GitSyncMixedRecovery from './git-sync-mixed-recovery'
 
 type Props = {
   projectId: string
@@ -124,6 +125,12 @@ export default function GitSyncDelegationModal({
                   })
                 : t('generic_something_went_wrong')
             }
+          />
+        )}
+        {settings.mixedRecovery && settings.revision && (
+          <GitSyncMixedRecovery
+            projectId={projectId}
+            revision={settings.revision}
           />
         )}
       </OLModalBody>

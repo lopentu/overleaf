@@ -1,5 +1,6 @@
 // @ts-check
 import assert from 'node:assert/strict'
+import { Types } from 'mongoose'
 import { beforeEach, expect, it, vi } from 'vitest'
 
 import SyncStateManager from '../../app/src/SyncStateManager.mjs'
@@ -50,13 +51,27 @@ const second = {
   linkId: 'e'.repeat(24),
   attemptId: 'c7a26045-dc2d-416e-b892-61e8f084ff79',
 }
+const owner = 'f'.repeat(24)
+const replacementRevision = 'c5a2c500-5ee6-422c-8e4d-47ef61eb32b8'
+const recoveryAuthority = {
+  ownerId: owner,
+  ownershipRevision: null,
+  connectionGeneration: '41d95b24-f0b5-495f-9d78-6ebc09b6a78b',
+  installationId: 45,
+}
 const outgoing = {
   ...first,
   repoFullName: 'test/synthetic',
   expectedVersion: 4,
   intendedVersion: 7,
+  recoveryAuthority,
 }
 const app = { verifyRepositoryInstallation: vi.fn(), mintToken: vi.fn() }
+const personalBinding = {
+  repoId: first.repoId,
+  repoFullName: outgoing.repoFullName,
+  defaultBranchName: 'release/Main',
+}
 
 function transaction() {
   const session = {
@@ -108,6 +123,7 @@ it('claims one slot per exact numeric repository and full ref across projects', 
     repoId: 42,
     ref: first.ref,
     pending: { $exists: false },
+    personal: { $exists: false },
     'lastOutcome.intent.attemptId': { $ne: first.attemptId },
   })
   expect(firstUpdate.$set).toMatchObject({
@@ -132,6 +148,79 @@ it('claims one slot per exact numeric repository and full ref across projects', 
       mocks.update.mock.calls[3][0]._id,
     ]).size
   ).toBe(3)
+})
+
+it('reserves and releases both personal-sync records in a majority transaction', async () => {
+  const claimed = transaction()
+  expect(
+    await SyncStateManager.claimPersonalMerge(
+      first.projectId,
+      new Types.ObjectId(first.linkId),
+      first.attemptId,
+      personalBinding
+    )
+  ).toBe(true)
+  expect(mocks.projectUpdate.mock.calls[0][0]).toMatchObject({
+    repoFullName: personalBinding.repoFullName,
+    defaultBranchName: personalBinding.defaultBranchName,
+    repoId: { $exists: false },
+  })
+  expect(mocks.projectUpdate.mock.calls[0][2].session).toBe(claimed)
+  const [match, update, options] = mocks.update.mock.calls[0]
+  expect(match).toMatchObject({
+    repoId: first.repoId,
+    ref: first.ref,
+    pending: { $exists: false },
+    personal: { $exists: false },
+  })
+  const personal = {
+    projectId: first.projectId,
+    linkId: first.linkId,
+    attemptId: first.attemptId,
+  }
+  expect(update.$set.personal).toEqual(personal)
+  expect(options.session).toBe(claimed)
+  expect(claimed.startTransaction).toHaveBeenCalledWith(
+    expect.objectContaining({ writeConcern: { w: 'majority' } })
+  )
+  expect(claimed.commitTransaction).toHaveBeenCalledOnce()
+
+  const released = transaction()
+  expect(
+    await SyncStateManager.releasePersonalMerge(
+      first.projectId,
+      new Types.ObjectId(first.linkId),
+      first.attemptId,
+      personalBinding
+    )
+  ).toBe(true)
+  const [releaseMatch, releaseUpdate, releaseOptions] =
+    mocks.update.mock.calls[1]
+  expect(releaseMatch['personal.attemptId']).toBe(first.attemptId)
+  expect(releaseMatch['personal.projectId']).toBe(first.projectId)
+  expect(releaseMatch['personal.linkId']).toBe(first.linkId)
+  expect(releaseUpdate).toEqual({ $unset: { personal: '' } })
+  expect(releaseOptions.session).toBe(released)
+  expect(released.commitTransaction).toHaveBeenCalledOnce()
+})
+
+it('aborts the project claim when a second linked project already holds the shared ref', async () => {
+  const session = transaction()
+  mocks.update.mockRejectedValueOnce(
+    Object.assign(new Error('synthetic duplicate record'), { code: 11000 })
+  )
+  await assert.rejects(
+    SyncStateManager.claimPersonalMerge(
+      second.projectId,
+      new Types.ObjectId(second.linkId),
+      second.attemptId,
+      { ...personalBinding, storedRepoId: second.repoId }
+    ),
+    /ref requires settlement/
+  )
+  expect(session.commitTransaction).not.toHaveBeenCalled()
+  expect(session.abortTransaction).toHaveBeenCalledOnce()
+  expect(session.endSession).toHaveBeenCalledOnce()
 })
 
 it('requires write acknowledgement before the guarded adapter may dispatch', async () => {
@@ -256,12 +345,11 @@ it('checkpoints only the exact clean link, repository, branch, grant and old his
 
 it('atomically confirms only the same pending ref and already-durable checkpoint with owner provenance', async () => {
   const session = transaction()
-  const owner = 'f'.repeat(24)
   const authorize = vi.fn().mockResolvedValue(undefined)
   expect(
     await SyncStateManager.settleConfirmedOutgoingRef(
       outgoing,
-      owner,
+      { ownerId: owner, linkRevision: replacementRevision },
       authorize
     )
   ).toBe(true)
@@ -278,8 +366,7 @@ it('atomically confirms only the same pending ref and already-durable checkpoint
     repoId: outgoing.repoId,
     repoFullName: outgoing.repoFullName,
     defaultBranchName: 'release/Main',
-    delegationRevision: outgoing.expectedRevision,
-    'delegation.ownerId': owner,
+    delegationRevision: replacementRevision,
     mergeStatus: 'clean',
     pendingPull: { $exists: false },
     lastSyncCommit: outgoing.intendedHead,
@@ -292,7 +379,8 @@ it('atomically confirms only the same pending ref and already-durable checkpoint
   expect(linkOptions).toMatchObject({ session })
   const [filter, update, options] = mocks.update.mock.calls[0]
   for (const [key, value] of Object.entries(outgoing))
-    expect(filter[`pending.${key}`]).toBe(value)
+    expect(filter[`pending.${key}`]).toEqual(value)
+  expect(linkFilter).not.toHaveProperty('delegation.ownerId')
   expect(update).toEqual({
     $set: {
       lastOutcome: {
@@ -332,7 +420,7 @@ it.each(['checkpoint', 'pending', 'authority'])(
     else authorize.mockRejectedValueOnce(new Error('synthetic stale authority'))
     const operation = SyncStateManager.settleConfirmedOutgoingRef(
       outgoing,
-      'f'.repeat(24),
+      { ownerId: owner, linkRevision: replacementRevision },
       authorize
     )
     if (guard === 'authority')
