@@ -73,6 +73,17 @@ current numeric repository identity and addresses ref mutations by GitHub's
 repository node ID. Ref readback and the attempt-owned checkpoint must agree
 before both reservations are released.
 
+In an isolated acceptance environment, additionally set
+`GITHUB_SYNC_PERSONAL_APPEND_ENABLED=true` to exercise a clean personal
+fast-forward as the current owner or a named editor. The app pins the
+GitHub branch and expected parent, derives the exact resulting Git tree
+from History, and records the attempt before the single provider dispatch.
+The staging scope allows up to 32 paths, 512 KiB per file, and 1 MiB of
+file bytes per append. It includes regular-file changes and preserves
+unchanged executable files. Interrupted or ambiguous attempts hold both
+reservations for separate recovery. Keep production enablement and
+mixed, manual-conflict, and provider acceptance in the release checklist.
+
 Explicit delegated sync accepts clean fast-forwards in one direction.
 Set `GITHUB_SYNC_DELEGATED_MIXED_WRITES_ENABLED=true` in the isolated
 acceptance environment to check disjoint edits to existing text files in

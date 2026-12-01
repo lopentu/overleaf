@@ -9,6 +9,9 @@ import { updateDelegatedRefWithLedger } from '../../app/src/GitHubDelegatedRefLe
 const mocks = vi.hoisted(() => ({
   update: vi.fn(),
   projectUpdate: vi.fn(),
+  projectExists: vi.fn(),
+  projectReadSession: vi.fn(),
+  projectReadTimeout: vi.fn(),
   startSession: vi.fn(),
   find: vi.fn(),
   exists: vi.fn(),
@@ -24,6 +27,7 @@ vi.mock('../../app/models/githubSyncProjectStates.mjs', () => ({
   GitHubSyncExportClaims: {},
   GitHubSyncProjectStates: {
     updateOne: mocks.projectUpdate,
+    exists: mocks.projectExists,
     startSession: mocks.startSession,
   },
   GitHubSyncRefUpdateLedgers: {
@@ -77,6 +81,23 @@ const personalBinding = {
   repoFullName: outgoing.repoFullName,
   defaultBranchName: 'release/Main',
 }
+const appendIntent = {
+  ...personalBinding,
+  projectId: first.projectId,
+  linkId: first.linkId,
+  attemptId: first.attemptId,
+  ownerId: owner,
+  ownershipRevision: null,
+  actorId: owner,
+  connectionGeneration: recoveryAuthority.connectionGeneration,
+  repositoryNodeId: 'R_synthetic',
+  refNodeId: 'REF_synthetic',
+  expectedHead: first.expectedHead,
+  expectedVersion: 4,
+  intendedVersion: 7,
+  expectedTreeOid: '3'.repeat(40),
+  snapshotDigest: 'a'.repeat(64),
+}
 
 function transaction() {
   const session = {
@@ -108,6 +129,11 @@ beforeEach(() => {
   mocks.primary.mockReturnValue({ readConcern: mocks.concern })
   mocks.concern.mockReturnValue({ lean: mocks.lean })
   mocks.lean.mockResolvedValue(null)
+  mocks.projectExists.mockReturnValue({ session: mocks.projectReadSession })
+  mocks.projectReadSession.mockReturnValue({
+    maxTimeMS: mocks.projectReadTimeout,
+  })
+  mocks.projectReadTimeout.mockResolvedValue({ _id: appendIntent.linkId })
 })
 
 it('claims one slot per exact numeric repository and full ref across projects', async () => {
@@ -204,9 +230,305 @@ it('reserves and releases both personal-sync records in a majority transaction',
   expect(releaseMatch['personal.attemptId']).toBe(first.attemptId)
   expect(releaseMatch['personal.projectId']).toBe(first.projectId)
   expect(releaseMatch['personal.linkId']).toBe(first.linkId)
+  expect(releaseMatch['personal.append']).toEqual({ $exists: false })
   expect(releaseUpdate).toEqual({ $unset: { personal: '' } })
   expect(releaseOptions.session).toBe(released)
   expect(released.commitTransaction).toHaveBeenCalledOnce()
+})
+
+it('records the exact owned append and advances it through a single dispatch and verified commit', async () => {
+  const prepared = transaction()
+  const authorize = vi.fn().mockResolvedValue(true)
+  expect(
+    await SyncStateManager.preparePersonalAppend(appendIntent, authorize)
+  ).toBe(true)
+  expect(mocks.projectExists).toHaveBeenCalledWith(
+    expect.objectContaining({
+      _id: new Types.ObjectId(appendIntent.linkId),
+      projectId: appendIntent.projectId,
+      repoId: { $exists: false },
+      repoFullName: appendIntent.repoFullName,
+      defaultBranchName: appendIntent.defaultBranchName,
+      personalMergeId: appendIntent.attemptId,
+      lastSyncCommit: appendIntent.expectedHead,
+      lastSyncVersion: appendIntent.expectedVersion,
+      mergeStatus: 'clean',
+      pendingPull: { $exists: false },
+    })
+  )
+  expect(mocks.projectReadSession).toHaveBeenCalledWith(prepared)
+  const [admission, seal, options] = mocks.update.mock.calls[0]
+  expect(admission).toMatchObject({
+    repoId: appendIntent.repoId,
+    ref: first.ref,
+    pending: { $exists: false },
+    'personal.projectId': appendIntent.projectId,
+    'personal.linkId': appendIntent.linkId,
+    'personal.attemptId': appendIntent.attemptId,
+    'personal.append': { $exists: false },
+  })
+  const saved = seal.$set['personal.append']
+  expect(saved).toMatchObject({
+    phase: 'prepared',
+    intentDigest: expect.stringMatching(/^[a-f0-9]{64}$/),
+    repositoryNodeId: appendIntent.repositoryNodeId,
+    refNodeId: appendIntent.refNodeId,
+    ownerId: owner,
+    ownershipRevision: null,
+    actorId: owner,
+    connectionGeneration: appendIntent.connectionGeneration,
+    expectedHead: appendIntent.expectedHead,
+    intendedVersion: appendIntent.intendedVersion,
+    expectedTreeOid: appendIntent.expectedTreeOid,
+    snapshotDigest: appendIntent.snapshotDigest,
+  })
+  expect(options.session).toBe(prepared)
+  expect(authorize).toHaveBeenCalledTimes(2)
+
+  transaction()
+  expect(
+    await SyncStateManager.beginPersonalAppend(appendIntent, authorize)
+  ).toBe(true)
+  expect(mocks.update.mock.calls[1][0]).toMatchObject({
+    'personal.append.intentDigest': saved.intentDigest,
+    'personal.append.phase': 'prepared',
+  })
+  expect(mocks.update.mock.calls[1][1]).toEqual({
+    $set: { 'personal.append.phase': 'dispatching' },
+  })
+
+  transaction()
+  expect(
+    await SyncStateManager.verifyPersonalAppend(
+      appendIntent,
+      first.intendedHead,
+      authorize
+    )
+  ).toBe(true)
+  expect(mocks.update.mock.calls[2][0]).toMatchObject({
+    'personal.append.intentDigest': saved.intentDigest,
+    'personal.append.phase': 'dispatching',
+  })
+  expect(mocks.update.mock.calls[2][1]).toEqual({
+    $set: {
+      'personal.append.phase': 'verified',
+      'personal.append.commitOid': first.intendedHead,
+    },
+  })
+})
+
+it('does not write an append for lost authority or a replaced project link', async () => {
+  const ownerAfterTransferBack = {
+    ownerId: owner,
+    ownershipRevision: replacementRevision,
+  }
+  const denied = vi.fn(
+    async intent =>
+      intent.ownerId === ownerAfterTransferBack.ownerId &&
+      intent.ownershipRevision === ownerAfterTransferBack.ownershipRevision
+  )
+  expect(
+    await SyncStateManager.preparePersonalAppend(appendIntent, denied)
+  ).toBe(false)
+  expect(mocks.startSession).not.toHaveBeenCalled()
+  expect(mocks.update).not.toHaveBeenCalled()
+  expect(mocks.projectUpdate).not.toHaveBeenCalled()
+
+  const replaced = transaction()
+  mocks.projectReadTimeout.mockResolvedValueOnce(null)
+  expect(
+    await SyncStateManager.beginPersonalAppend(
+      appendIntent,
+      vi.fn().mockResolvedValue(true)
+    )
+  ).toBe(false)
+  expect(mocks.projectExists.mock.calls[0][0]).toMatchObject({
+    _id: new Types.ObjectId(appendIntent.linkId),
+    personalMergeId: appendIntent.attemptId,
+  })
+  expect(mocks.update).not.toHaveBeenCalled()
+  expect(replaced.commitTransaction).not.toHaveBeenCalled()
+  expect(replaced.abortTransaction).toHaveBeenCalledOnce()
+})
+
+it('fences a re-created same-name repository or pending counterpart before dispatch', async () => {
+  const authorize = vi.fn().mockResolvedValue(true)
+  transaction()
+  expect(
+    await SyncStateManager.preparePersonalAppend(appendIntent, authorize)
+  ).toBe(true)
+  const sealed = mocks.update.mock.calls[0][1].$set['personal.append']
+  const rejected = transaction()
+  mocks.update.mockResolvedValueOnce({ acknowledged: true, modifiedCount: 0 })
+  expect(
+    await SyncStateManager.beginPersonalAppend(
+      {
+        ...appendIntent,
+        repositoryNodeId: 'R_recreated',
+        refNodeId: 'REF_recreated',
+      },
+      authorize
+    )
+  ).toBe(false)
+  expect(mocks.update.mock.calls[1][0]).toMatchObject({
+    repoId: appendIntent.repoId,
+    pending: { $exists: false },
+    'personal.append.phase': 'prepared',
+  })
+  expect(
+    mocks.update.mock.calls[1][0]['personal.append.intentDigest']
+  ).not.toBe(sealed.intentDigest)
+  expect(rejected.commitTransaction).not.toHaveBeenCalled()
+  expect(rejected.abortTransaction).toHaveBeenCalledOnce()
+})
+
+it('aborts an append transition if authority changes before commit', async () => {
+  const session = transaction()
+  const authorize = vi
+    .fn()
+    .mockResolvedValueOnce(true)
+    .mockResolvedValueOnce(false)
+  expect(
+    await SyncStateManager.beginPersonalAppend(appendIntent, authorize)
+  ).toBe(false)
+  expect(session.commitTransaction).not.toHaveBeenCalled()
+  expect(session.abortTransaction).toHaveBeenCalledOnce()
+})
+
+it('completes the exact verified checkpoint and clears both claims in one transaction', async () => {
+  const session = transaction()
+  const authorize = vi.fn().mockResolvedValue(true)
+  expect(
+    await SyncStateManager.finishPersonalAppend(
+      appendIntent,
+      first.intendedHead,
+      authorize
+    )
+  ).toBe(true)
+  expect(mocks.projectUpdate.mock.calls[0][0]).toMatchObject({
+    _id: new Types.ObjectId(appendIntent.linkId),
+    personalMergeId: appendIntent.attemptId,
+    lastSyncCommit: appendIntent.expectedHead,
+    lastSyncVersion: appendIntent.expectedVersion,
+  })
+  expect(mocks.projectUpdate.mock.calls[0][1]).toEqual({
+    $set: {
+      lastSyncCommit: first.intendedHead,
+      lastSyncVersion: appendIntent.intendedVersion,
+    },
+    $unset: { personalMergeId: '' },
+  })
+  expect(mocks.projectUpdate.mock.calls[0][2].session).toBe(session)
+  const [match, change, options] = mocks.update.mock.calls[0]
+  expect(match).toMatchObject({
+    'personal.append.phase': 'verified',
+    'personal.append.commitOid': first.intendedHead,
+  })
+  expect(change).toMatchObject({
+    $unset: { personal: '' },
+    $set: {
+      lastPersonalAppendOutcome: {
+        attemptId: appendIntent.attemptId,
+        projectId: appendIntent.projectId,
+        linkId: appendIntent.linkId,
+        commitOid: first.intendedHead,
+        finishedAt: expect.any(Date),
+      },
+    },
+  })
+  expect(change.$set).not.toHaveProperty('lastOutcome')
+  expect(options.session).toBe(session)
+  expect(session.commitTransaction).toHaveBeenCalledOnce()
+})
+
+it('cannot retire a dispatched append or bypass the journal through generic release', async () => {
+  const legacy = transaction()
+  mocks.update.mockResolvedValueOnce({ acknowledged: true, modifiedCount: 0 })
+  expect(
+    await SyncStateManager.releasePersonalMerge(
+      appendIntent.projectId,
+      new Types.ObjectId(appendIntent.linkId),
+      appendIntent.attemptId,
+      personalBinding
+    )
+  ).toBe(false)
+  expect(mocks.update.mock.calls[0][0]['personal.append']).toEqual({
+    $exists: false,
+  })
+  expect(legacy.abortTransaction).toHaveBeenCalledOnce()
+  expect(legacy.commitTransaction).not.toHaveBeenCalled()
+
+  const retired = transaction()
+  mocks.update.mockResolvedValueOnce({ acknowledged: true, modifiedCount: 0 })
+  expect(
+    await SyncStateManager.retirePreparedPersonalAppend(
+      appendIntent,
+      vi.fn().mockResolvedValue(true)
+    )
+  ).toBe(false)
+  expect(mocks.update.mock.calls[1][0]['personal.append.phase']).toBe(
+    'prepared'
+  )
+  expect(retired.abortTransaction).toHaveBeenCalledOnce()
+  expect(retired.commitTransaction).not.toHaveBeenCalled()
+})
+
+it('retires a prepared append without advancing its checkpoint', async () => {
+  const session = transaction()
+  expect(
+    await SyncStateManager.retirePreparedPersonalAppend(
+      appendIntent,
+      vi.fn().mockResolvedValue(true)
+    )
+  ).toBe(true)
+  expect(mocks.projectUpdate.mock.calls[0][1]).toEqual({
+    $unset: { personalMergeId: '' },
+  })
+  expect(mocks.update.mock.calls[0][0]).toMatchObject({
+    'personal.append.phase': 'prepared',
+    'personal.append.commitOid': { $exists: false },
+  })
+  const receipt = mocks.update.mock.calls[0][1].$set.lastPersonalAppendOutcome
+  expect(receipt).toMatchObject({
+    attemptId: appendIntent.attemptId,
+    outcome: 'not-dispatched',
+  })
+  expect(receipt).not.toHaveProperty('commitOid')
+  expect(session.commitTransaction).toHaveBeenCalledOnce()
+})
+
+it('does not acknowledge dispatch if the transaction outcome is uncertain', async () => {
+  const session = transaction()
+  session.commitTransaction.mockRejectedValueOnce(
+    new Error('synthetic lost commit acknowledgement')
+  )
+  await assert.rejects(
+    SyncStateManager.beginPersonalAppend(
+      appendIntent,
+      vi.fn().mockResolvedValue(true)
+    ),
+    /synthetic lost commit acknowledgement/
+  )
+  expect(session.commitTransaction).toHaveBeenCalledOnce()
+  expect(session.abortTransaction).toHaveBeenCalledOnce()
+})
+
+it('cannot advance the project when a different commit owns the verified phase', async () => {
+  const session = transaction()
+  mocks.update.mockResolvedValueOnce({ acknowledged: true, modifiedCount: 0 })
+  expect(
+    await SyncStateManager.finishPersonalAppend(
+      appendIntent,
+      first.intendedHead,
+      vi.fn().mockResolvedValue(true)
+    )
+  ).toBe(false)
+  expect(mocks.update.mock.calls[0][0]).toMatchObject({
+    'personal.append.phase': 'verified',
+    'personal.append.commitOid': first.intendedHead,
+  })
+  expect(session.commitTransaction).not.toHaveBeenCalled()
+  expect(session.abortTransaction).toHaveBeenCalledOnce()
 })
 
 it('checks for durable reservations for the exact branch without counting settled history', async () => {

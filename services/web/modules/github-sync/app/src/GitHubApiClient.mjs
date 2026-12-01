@@ -1,4 +1,5 @@
 import { parseTokenResponse } from './GitHubOAuthGrant.mjs'
+import { createPersonalAppendApi } from './GitHubPersonalAppend.mjs'
 import {
   repositoryMetadata,
   repositoryNodeId,
@@ -37,6 +38,7 @@ const MAX_PER_PAGE = 100 // GitHub REST API limit
 const REQUEST_TIMEOUT_MS = 60 * 1000
 const REQUEST_LONG_TIMEOUT_MS = 600 * 1000
 const EXACT_REPOSITORY_READ_TIMEOUT_MS = 10 * 1000
+const MAX_PERSONAL_APPEND_TREE_BYTES = 4 * 1024 * 1024
 
 const configuredConcurrency = Number(process.env.GITHUB_API_MAX_CONCURRENCY)
 const maxConcurrency =
@@ -472,6 +474,50 @@ function personalRefGraphql(token, operationName, query, variables) {
       json: { operationName, query, variables },
     },
     operationName
+  )
+}
+
+const personalAppendApi = createPersonalAppendApi(personalRefGraphql)
+
+/**
+ * Read bounded metadata for the pinned tree. The caller verifies its contents
+ * against the tree OID before using them to prepare an append.
+ * @param {string} token
+ * @param {import('./GitHubPersonalAppend.mjs').PersonalAppendTarget} target
+ * @returns {Promise<unknown>}
+ */
+async function readPersonalAppendTree(token, target) {
+  const route = repositoryRoute(target.repoFullName)
+  const { headOid, headTreeOid } = target
+  if (
+    !token ||
+    !route ||
+    !Number.isSafeInteger(target.repoId) ||
+    target.repoId <= 0 ||
+    !repositoryNodeId.safeParse(target.repositoryNodeId).success ||
+    !repositoryNodeId.safeParse(target.refId).success ||
+    !isGitObjectId(headOid) ||
+    !isGitObjectId(headTreeOid) ||
+    headOid.length !== headTreeOid.length ||
+    /^0+$/.test(headOid) ||
+    /^0+$/.test(headTreeOid)
+  )
+    throw new ProviderRequestError(
+      'GitHub personal append tree target could not be verified',
+      {
+        status: 502,
+      }
+    )
+  return fetchGitHubJson(
+    `${GITHUB_API_BASE}/repos/${route.path}/git/trees/${headTreeOid}?recursive=1`,
+    {
+      method: 'GET',
+      headers: buildHeaders(token),
+      redirect: 'error',
+      size: MAX_PERSONAL_APPEND_TREE_BYTES,
+      signal: AbortSignal.timeout(EXACT_REPOSITORY_READ_TIMEOUT_MS),
+    },
+    'readPersonalAppendTree'
   )
 }
 
@@ -1059,6 +1105,8 @@ export default {
   getPushPermission,
   getRepositoryImportId,
   getPersonalRefTarget,
+  ...personalAppendApi,
+  readPersonalAppendTree,
   getPersonalRefHead,
   updatePersonalRef,
   mergePersonalRef,

@@ -13,6 +13,7 @@ import LockManager from '../../../../app/src/infrastructure/LockManager.mjs'
 import { Project } from '../../../../app/src/models/Project.mjs'
 import {
   PermissionDeniedError,
+  requireNoPendingPull,
   requireNoPersonalMerge,
 } from './GitSyncErrors.mjs'
 import api from './GitHubApiClient.mjs'
@@ -41,6 +42,10 @@ const legacyBindingRequest = legacyBindingSelection.extend({
 })
 const ownershipRevisionSchema = z.uuid().nullable()
 const membershipGeneration = z.uuid()
+const personalAppendActor = z.strictObject({
+  actorId: objectId,
+  linkId: objectId,
+})
 const enableRequest = ownerChange.extend({
   expectedAuthority: z.strictObject({
     linkId: objectId,
@@ -77,6 +82,10 @@ const storedGrant = verifiedInstallation.extend({
 /** @typedef {{project: OwnedLease, owner: OwnedLease, reauthorize: () => Promise<AuthorizedInstallation>}} MutationAuthority */
 /** @typedef {Readonly<MutationAuthority & {binding: Readonly<z.infer<typeof mutationDispatchRequest>>}>} BoundMutationAuthority */
 /** @typedef {Readonly<MutationAuthority & {binding: Readonly<z.infer<typeof ownerSettlementRequest>>}>} OwnerSettlementAuthority */
+/** @typedef {z.infer<typeof personalAppendActor>} PersonalAppendActor */
+/** @typedef {Readonly<Awaited<ReturnType<typeof readPersonalAppendProject>>['binding'] & {connectionGeneration: string}>} PersonalAppendBinding */
+/** @typedef {Readonly<{binding: PersonalAppendBinding, assertOwned: (minimumMs: number, attemptId?: string) => Promise<number>}>} PersonalAppendAuthority */
+/** @typedef {<T>(action: PersonalAppendActor, operation: (token: string, authority: PersonalAppendAuthority) => Promise<T>) => Promise<T>} WithPersonalAppendAuthority */
 
 function permissionDenied() {
   return new PermissionDeniedError('GitHub project delegation is unavailable', {
@@ -648,6 +657,137 @@ async function runAuthorizedOwnerRecovery(input, operation) {
   )
 }
 
+function requirePersonalAppendPolicy() {
+  if (
+    Settings.githubSync?.projectDelegationEnabled !== true ||
+    Settings.githubSync.projectDelegationWritesEnabled !== true ||
+    Settings.githubSync.personalAppendEnabled !== true
+  )
+    throw permissionDenied()
+}
+
+/**
+ * @param {string} projectId
+ * @param {PersonalAppendActor} action
+ * @param {string} [attemptId]
+ */
+async function readPersonalAppendProject(
+  projectId,
+  { actorId, linkId },
+  attemptId
+) {
+  requirePersonalAppendPolicy()
+  const { access, ownershipRevision, namedEditorGenerations } =
+    await currentProjectAccess(projectId)
+  const ownerId = access.getOwnerId().toString()
+  let editorGeneration = null
+  if (actorId !== ownerId) {
+    const current = membershipGeneration.safeParse(
+      namedEditorGenerations[actorId]
+    )
+    if (!isNamedEditor(access, actorId) || !current.success)
+      throw permissionDenied()
+    editorGeneration = current.data
+  }
+
+  const link = await SyncStateManager.getProjectState(projectId)
+  if (!link || link._id.toString() !== linkId || !link.defaultBranchName)
+    throw permissionDenied()
+  requireNoPendingPull(link)
+  requireNoPersonalMerge(link, attemptId)
+  if (attemptId !== undefined && link.personalMergeId !== attemptId)
+    throw permissionDenied()
+
+  return {
+    editorGeneration,
+    binding: {
+      projectId,
+      linkId,
+      actorId,
+      ownerId,
+      ownershipRevision,
+      repoFullName: link.repoFullName,
+      defaultBranchName: link.defaultBranchName,
+      storedRepoId: link.repoId,
+    },
+  }
+}
+
+/**
+ * Own the existing project key once for a guarded personal workflow. The
+ * credential lease is acquired only inside the callback when it is needed.
+ * @template T
+ * @param {string} projectId
+ * @param {(withAuthority: WithPersonalAppendAuthority) => Promise<T>} operation
+ */
+async function runWithPersonalAppendProjectLease(projectId, operation) {
+  requirePersonalAppendPolicy()
+  if (!objectId.safeParse(projectId).success) throw permissionDenied()
+  return syncLock.promises.runWithLease(
+    'gitSync',
+    projectId,
+    /** @param {OwnedLease} project */ async project => {
+      /** @type {WithPersonalAppendAuthority} */
+      const withAuthority = async (requested, run) => {
+        const parsed = personalAppendActor.safeParse(requested)
+        if (!parsed.success) throw permissionDenied()
+        const action = parsed.data
+        await project.assertHeldFor(1)
+        const initial = await readPersonalAppendProject(projectId, action)
+        return TokenManager.withFreshCredentialLease(
+          action.actorId,
+          async (token, connectionGeneration, credential) => {
+            const binding = Object.freeze({
+              ...initial.binding,
+              connectionGeneration,
+            })
+            /** @type {PersonalAppendAuthority['assertOwned']} */
+            const assertOwned = async (minimumMs, attemptId) => {
+              if (
+                !Number.isSafeInteger(minimumMs) ||
+                minimumMs <= 0 ||
+                (attemptId !== undefined &&
+                  !z.uuid().safeParse(attemptId).success)
+              )
+                throw permissionDenied()
+              const current = await readPersonalAppendProject(
+                projectId,
+                action,
+                attemptId
+              )
+              if (
+                current.binding.ownerId !== binding.ownerId ||
+                current.binding.ownershipRevision !==
+                  binding.ownershipRevision ||
+                current.editorGeneration !== initial.editorGeneration ||
+                current.binding.repoFullName !== binding.repoFullName ||
+                current.binding.defaultBranchName !==
+                  binding.defaultBranchName ||
+                current.binding.storedRepoId !== binding.storedRepoId ||
+                (await TokenManager.getConnectionGeneration(action.actorId)) !==
+                  connectionGeneration
+              )
+                throw permissionDenied()
+
+              const deadlines = await Promise.all([
+                project.assertHeldFor(minimumMs),
+                credential.assertHeldFor(minimumMs),
+              ])
+              const deadline = Math.min(...deadlines)
+              if (!(deadline - performance.now() >= minimumMs))
+                throw permissionDenied()
+              return deadline
+            }
+            await assertOwned(1)
+            return run(token, Object.freeze({ binding, assertOwned }))
+          }
+        )
+      }
+      return operation(withAuthority)
+    }
+  )
+}
+
 export default {
   enable,
   bindLegacyRepository,
@@ -656,4 +796,5 @@ export default {
   runAuthorizedMutation,
   runAuthorizedOwnerSettlement,
   runAuthorizedOwnerRecovery,
+  runWithPersonalAppendProjectLease,
 }

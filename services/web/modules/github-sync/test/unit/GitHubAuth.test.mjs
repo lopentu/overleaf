@@ -52,8 +52,20 @@ async function setup() {
       return result
     }
   )
+  const credentialLease = { assertHeldFor: vi.fn() }
+  const leased = vi.fn(
+    (
+      _namespace,
+      _id,
+      /** @type {(lease: typeof credentialLease) => Promise<unknown>} */ job
+    ) => job(credentialLease)
+  )
   vi.doMock('../../../../app/src/infrastructure/LockManager.mjs', () => ({
-    default: { withTimeout: () => ({ promises: { runWithLock: lock } }) },
+    default: {
+      withTimeout: () => ({
+        promises: { runWithLock: lock, runWithLease: leased },
+      }),
+    },
   }))
   vi.doMock('../../app/models/githubSyncUserCredentials.mjs', () => ({
     GitHubSyncUserCredentials: credentials,
@@ -96,6 +108,8 @@ async function setup() {
     validateToken,
     RequestFailedError,
     TokenManager,
+    credentialLease,
+    leased,
     api,
     controller,
     logger,
@@ -106,6 +120,87 @@ async function setup() {
 let app
 beforeEach(async () => {
   app = await setup()
+})
+
+describe('GitHub current credential lease', () => {
+  const generationId = '61d5607f-5747-4691-8c87-5973c0aacce1'
+  const replacementId = '14fedb22-0404-4d29-aaf9-4566cc8b4067'
+  const rotated = 'synthetic-rotated-credential'
+
+  /** @param {string | null} generation */
+  function epoch(generation) {
+    return {
+      read: vi.fn().mockReturnValue({
+        lean: vi.fn().mockResolvedValue({ connectionGeneration: generation }),
+      }),
+    }
+  }
+
+  /** @param {string} generation */
+  function lockedRecord(generation) {
+    return {
+      read: vi.fn().mockResolvedValue({
+        userId,
+        github: 'synthetic-rotated-encryption',
+        connectionGeneration: generation,
+      }),
+    }
+  }
+
+  it('uses the current credential under the existing lease after the refresh-capable lookup', async () => {
+    const initial = epoch(generationId)
+    const current = lockedRecord(generationId)
+    app.credentials.findOne
+      .mockReturnValueOnce(initial)
+      .mockResolvedValueOnce({
+        userId,
+        github: encryptedToken,
+        connectionGeneration: generationId,
+      })
+      .mockReturnValueOnce(current)
+    app.encryptor.decryptToJson
+      .mockResolvedValueOnce(token)
+      .mockResolvedValueOnce(rotated)
+    const operation = vi.fn().mockResolvedValue('synthetic-output')
+    expect(
+      await app.TokenManager.withFreshCredentialLease(userId, operation)
+    ).toBe('synthetic-output')
+    expect(initial.read).toHaveBeenCalledExactlyOnceWith('primary')
+    expect(current.read).toHaveBeenCalledExactlyOnceWith('primary')
+    expect(app.leased).toHaveBeenCalledExactlyOnceWith(
+      'githubSyncCredentials',
+      userId,
+      expect.any(Function)
+    )
+    expect(operation).toHaveBeenCalledExactlyOnceWith(
+      rotated,
+      generationId,
+      app.credentialLease
+    )
+    expect(app.fetchJson).not.toHaveBeenCalled()
+  })
+
+  it('rejects a missing or replaced credential epoch before exposing any token', async () => {
+    const operation = vi.fn()
+    app.credentials.findOne.mockReturnValueOnce(epoch(null))
+    await assert.rejects(
+      app.TokenManager.withFreshCredentialLease(userId, operation)
+    )
+    expect(app.leased).not.toHaveBeenCalled()
+
+    app.credentials.findOne
+      .mockReturnValueOnce(epoch(generationId))
+      .mockResolvedValueOnce({
+        userId,
+        github: encryptedToken,
+        connectionGeneration: generationId,
+      })
+      .mockReturnValueOnce(lockedRecord(replacementId))
+    await assert.rejects(
+      app.TokenManager.withFreshCredentialLease(userId, operation)
+    )
+    expect(operation).not.toHaveBeenCalled()
+  })
 })
 
 /**
@@ -261,6 +356,43 @@ describe('GitHub OAuth access token renewal', () => {
     })
     return record
   }
+
+  it('finishes renewal before acquiring the owned credential lease', async () => {
+    const connectionGeneration = '61d5607f-5747-4691-8c87-5973c0aacce1'
+    const original = { ...mockExpiredGrant(), connectionGeneration }
+    const updated = { ...original, github: 'encrypted-replacement-access' }
+    app.credentials.findOne.mockResolvedValue(original).mockReturnValueOnce({
+      read: () => ({ lean: async () => ({ connectionGeneration }) }),
+    })
+    const decrypt = app.encryptor.decryptToJson.getMockImplementation()
+    app.encryptor.decryptToJson.mockImplementation(async value =>
+      value === updated.github ? replacementToken : decrypt?.(value)
+    )
+    app.fetchJson.mockResolvedValue({
+      access_token: replacementToken,
+      refresh_token: replacementRefresh,
+      expires_in: 28_800,
+      refresh_token_expires_in: 15_897_600,
+    })
+    app.credentials.findOneAndUpdate.mockResolvedValue(updated)
+    app.leased.mockImplementationOnce(async (_namespace, _id, job) => {
+      expect(app.fetchJson).toHaveBeenCalledTimes(1)
+      expect(app.credentials.findOneAndUpdate).toHaveBeenCalledTimes(1)
+      app.credentials.findOne.mockReturnValueOnce({
+        read: async () => updated,
+      })
+      return job(app.credentialLease)
+    })
+    const operation = vi.fn().mockResolvedValue('synthetic-output')
+    expect(
+      await app.TokenManager.withFreshCredentialLease(userId, operation)
+    ).toBe('synthetic-output')
+    expect(operation).toHaveBeenCalledExactlyOnceWith(
+      replacementToken,
+      connectionGeneration,
+      app.credentialLease
+    )
+  })
 
   it('requests an expiring grant when starting browser authorization', () => {
     const scope = app.api.getOAuth2Url().searchParams.get('scope')

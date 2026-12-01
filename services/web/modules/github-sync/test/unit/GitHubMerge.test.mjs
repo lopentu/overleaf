@@ -54,7 +54,11 @@ let test
 
 async function setup() {
   const settings = {
-    githubSync: { projectDelegationWritesEnabled: false },
+    githubSync: {
+      projectDelegationEnabled: false,
+      projectDelegationWritesEnabled: false,
+      personalAppendEnabled: false,
+    },
     documentupdater: {
       enableRetirementQueue: true,
       enableRetirementWriterSeal: true,
@@ -167,6 +171,29 @@ async function setup() {
     '../../../../app/src/Features/ThirdPartyDataStore/UpdateMerger.mjs',
     () => ({ default: { promises: editor } })
   )
+  const assertAppendAuthority = vi.fn()
+  const appendAuthority = vi.fn(async (_, operation) =>
+    operation(token, {
+      binding: {
+        projectId,
+        actorId: userId,
+        ownerId: userId,
+        ownershipRevision: null,
+        connectionGeneration: '123e4567-e89b-42d3-a456-426614174001',
+      },
+      assertOwned: assertAppendAuthority,
+    })
+  )
+  const runWithPersonalAppendProjectLease = vi.fn(async (_, operation) =>
+    operation(appendAuthority)
+  )
+  const runPersonalAppend = vi.fn().mockResolvedValue(true)
+  vi.doMock('../../app/src/GitHubProjectDelegation.mjs', () => ({
+    default: { runWithPersonalAppendProjectLease },
+  }))
+  vi.doMock('../../app/src/GitHubPersonalAppendSync.mjs', () => ({
+    runPersonalAppend,
+  }))
   const { doGitMerge } = await import('../../app/src/GitMerge.mjs')
   const { GitConflictError, ProviderRequestError } =
     await import('../../app/src/GitSyncErrors.mjs')
@@ -182,6 +209,10 @@ async function setup() {
     localBlob,
     unlink,
     doGitMerge,
+    assertAppendAuthority,
+    appendAuthority,
+    runWithPersonalAppendProjectLease,
+    runPersonalAppend,
     GitConflictError,
     ProviderRequestError,
   }
@@ -192,6 +223,63 @@ beforeEach(async () => {
 })
 
 describe('GitHub merge and recovery', () => {
+  it('uses the private append route for a clean personal fast-forward and settles each claim once', async () => {
+    const linkId = 'e'.repeat(24)
+    const link = { ...state, _id: linkId, repoId: 42 }
+    Object.assign(test.settings.githubSync, {
+      projectDelegationEnabled: true,
+      projectDelegationWritesEnabled: true,
+      personalAppendEnabled: true,
+    })
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.provider.getPersonalRefHead.mockResolvedValue(prior)
+
+    assert.deepEqual(await test.doGitMerge(userId, projectId, 'fixture'), {
+      mergeStatus: 'clean',
+      repoFullName: repo,
+      unmergedBranchName: null,
+    })
+    expect(
+      test.runWithPersonalAppendProjectLease
+    ).toHaveBeenCalledExactlyOnceWith(projectId, expect.any(Function))
+    expect(test.appendAuthority).toHaveBeenCalledExactlyOnceWith(
+      { actorId: userId, linkId },
+      expect.any(Function)
+    )
+    expect(test.runPersonalAppend).toHaveBeenCalledExactlyOnceWith({
+      baseline: {
+        projectId,
+        linkId,
+        attemptId: expect.any(String),
+        repoId: 42,
+        storedRepoId: 42,
+        repoFullName: repo,
+        defaultBranchName: branch,
+        repositoryNodeId: boundTarget.repositoryNodeId,
+        ownerId: userId,
+        actorId: userId,
+        ownershipRevision: null,
+        connectionGeneration: '123e4567-e89b-42d3-a456-426614174001',
+        expectedHead: prior,
+        expectedVersion: 1,
+        intendedVersion: 2,
+      },
+      token,
+      message: { headline: 'fixture' },
+      assertOwned: test.assertAppendAuthority,
+    })
+    expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+    expect(test.provider.uploadBlob).not.toHaveBeenCalled()
+    expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
+  })
+
   it('rejects a stale stored repository ID before reserving or using the linked repo', async () => {
     test.settings.githubSync.projectDelegationWritesEnabled = true
     test.store.getProjectState.mockResolvedValue({

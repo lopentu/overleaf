@@ -188,11 +188,55 @@ const refUpdateOutcomeSchema = new Schema(
   { _id: false }
 )
 
+const personalAppendSchema = new Schema(
+  {
+    intentDigest: { type: String, required: true, match: /^[0-9a-f]{64}$/ },
+    phase: {
+      type: String,
+      enum: ['prepared', 'dispatching', 'verified'],
+      required: true,
+    },
+    ownerId: { type: String, required: true },
+    ownershipRevision: { type: String, default: null },
+    actorId: { type: String, required: true },
+    connectionGeneration: { type: String, required: true },
+    repoFullName: { type: String, required: true },
+    storedRepoId: Number,
+    repositoryNodeId: { type: String, required: true },
+    refNodeId: { type: String, required: true },
+    expectedHead: { type: String, required: true },
+    expectedVersion: { type: Number, required: true },
+    intendedVersion: { type: Number, required: true },
+    expectedTreeOid: { type: String, required: true },
+    snapshotDigest: { type: String, required: true, match: /^[0-9a-f]{64}$/ },
+    commitOid: String,
+  },
+  { _id: false }
+)
+
 const personalMergeReservationSchema = new Schema(
   {
     attemptId: { type: String, required: true },
     projectId: { type: String, required: true },
     linkId: { type: String, required: true },
+    append: personalAppendSchema,
+  },
+  { _id: false }
+)
+
+const personalAppendOutcomeSchema = new Schema(
+  {
+    attemptId: { type: String, required: true },
+    projectId: { type: String, required: true },
+    linkId: { type: String, required: true },
+    intentDigest: { type: String, required: true, match: /^[0-9a-f]{64}$/ },
+    outcome: {
+      type: String,
+      enum: ['confirmed', 'not-dispatched'],
+      required: true,
+    },
+    commitOid: String,
+    finishedAt: { type: Date, required: true },
   },
   { _id: false }
 )
@@ -206,6 +250,7 @@ const refUpdateLedgerSchema = new Schema(
     pendingSince: Date,
     personal: personalMergeReservationSchema,
     lastOutcome: refUpdateOutcomeSchema,
+    lastPersonalAppendOutcome: personalAppendOutcomeSchema,
   },
   {
     collection: 'githubSyncRefUpdateLedgers',

@@ -14,6 +14,8 @@ import {
   requireDelegatedPaths,
 } from './GitHubExportPlan.mjs'
 import HistoryManager from './HistoryManager.mjs'
+import { runPersonalAppend } from './GitHubPersonalAppendSync.mjs'
+import GitHubProjectDelegation from './GitHubProjectDelegation.mjs'
 import {
   GitConflictError,
   GitNotLinkedError,
@@ -77,10 +79,22 @@ export async function doGitMerge(
         { token, scope }
       )
     )
-  return await SyncLockManager.promises.runWithLock(
-    'gitSync',
-    projectId.toLowerCase(),
-    () => doPersonalMerge(userId, projectId, message, claimConflictIsResolved)
+  const projectKey = projectId.toLowerCase()
+  const merge = withAuthority =>
+    doPersonalMerge(
+      userId,
+      projectKey,
+      message,
+      claimConflictIsResolved,
+      withAuthority
+    )
+  if (Settings.githubSync?.personalAppendEnabled === true)
+    return GitHubProjectDelegation.runWithPersonalAppendProjectLease(
+      projectKey,
+      merge
+    )
+  return await SyncLockManager.promises.runWithLock('gitSync', projectKey, () =>
+    merge()
   )
 }
 
@@ -88,7 +102,8 @@ async function doPersonalMerge(
   userId,
   projectId,
   message,
-  claimConflictIsResolved
+  claimConflictIsResolved,
+  withAuthority
 ) {
   if (Settings.githubSync?.projectDelegationWritesEnabled !== true)
     return doGitMergeWithoutLock(
@@ -102,59 +117,69 @@ async function doPersonalMerge(
   if (!link) throw new GitNotLinkedError(projectId)
   requireNoPendingPull(link)
   requireNoPersonalMerge(link)
-  const token = await TokenManager.getUserToken(userId)
-  const target = await verifyPersonalRepository(token, link)
-  const binding = {
-    repoId: target.repoId,
-    repoFullName: target.repoFullName,
-    defaultBranchName: target.defaultBranchName,
-    ...(link.repoId === undefined ? {} : { storedRepoId: link.repoId }),
-  }
-  const attemptId = randomUUID()
-  if (
-    !(await SyncStateManager.claimPersonalMerge(
-      projectId,
-      link._id,
-      attemptId,
-      binding
-    ))
-  )
-    throw new GitHubPersonalMergePendingError()
-  let mutationStarted = false
-  const reservation = {
-    token,
-    target,
-    binding,
-    linkId: link._id,
-    attemptId,
-    markMutation: () => {
-      mutationStarted = true
-    },
-  }
-  const release = () =>
-    SyncStateManager.releasePersonalMerge(
-      projectId,
-      link._id,
-      attemptId,
-      binding
+  const run = async (token, appendAuthority) => {
+    const target = await verifyPersonalRepository(token, link)
+    const binding = {
+      repoId: target.repoId,
+      repoFullName: target.repoFullName,
+      defaultBranchName: target.defaultBranchName,
+      ...(link.repoId === undefined ? {} : { storedRepoId: link.repoId }),
+    }
+    const attemptId = randomUUID()
+    if (
+      !(await SyncStateManager.claimPersonalMerge(
+        projectId,
+        link._id,
+        attemptId,
+        binding
+      ))
     )
-  let result
-  try {
-    result = await doGitMergeWithoutLock(
-      userId,
-      projectId,
-      message,
-      claimConflictIsResolved,
-      undefined,
-      reservation
-    )
-  } catch (error) {
-    // A failed request can hide a ref mutation or a partial local import.
-    if (!mutationStarted) await release().catch(() => false)
-    throw error
+      throw new GitHubPersonalMergePendingError()
+    let mutationStarted = false
+    let settled = false
+    const reservation = {
+      token,
+      target,
+      binding,
+      appendAuthority,
+      linkId: link._id,
+      attemptId,
+      markMutation: () => {
+        mutationStarted = true
+      },
+      markSettled: () => {
+        settled = true
+      },
+    }
+    const release = () =>
+      SyncStateManager.releasePersonalMerge(
+        projectId,
+        link._id,
+        attemptId,
+        binding
+      )
+    let result
+    try {
+      result = await doGitMergeWithoutLock(
+        userId,
+        projectId,
+        message,
+        claimConflictIsResolved,
+        undefined,
+        reservation
+      )
+    } catch (error) {
+      // A failed request can hide a ref mutation or a partial local import.
+      if (!mutationStarted) await release().catch(() => false)
+      throw error
+    }
+    if (!settled && !(await release()))
+      throw new GitHubPersonalMergePendingError()
+    return result
   }
-  if (!(await release())) throw new GitHubPersonalMergePendingError()
-  return result
+  if (withAuthority && link.mergeStatus === 'clean' && !claimConflictIsResolved)
+    return withAuthority({ actorId: userId, linkId: link._id.toString() }, run)
+  return run(await TokenManager.getUserToken(userId))
 }
 
 async function doGitMergeWithoutLock(
@@ -356,6 +381,42 @@ async function resolveCleanSyncState(
       lastSyncVersion,
       lastSyncCommit,
     })
+    return null
+  }
+
+  const reservation = projectSyncState.reservation
+  const authority = reservation?.appendAuthority
+  if (authority && defaultBranchHead === projectSyncState.lastSyncCommit) {
+    const { ownerId, actorId, ownershipRevision, connectionGeneration } =
+      authority.binding
+    if (typeof message !== 'string')
+      throw new OError('Invalid GitHub commit message', { status: 400 })
+    const [headline, ...lines] = message.replaceAll('\r\n', '\n').split('\n')
+    const body = lines.join('\n').replace(/^\n/, '')
+    const complete = await runPersonalAppend({
+      baseline: {
+        ...reservation.binding,
+        projectId,
+        linkId: reservation.linkId.toString(),
+        attemptId: reservation.attemptId,
+        repositoryNodeId: reservation.target.repositoryNodeId,
+        ownerId,
+        actorId,
+        ownershipRevision,
+        connectionGeneration,
+        expectedHead: defaultBranchHead,
+        expectedVersion: projectSyncState.lastSyncVersion,
+        intendedVersion: currentVersion,
+      },
+      token,
+      message: { headline, ...(body && { body }) },
+      assertOwned: authority.assertOwned,
+    })
+    if (complete) reservation.markSettled()
+    else
+      await saveSyncCheckpoint(projectSyncState, {
+        lastSyncVersion: currentVersion,
+      })
     return null
   }
 

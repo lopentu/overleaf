@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto'
 import logger from '@overleaf/logger'
 import OError from '@overleaf/o-error'
+import { z } from 'zod'
 import LockManager from '../../../../app/src/infrastructure/LockManager.mjs'
 import Mongo from '../../../../app/src/Features/Helpers/Mongo.mjs'
 import { GitHubSyncUserCredentials } from '../models/githubSyncUserCredentials.mjs'
@@ -45,11 +46,10 @@ async function readAccessToken(encrypted) {
   return accessToken
 }
 
-/** @param {UserId} userId */
-async function readCredential(userId) {
-  const record = await GitHubSyncUserCredentials.findOne(
-    normalizeQuery({ userId })
-  )
+/** @param {UserId} userId @param {boolean} primary */
+async function readCredential(userId, primary = false) {
+  const query = GitHubSyncUserCredentials.findOne(normalizeQuery({ userId }))
+  const record = await (primary ? query.read('primary') : query)
   if (!record) {
     throw new InvalidTokenError('no user token', { userId, status: 400 })
   }
@@ -233,6 +233,29 @@ async function getConnectionGeneration(userId) {
   return record?.connectionGeneration ?? null
 }
 
+/**
+ * Renewal may acquire the credential lock. Do it before the owned lease, then
+ * read the current credential while disconnect and refresh use that same key.
+ * @template T
+ * @param {UserId} userId
+ * @param {(token: string, generation: string, lease: import('../../../../app/src/infrastructure/LockManager.mjs').OwnedLease) => Promise<T>} operation
+ */
+async function withFreshCredentialLease(userId, operation) {
+  const generation = z.uuid().safeParse(await getConnectionGeneration(userId))
+  if (!generation.success)
+    throw new InvalidTokenError('GitHub credential generation is unavailable', {
+      status: 409,
+    })
+
+  await getUserToken(userId)
+  return withCredentialLease(userId, async lease => {
+    const current = await readCredential(userId, true)
+    if (current.record.connectionGeneration !== generation.data)
+      throw new InvalidTokenError('GitHub credentials changed', { status: 409 })
+    return operation(current.accessToken, generation.data, lease)
+  })
+}
+
 export default {
   saveUserToken,
   getUserToken,
@@ -240,4 +263,5 @@ export default {
   getConnectionGeneration,
   withCredentialLock,
   withCredentialLease,
+  withFreshCredentialLease,
 }

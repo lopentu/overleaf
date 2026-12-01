@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict'
 import Settings from '@overleaf/settings'
 import { Types } from 'mongoose'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import GitHubProjectDelegation from '../../app/src/GitHubProjectDelegation.mjs'
 
@@ -52,6 +52,7 @@ const mocks = vi.hoisted(() => ({
   ownerLock: vi.fn(),
   projectLease: vi.fn(),
   ownerLease: vi.fn(),
+  freshCredentialLease: vi.fn(),
 }))
 vi.mock('../../../../app/src/Features/Project/ProjectGetter.mjs', () => ({
   default: { promises: { getProject: mocks.project } },
@@ -108,6 +109,7 @@ vi.mock('../../app/src/TokenManager.mjs', () => ({
   default: {
     withCredentialLock: mocks.ownerLock,
     withCredentialLease: mocks.ownerLease,
+    withFreshCredentialLease: mocks.freshCredentialLease,
     getConnectionGeneration: mocks.generation,
     getUserToken: mocks.getUserToken,
   },
@@ -147,6 +149,149 @@ async function storedGrant() {
   })
   return revision
 }
+
+describe('personal append authority', () => {
+  const projectLease = { assertHeldFor: vi.fn() }
+  const credentialLease = { assertHeldFor: vi.fn() }
+  const action = { actorId: editorId, linkId }
+  const attemptId = 'a8703258-8cd3-4a03-835e-65cd43eab401'
+  /** @type {typeof Settings.githubSync} */
+  let previous
+
+  beforeEach(() => {
+    previous = Settings.githubSync
+    Settings.githubSync = {
+      ...previous,
+      projectDelegationEnabled: true,
+      projectDelegationWritesEnabled: true,
+      personalAppendEnabled: true,
+    }
+    mocks.projectLease.mockImplementation((_, __, run) => run(projectLease))
+    mocks.freshCredentialLease.mockImplementation((_, run) =>
+      run(personalToken, generation, credentialLease)
+    )
+    projectLease.assertHeldFor.mockResolvedValue(Number.MAX_SAFE_INTEGER)
+    credentialLease.assertHeldFor.mockResolvedValue(Number.MAX_SAFE_INTEGER)
+  })
+
+  afterEach(() => {
+    Settings.githubSync = previous
+  })
+
+  it('owns one project lease and only the acting editor credential with an exact pending claim', async () => {
+    const result =
+      await GitHubProjectDelegation.runWithPersonalAppendProjectLease(
+        projectId,
+        withAuthority =>
+          withAuthority(action, async (token, { binding, assertOwned }) => {
+            expect(token).toBe(personalToken)
+            expect(binding).toEqual({
+              projectId,
+              linkId,
+              actorId: editorId,
+              ownerId,
+              ownershipRevision: null,
+              connectionGeneration: generation,
+              repoFullName: repository.repoFullName,
+              defaultBranchName: repository.defaultBranchName,
+              storedRepoId: repository.repoId,
+            })
+            mocks.state.mockResolvedValue({
+              _id: linkId,
+              ...repository,
+              personalMergeId: attemptId,
+            })
+            expect(await assertOwned(8_500, attemptId)).toBe(
+              Number.MAX_SAFE_INTEGER
+            )
+            return 'synthetic-authorized'
+          })
+      )
+    expect(result).toBe('synthetic-authorized')
+    expect(mocks.projectLease).toHaveBeenCalledExactlyOnceWith(
+      'gitSync',
+      projectId,
+      expect.any(Function)
+    )
+    expect(mocks.freshCredentialLease).toHaveBeenCalledExactlyOnceWith(
+      editorId,
+      expect.any(Function)
+    )
+    expect(mocks.ownerLease).not.toHaveBeenCalled()
+    expect(projectLease.assertHeldFor).toHaveBeenLastCalledWith(8_500)
+    expect(credentialLease.assertHeldFor).toHaveBeenLastCalledWith(8_500)
+  })
+
+  it('does not acquire an acting credential for a missing membership epoch or disabled write policy', async () => {
+    const run = vi.fn()
+    Settings.githubSync = {
+      ...Settings.githubSync,
+      personalAppendEnabled: false,
+    }
+    await assert.rejects(
+      GitHubProjectDelegation.runWithPersonalAppendProjectLease(projectId, run)
+    )
+    expect(mocks.projectLease).not.toHaveBeenCalled()
+    Settings.githubSync = {
+      ...Settings.githubSync,
+      personalAppendEnabled: true,
+    }
+    mocks.project.mockResolvedValue({ owner_ref: ownerId, editors: [editorId] })
+    await assert.rejects(
+      GitHubProjectDelegation.runWithPersonalAppendProjectLease(
+        projectId,
+        withAuthority => withAuthority(action, run)
+      )
+    )
+    expect(mocks.freshCredentialLease).not.toHaveBeenCalled()
+    expect(run).not.toHaveBeenCalled()
+  })
+
+  it('rejects a fresh claim check on an owner, role, connection or exact link change', async () => {
+    await GitHubProjectDelegation.runWithPersonalAppendProjectLease(
+      projectId,
+      withAuthority =>
+        withAuthority(action, async (_token, { assertOwned }) => {
+          const original = await mocks.project()
+          const link = {
+            _id: linkId,
+            ...repository,
+            personalMergeId: attemptId,
+          }
+          mocks.state.mockResolvedValue(link)
+          mocks.project.mockResolvedValueOnce({
+            ...original,
+            ownershipRevision: otherGeneration,
+          })
+          await assert.rejects(assertOwned(250, attemptId))
+          mocks.project.mockResolvedValueOnce({
+            ...original,
+            namedEditorGenerations: { [editorId]: otherEditorGeneration },
+          })
+          await assert.rejects(assertOwned(250, attemptId))
+          mocks.generation.mockResolvedValueOnce(otherGeneration)
+          await assert.rejects(assertOwned(250, attemptId))
+          mocks.state.mockResolvedValueOnce({ ...link, _id: otherId })
+          await assert.rejects(assertOwned(250, attemptId))
+          mocks.state.mockResolvedValueOnce({
+            ...link,
+            repoId: repository.repoId + 1,
+          })
+          await assert.rejects(assertOwned(250, attemptId))
+          mocks.state.mockResolvedValueOnce({
+            ...link,
+            personalMergeId: generation,
+          })
+          await assert.rejects(assertOwned(250, attemptId))
+          projectLease.assertHeldFor.mockResolvedValueOnce(0)
+          await assert.rejects(assertOwned(250, attemptId))
+          expect(await assertOwned(250, attemptId)).toBe(
+            Number.MAX_SAFE_INTEGER
+          )
+        })
+    )
+  })
+})
 
 describe('GitHub project delegation authority', () => {
   it('opts in exactly the current owner, connection, repository, installation, branch and named editors', async () => {

@@ -90,7 +90,7 @@ export function validTreePath(path) {
 }
 
 /** @param {unknown} reply @param {string} expectedSha */
-function parseTree(reply, expectedSha) {
+export function parseSnapshotTree(reply, expectedSha) {
   const result = treeReply.safeParse(reply)
   const failure = () =>
     new OError('Invalid GitHub snapshot tree', { status: 502 })
@@ -138,6 +138,62 @@ export function gitBlobSha(bytes) {
     .update(`blob ${bytes.length}\0`)
     .update(bytes)
     .digest('hex')
+}
+
+/** @param {string} a @param {string} b */
+export function gitPathOrder(a, b) {
+  return Buffer.compare(Buffer.from(a), Buffer.from(b))
+}
+
+/**
+ * Build the SHA-1 Git tree object IDs from the complete flattened tree. For
+ * the pinned source trees also verify every declared subtree object identity.
+ * @param {SnapshotTreeEntry[]} entries
+ * @param {boolean} verifyDirectories
+ */
+export function gitTreeSha(entries, verifyDirectories) {
+  /** @type {Map<string, SnapshotTreeEntry[]>} */
+  const children = new Map([['', []]])
+  for (const entry of entries) {
+    if (entry.type === 'tree') children.set(entry.path, [])
+  }
+  for (const entry of entries) {
+    const parent = children.get(
+      entry.path.slice(0, Math.max(0, entry.path.lastIndexOf('/')))
+    )
+    if (!parent) return null
+    parent.push(entry)
+  }
+  /** @type {Map<string, string>} */
+  const hashes = new Map()
+  for (const [directory, entries] of [...children].sort(
+    ([a], [b]) => b.length - a.length
+  )) {
+    const slash = directory.length ? directory.length + 1 : 0
+    const sorted = entries
+      .map(entry => ({
+        entry,
+        name: entry.path.slice(slash),
+        sortName: entry.path.slice(slash) + (entry.type === 'tree' ? '/' : ''),
+      }))
+      .sort((a, b) => gitPathOrder(a.sortName, b.sortName))
+    const parts = []
+    for (const { entry, name } of sorted) {
+      const sha = entry.type === 'tree' ? hashes.get(entry.path) : entry.sha
+      if (!sha || (verifyDirectories && sha !== entry.sha)) return null
+      const mode = entry.type === 'tree' ? '40000' : entry.mode
+      parts.push(Buffer.from(`${mode} ${name}\0`), Buffer.from(sha, 'hex'))
+    }
+    const tree = Buffer.concat(parts)
+    hashes.set(
+      directory,
+      createHash('sha1')
+        .update(`tree ${tree.length}\0`)
+        .update(tree)
+        .digest('hex')
+    )
+  }
+  return hashes.get('') ?? null
 }
 
 /** @param {unknown} reply @param {string} expectedSha @param {number} size */
@@ -313,7 +369,7 @@ export function createGitHubAppSnapshotReader(client) {
       const treeSha = commit.data.tree.sha
       return {
         treeSha,
-        entries: parseTree(
+        entries: parseSnapshotTree(
           await get(`git/trees/${treeSha}?recursive=1`, maxTreeBytes),
           treeSha
         ),

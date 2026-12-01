@@ -12,6 +12,10 @@ import {
   requireNoPendingPull,
   requireNoPersonalMerge,
 } from './GitSyncErrors.mjs'
+import {
+  repositoryNodeId,
+  repositoryRoute,
+} from './GitHubAppInstallationClient.mjs'
 import { outgoingRefAuthority } from './GitHubOutgoingRefAuthority.mjs'
 const { normalizeQuery } = Mongo
 
@@ -274,8 +278,11 @@ function personalLinkBinding({
   }
 }
 
-/** @param {(options: {session: import('mongoose').ClientSession, maxTimeMS: number, runValidators: true}) => Promise<boolean>} operation */
-async function withPersonalMergeTransaction(operation) {
+/**
+ * @param {(options: {session: import('mongoose').ClientSession, maxTimeMS: number, runValidators: true}) => Promise<boolean>} operation
+ * @param {() => Promise<boolean>} [authorizeCommit]
+ */
+async function withPersonalMergeTransaction(operation, authorizeCommit) {
   const session = await GitHubSyncProjectStates.startSession()
   try {
     session.startTransaction({
@@ -286,6 +293,7 @@ async function withPersonalMergeTransaction(operation) {
     })
     if (!(await operation({ session, maxTimeMS: 3_000, runValidators: true })))
       return false
+    if (authorizeCommit && (await authorizeCommit()) !== true) return false
     await session.commitTransaction()
     return true
   } finally {
@@ -398,12 +406,241 @@ async function releasePersonalMerge(projectId, linkId, attemptId, binding) {
         'personal.projectId': projectId.toString(),
         'personal.linkId': linkId.toString(),
         'personal.attemptId': attemptId,
+        'personal.append': { $exists: false },
       },
       { $unset: { personal: '' } },
       options
     )
     return ledger.acknowledged && ledger.modifiedCount === 1
   })
+}
+
+/**
+ * @typedef {z.infer<typeof personalAppendIntent>} PersonalAppendIntent
+ * @typedef {(intent: Readonly<PersonalAppendIntent>) => Promise<boolean>} AuthorizePersonalAppend
+ * @typedef {import('mongoose').FilterQuery<import('mongoose').InferSchemaType<typeof GitHubSyncRefUpdateLedgers.schema>>} RefLedgerFilter
+ * @typedef {import('mongoose').UpdateQuery<import('mongoose').InferSchemaType<typeof GitHubSyncRefUpdateLedgers.schema>>} RefLedgerUpdate
+ */
+
+/** @param {PersonalAppendIntent} input */
+function personalAppendContext(input) {
+  const parsed = personalAppendIntent.safeParse(input)
+  if (
+    !parsed.success ||
+    parsed.data.intendedVersion <= parsed.data.expectedVersion ||
+    parsed.data.expectedTreeOid.length !== parsed.data.expectedHead.length ||
+    (parsed.data.storedRepoId != null &&
+      parsed.data.storedRepoId !== parsed.data.repoId)
+  )
+    throw new OError('Invalid personal GitHub append intent', { status: 400 })
+
+  const intent = Object.freeze(parsed.data)
+  const {
+    projectId,
+    linkId,
+    attemptId,
+    repoId,
+    defaultBranchName,
+    ...evidence
+  } = intent
+  const intentDigest = createHash('sha256')
+    .update(JSON.stringify(['github-personal-append-v1', intent]))
+    .digest('hex')
+  return {
+    intent,
+    project: normalizeQuery({
+      projectId,
+      _id: linkId,
+      ...personalLinkBinding(intent),
+      lastSyncCommit: intent.expectedHead,
+      lastSyncVersion: intent.expectedVersion,
+      mergeStatus: 'clean',
+      unmergedBranchName: null,
+      unmergedBranchHead: null,
+      conflictVersion: null,
+      pendingPull: { $exists: false },
+      personalMergeId: attemptId,
+    }),
+    ledger: {
+      ...refLedgerKey(repoId, `refs/heads/${defaultBranchName}`),
+      pending: { $exists: false },
+      'personal.projectId': projectId,
+      'personal.linkId': linkId,
+      'personal.attemptId': attemptId,
+    },
+    evidence,
+    intentDigest,
+  }
+}
+
+/**
+ * The caller owns the project and acting credential leases. It supplies a
+ * fresh authorization check on the exact intent before the transaction and
+ * before commit. The caller can send one bounded request after a confirmed
+ * dispatch transition and an immediate recheck of those same leases.
+ * @param {ReturnType<typeof personalAppendContext>} context
+ * @param {AuthorizePersonalAppend} authorize
+ * @param {RefLedgerFilter} prior
+ * @param {RefLedgerUpdate} change
+ */
+async function writePersonalAppend(context, authorize, prior, change) {
+  const { intent, project, ledger } = context
+  if ((await authorize(intent)) !== true) return false
+  return withPersonalMergeTransaction(
+    async options => {
+      const owned = await GitHubSyncProjectStates.exists(project)
+        .session(options.session)
+        .maxTimeMS(options.maxTimeMS)
+      if (!owned) return false
+      const changed = await GitHubSyncRefUpdateLedgers.updateOne(
+        { ...ledger, ...prior },
+        change,
+        options
+      )
+      return changed.acknowledged && changed.modifiedCount === 1
+    },
+    () => authorize(intent)
+  )
+}
+
+/** @param {PersonalAppendIntent} input @param {AuthorizePersonalAppend} authorize */
+function preparePersonalAppend(input, authorize) {
+  const context = personalAppendContext(input)
+  const { evidence, intentDigest } = context
+  return writePersonalAppend(
+    context,
+    authorize,
+    {
+      'personal.append': { $exists: false },
+      'lastPersonalAppendOutcome.attemptId': { $ne: context.intent.attemptId },
+    },
+    {
+      $set: {
+        'personal.append': { ...evidence, intentDigest, phase: 'prepared' },
+      },
+    }
+  )
+}
+
+/** @param {PersonalAppendIntent} input @param {AuthorizePersonalAppend} authorize */
+function beginPersonalAppend(input, authorize) {
+  const context = personalAppendContext(input)
+  return writePersonalAppend(
+    context,
+    authorize,
+    {
+      'personal.append.intentDigest': context.intentDigest,
+      'personal.append.phase': 'prepared',
+      'personal.append.commitOid': { $exists: false },
+    },
+    { $set: { 'personal.append.phase': 'dispatching' } }
+  )
+}
+
+/** @param {PersonalAppendIntent} intent @param {string} commitOid */
+function validatePersonalAppendCommit(intent, commitOid) {
+  if (
+    !sha.safeParse(commitOid).success ||
+    commitOid.length !== intent.expectedHead.length ||
+    commitOid === intent.expectedHead
+  )
+    throw new OError('Invalid personal GitHub append commit', { status: 400 })
+}
+
+/**
+ * Persist a provider result that the caller has verified independently.
+ * @param {PersonalAppendIntent} input
+ * @param {string} commitOid
+ * @param {AuthorizePersonalAppend} authorize
+ */
+function verifyPersonalAppend(input, commitOid, authorize) {
+  const context = personalAppendContext(input)
+  validatePersonalAppendCommit(context.intent, commitOid)
+  return writePersonalAppend(
+    context,
+    authorize,
+    {
+      'personal.append.intentDigest': context.intentDigest,
+      'personal.append.phase': 'dispatching',
+      'personal.append.commitOid': { $exists: false },
+    },
+    {
+      $set: {
+        'personal.append.phase': 'verified',
+        'personal.append.commitOid': commitOid,
+      },
+    }
+  )
+}
+
+/**
+ * @param {ReturnType<typeof personalAppendContext>} context
+ * @param {string | null} commitOid
+ * @param {AuthorizePersonalAppend} authorize
+ */
+async function settlePersonalAppend(context, commitOid, authorize) {
+  const { intent, project, ledger, intentDigest } = context
+  if ((await authorize(intent)) !== true) return false
+  const { projectId, linkId, attemptId } = intent
+  const checkpoint =
+    commitOid === null
+      ? {}
+      : {
+          $set: {
+            lastSyncCommit: commitOid,
+            lastSyncVersion: intent.intendedVersion,
+          },
+        }
+  return withPersonalMergeTransaction(
+    async options => {
+      const link = await GitHubSyncProjectStates.updateOne(
+        project,
+        {
+          ...checkpoint,
+          $unset: { personalMergeId: '' },
+        },
+        options
+      )
+      if (!link.acknowledged || link.modifiedCount !== 1) return false
+      const saved = await GitHubSyncRefUpdateLedgers.updateOne(
+        {
+          ...ledger,
+          'personal.append.intentDigest': intentDigest,
+          'personal.append.phase': commitOid === null ? 'prepared' : 'verified',
+          'personal.append.commitOid': commitOid ?? { $exists: false },
+        },
+        {
+          $set: {
+            lastPersonalAppendOutcome: {
+              projectId,
+              linkId,
+              attemptId,
+              intentDigest,
+              outcome: commitOid === null ? 'not-dispatched' : 'confirmed',
+              ...(commitOid !== null && { commitOid }),
+              finishedAt: new Date(),
+            },
+          },
+          $unset: { personal: '' },
+        },
+        options
+      )
+      return saved.acknowledged && saved.modifiedCount === 1
+    },
+    () => authorize(intent)
+  )
+}
+
+/** @param {PersonalAppendIntent} input @param {string} commitOid @param {AuthorizePersonalAppend} authorize */
+function finishPersonalAppend(input, commitOid, authorize) {
+  const context = personalAppendContext(input)
+  validatePersonalAppendCommit(context.intent, commitOid)
+  return settlePersonalAppend(context, commitOid, authorize)
+}
+
+/** @param {PersonalAppendIntent} input @param {AuthorizePersonalAppend} authorize */
+function retirePreparedPersonalAppend(input, authorize) {
+  return settlePersonalAppend(personalAppendContext(input), null, authorize)
 }
 
 /**
@@ -462,6 +699,31 @@ const refTarget = z.strictObject({
 })
 const objectId = z.string().regex(/^[0-9a-f]{24}$/)
 const sha = z.string().regex(/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/)
+const personalAppendIntent = z.strictObject({
+  projectId: objectId,
+  linkId: objectId,
+  attemptId: z.uuid(),
+  repoId: z.number().int().positive(),
+  repoFullName: z
+    .string()
+    .max(140)
+    .refine(name => repositoryRoute(name) !== null),
+  defaultBranchName: z
+    .string()
+    .refine(branch => fullRef.safeParse(`refs/heads/${branch}`).success),
+  storedRepoId: z.number().int().positive().nullish(),
+  repositoryNodeId,
+  refNodeId: repositoryNodeId,
+  ownerId: objectId,
+  ownershipRevision: z.uuid().nullable(),
+  actorId: objectId,
+  connectionGeneration: z.uuid(),
+  expectedHead: sha,
+  expectedVersion: z.number().int().nonnegative(),
+  intendedVersion: z.number().int().positive(),
+  expectedTreeOid: sha,
+  snapshotDigest: z.string().regex(/^[a-f0-9]{64}$/),
+})
 const refUpdateIntent = refTarget.extend({
   attemptId: z.uuid(),
   projectId: objectId,
@@ -758,6 +1020,11 @@ export default {
   claimPersonalMerge,
   updatePersonalMergeCheckpoint,
   releasePersonalMerge,
+  preparePersonalAppend,
+  beginPersonalAppend,
+  verifyPersonalAppend,
+  finishPersonalAppend,
+  retirePreparedPersonalAppend,
   markPersonalPreviewDiverged,
   claimProjectExport,
   releaseProjectExport,

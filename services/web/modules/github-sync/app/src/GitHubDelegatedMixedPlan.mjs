@@ -1,10 +1,11 @@
 // @ts-check
-import { createHash } from 'node:crypto'
 import { z } from 'zod'
 
 import FileTypeManager from '../../../../app/src/Features/Uploads/FileTypeManager.mjs'
 import {
   gitBlobSha,
+  gitPathOrder,
+  gitTreeSha,
   maxSnapshotBlobBytes,
   snapshotContentDigest,
 } from './GitHubAppSnapshotReader.mjs'
@@ -38,62 +39,6 @@ const decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
 
 /** @typedef {import('./GitHubAppSnapshotReader.mjs').SnapshotTreeEntry} TreeEntry */
 /** @typedef {{path: string, docId: string, version: number, baseSha: string, localSha: string, remoteSha: string, resultSha: string}} DocumentChange */
-
-/** @param {string} a @param {string} b */
-function pathOrder(a, b) {
-  return Buffer.compare(Buffer.from(a), Buffer.from(b))
-}
-
-/**
- * Build the SHA-1 Git tree object IDs from the complete flattened tree. For
- * the pinned source trees also verify every declared subtree object identity.
- * @param {TreeEntry[]} entries
- * @param {boolean} verifyDirectories
- */
-function gitTreeSha(entries, verifyDirectories) {
-  /** @type {Map<string, TreeEntry[]>} */
-  const children = new Map([['', []]])
-  for (const entry of entries) {
-    if (entry.type === 'tree') children.set(entry.path, [])
-  }
-  for (const entry of entries) {
-    const parent = children.get(
-      entry.path.slice(0, Math.max(0, entry.path.lastIndexOf('/')))
-    )
-    if (!parent) return null
-    parent.push(entry)
-  }
-  /** @type {Map<string, string>} */
-  const hashes = new Map()
-  for (const [directory, entries] of [...children].sort(
-    ([a], [b]) => b.length - a.length
-  )) {
-    const slash = directory.length ? directory.length + 1 : 0
-    const sorted = entries
-      .map(entry => ({
-        entry,
-        name: entry.path.slice(slash),
-        sortName: entry.path.slice(slash) + (entry.type === 'tree' ? '/' : ''),
-      }))
-      .sort((a, b) => pathOrder(a.sortName, b.sortName))
-    const parts = []
-    for (const { entry, name } of sorted) {
-      const sha = entry.type === 'tree' ? hashes.get(entry.path) : entry.sha
-      if (!sha || (verifyDirectories && sha !== entry.sha)) return null
-      const mode = entry.type === 'tree' ? '40000' : entry.mode
-      parts.push(Buffer.from(`${mode} ${name}\0`), Buffer.from(sha, 'hex'))
-    }
-    const tree = Buffer.concat(parts)
-    hashes.set(
-      directory,
-      createHash('sha1')
-        .update(`tree ${tree.length}\0`)
-        .update(tree)
-        .digest('hex')
-    )
-  }
-  return hashes.get('') ?? null
-}
 
 /**
  * @param {() => Promise<Buffer>} read
@@ -172,7 +117,7 @@ export async function planDelegatedMixedDocuments(input) {
     [...current].map(([path, { sha }]) => [path, sha])
   )
   const resultHashes = new Map(localHashes)
-  for (const path of [...base.keys()].sort(pathOrder)) {
+  for (const path of [...base.keys()].sort(gitPathOrder)) {
     const before = base.get(path)
     const after = remote.get(path)
     const local = current.get(path)

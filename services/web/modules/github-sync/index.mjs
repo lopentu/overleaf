@@ -23,18 +23,21 @@ if (process.env.GITHUB_SYNC_ENABLED?.toLowerCase() === 'true') {
   const installationClient = await loadGitHubAppInstallationClient(process.env)
   GitHubDelegatedSync.configureInstallationClient(installationClient)
   const siteUrl = Settings.siteUrl.replace(/\/+$/, '') || 'http://localhost'
+  const delegatedWritesEnabled =
+    installationClient !== undefined &&
+    process.env.GITHUB_SYNC_DELEGATED_WRITES_ENABLED === 'true'
   Settings.githubSync = {
     clientID: process.env.GITHUB_SYNC_CLIENT_ID,
     clientSecret: process.env.GITHUB_SYNC_CLIENT_SECRET,
     callbackURL: `${siteUrl}/user/github-sync/oauth2/callback`,
     projectDelegationEnabled: installationClient !== undefined,
-    projectDelegationWritesEnabled:
-      installationClient !== undefined &&
-      process.env.GITHUB_SYNC_DELEGATED_WRITES_ENABLED === 'true',
+    projectDelegationWritesEnabled: delegatedWritesEnabled,
     projectDelegationMixedWritesEnabled:
-      installationClient !== undefined &&
-      process.env.GITHUB_SYNC_DELEGATED_WRITES_ENABLED === 'true' &&
+      delegatedWritesEnabled &&
       process.env.GITHUB_SYNC_DELEGATED_MIXED_WRITES_ENABLED === 'true',
+    personalAppendEnabled:
+      delegatedWritesEnabled &&
+      process.env.GITHUB_SYNC_PERSONAL_APPEND_ENABLED === 'true',
   }
 
   // Delete project sync state from mongo (hook 'projectExpired')
