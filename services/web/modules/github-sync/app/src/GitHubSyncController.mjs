@@ -130,33 +130,31 @@ async function oauth2Callback(req, res) {
   let token
   try {
     token = await api.exchangeCodeForToken(code)
-    if (!token) {
-      HttpErrorHandler.badRequest(
-        req,
-        res,
-        'Failed to obtain access token from Git server'
-      )
-      return
-    }
-  } catch (error) {
-    const info = OError.getFullInfo(error)
-    logger.error(OError.getFullStack(error))
-    logger.error(
-      { info, userId },
+  } catch {
+    logger.error({ userId }, 'Failed to obtain access token from Git server')
+  }
+  if (!token) {
+    HttpErrorHandler.badRequest(
+      req,
+      res,
       'Failed to obtain access token from Git server'
     )
-    HttpErrorHandler.badRequest(req, res, error.message || 'Bad request')
     return
   }
 
   try {
     await TokenManager.saveUserToken(userId, token)
-  } catch (err) {
-    const info = OError.getFullInfo(err)
-    const errStatus = info?.status || 500
-    logger.error(OError.getFullStack(err))
-    logger.error({ info, userId }, 'Error saving user token')
-    HttpErrorHandler.handleErrorByStatusCode(req, res, err, errStatus)
+  } catch (error) {
+    const originalStatus = OError.getFullInfo(error)?.status
+    const status =
+      Number.isInteger(originalStatus) &&
+      originalStatus >= 400 &&
+      originalStatus <= 599
+        ? originalStatus
+        : 500
+    const failure = new OError('GitHub credential storage failed', { status })
+    logger.error({ userId, status }, 'Error saving user token')
+    HttpErrorHandler.handleErrorByStatusCode(req, res, failure, status)
     return
   }
 

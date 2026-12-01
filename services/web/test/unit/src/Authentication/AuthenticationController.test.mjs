@@ -683,6 +683,56 @@ describe('AuthenticationController', function () {
     })
   })
 
+  describe('anonymous provider OAuth callback login', function () {
+    for (const entryPoint of ['route', 'global']) {
+      for (const acceptsJson of [false, true]) {
+        it(`keeps ${entryPoint} ${acceptsJson ? 'JSON' : 'HTML'} login free of callback credentials`, function (ctx) {
+          const path =
+            entryPoint === 'route'
+              ? '/user/github-sync/oauth2/callback'
+              : '/USER/ZOTERO/OAUTH/CALLBACK/'
+          const marker = 'SYNTHETIC_CALLBACK_QUERY_MARKER'
+          ctx.req._parsedUrl.pathname = path
+          ctx.req.path = path
+          ctx.req.url = `${path}?state=${marker}&code=${marker}`
+          ctx.req.originalUrl = ctx.req.url
+          ctx.req.query = { state: marker, code: marker }
+          ctx.req.session = {}
+          ctx.SessionManager.isUserLoggedIn = sinon.stub().returns(false)
+          ctx.acceptsJson.returns(acceptsJson)
+          const middleware =
+            entryPoint === 'route'
+              ? ctx.AuthenticationController.requireLogin({
+                  discardReturnUrl: true,
+                })
+              : ctx.AuthenticationController.requireGlobalLogin
+          const setRedirect = sinon.spy(
+            ctx.AuthenticationController,
+            'setRedirectInSession'
+          )
+          try {
+            middleware(ctx.req, ctx.res, ctx.next)
+            if (acceptsJson) {
+              expect(ctx.res.statusCode).to.equal(401)
+              expect(ctx.res.headers['WWW-Authenticate']).to.equal(
+                'OverleafLogin'
+              )
+              expect(ctx.res.redirected).to.equal(false)
+            } else {
+              expect(ctx.res.redirectedTo).to.equal('/login')
+            }
+            expect(ctx.logger.debug).not.toHaveBeenCalled()
+            expect(setRedirect).not.to.have.been.called
+            expect(ctx.req.session).not.to.have.property('postLoginRedirect')
+            expect(ctx.next).not.to.have.been.called
+          } finally {
+            setRedirect.restore()
+          }
+        })
+      }
+    }
+  })
+
   describe('requireOauth', function () {
     beforeEach(function (ctx) {
       ctx.res.json = sinon.stub()

@@ -450,8 +450,10 @@ describe('GitHub OAuth access token renewal', () => {
 })
 
 describe('GitHub OAuth callback and unlink error responses', () => {
-  it('responds to the original OAuth provider error without forwarding a ReferenceError', async () => {
-    const error = new Error('synthetic provider rejection')
+  it('returns a generic OAuth error without logging the provider exception', async () => {
+    const marker = 'synthetic-provider-credential-marker'
+    const error = new Error(marker)
+    const logs = vi.spyOn(app.logger, 'error')
     vi.spyOn(app.api, 'exchangeCodeForToken').mockRejectedValue(error)
     const req = makeRequest()
     const res = makeResponse()
@@ -459,7 +461,10 @@ describe('GitHub OAuth callback and unlink error responses', () => {
     await app.controller.oauth2Callback(req, res, next)
     expect(next).not.toHaveBeenCalled()
     expect(res.status).toHaveBeenCalledExactlyOnceWith(400)
-    expect(res.json).toHaveBeenCalledExactlyOnceWith({ message: error.message })
+    expect(res.json).toHaveBeenCalledExactlyOnceWith({
+      message: 'Failed to obtain access token from Git server',
+    })
+    expect(JSON.stringify(logs.mock.calls)).not.toContain(marker)
     expect(app.credentials.findOneAndUpdate).not.toHaveBeenCalled()
     expect(res.redirect).not.toHaveBeenCalled()
     expect(app.validateToken).toHaveBeenCalledExactlyOnceWith(
@@ -487,14 +492,24 @@ describe('GitHub OAuth callback and unlink error responses', () => {
   })
 
   it('preserves a credential update failure and its status without redirecting', async () => {
-    const error = new OError('synthetic update failure', { status: 503 })
+    const marker = 'synthetic-storage-credential-marker'
+    const error = new OError(marker, { status: 503, value: marker })
+    const logs = vi.spyOn(app.logger, 'error')
     app.credentials.findOneAndUpdate.mockRejectedValue(error)
     const req = makeRequest()
     const res = makeResponse()
     const next = vi.fn()
     await app.controller.oauth2Callback(req, res, next)
     expect(next).not.toHaveBeenCalled()
-    expect(req.logger.addFields).toHaveBeenCalledExactlyOnceWith({ err: error })
+    expect(req.logger.addFields).toHaveBeenCalledExactlyOnceWith({
+      err: expect.objectContaining({
+        message: 'GitHub credential storage failed',
+      }),
+    })
+    expect(JSON.stringify(req.logger.addFields.mock.calls)).not.toContain(
+      marker
+    )
+    expect(JSON.stringify(logs.mock.calls)).not.toContain(marker)
     expect(res.status).toHaveBeenCalledExactlyOnceWith(503)
     expect(res.redirect).not.toHaveBeenCalled()
   })

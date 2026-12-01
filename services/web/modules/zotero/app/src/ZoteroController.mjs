@@ -16,18 +16,21 @@ async function oauth(req, res) {
       userId: String(SessionManager.getLoggedInUserId(req.session)),
       token: requestToken.oauth_token,
       tokenSecret: requestToken.oauth_token_secret,
-      isPopup
+      isPopup,
     }
 
     const authUrl = ZoteroOAuth.getAuthorizationUrl(requestToken.oauth_token)
     res.redirect(authUrl)
-
   } catch (err) {
     logger.error(OError.getFullStack(err))
     const info = OError.getFullInfo(err)
-    logger.error({ info }, "Failed to start Zotero authorization")
+    logger.error({ info }, 'Failed to start Zotero authorization')
 
-    HttpErrorHandler.badRequest(req, res, 'Failed to start Zotero authorization')
+    HttpErrorHandler.badRequest(
+      req,
+      res,
+      'Failed to start Zotero authorization'
+    )
     return
   }
 }
@@ -35,10 +38,7 @@ async function oauth(req, res) {
 async function oauthCallback(req, res) {
   const userId = SessionManager.getLoggedInUserId(req.session)
 
-  const {
-    oauth_token: oauthToken,
-    oauth_verifier: oauthVerifier,
-  } = req.query
+  const { oauth_token: oauthToken, oauth_verifier: oauthVerifier } = req.query
 
   const saved = req.session.zoteroOAuth
   delete req.session.zoteroOAuth
@@ -49,19 +49,20 @@ async function oauthCallback(req, res) {
   }
 
   try {
-    const { accessToken, zoteroUserId } = await ZoteroOAuth.exchangeRequestTokenForAccessToken(
-      oauthToken,
-      saved.tokenSecret,
-      oauthVerifier,
-    )
+    const { accessToken, zoteroUserId } =
+      await ZoteroOAuth.exchangeRequestTokenForAccessToken(
+        oauthToken,
+        saved.tokenSecret,
+        oauthVerifier
+      )
     await TokenManager.storeCredentials(userId, accessToken, zoteroUserId)
-
-  } catch (err) {
-    logger.error(OError.getFullStack(err))
-    const info = OError.getFullInfo(err)
-    logger.error({ info }, 'Failed to obtain Zotero access token')
-
-    HttpErrorHandler.badRequest(req, res, 'Failed to obtain Zotero access token')
+  } catch {
+    logger.error({ userId }, 'Failed to obtain Zotero access token')
+    HttpErrorHandler.badRequest(
+      req,
+      res,
+      'Failed to obtain Zotero access token'
+    )
     return
   }
 
@@ -89,9 +90,10 @@ async function oauthCallback(req, res) {
         <script nonce="${nonce}">
           const channel = new BroadcastChannel('zotero')
           channel.postMessage({ type: 'zotero-linked' })
-          ${saved.isPopup
-            ? 'window.close()'
-            : "location.href = '/user/settings#references'"
+          ${
+            saved.isPopup
+              ? 'window.close()'
+              : "location.href = '/user/settings#references'"
           }
         </script>
       </body>
@@ -109,12 +111,11 @@ async function getConnectionStatus(req, res) {
   try {
     const isConnected = await ZoteroApiClient.getConnectionStatus(userId)
     res.json(isConnected)
-
   } catch (err) {
     const info = OError.getFullInfo(err)
     const errStatus = info?.status || 500
     logger.error(OError.getFullStack(err))
-    logger.error({ info }, "failed to check user connection")
+    logger.error({ info }, 'failed to check user connection')
     return res.status(errStatus).json({ message: err.message })
   }
 }
@@ -132,7 +133,7 @@ async function getGroups(req, res) {
     const info = OError.getFullInfo(err)
     const errStatus = info?.status || 500
     logger.error(OError.getFullStack(err))
-    logger.error({ info }, "failed to get user groups")
+    logger.error({ info }, 'failed to get user groups')
     return res.status(errStatus).json({ message: err.message })
   }
 }
@@ -171,7 +172,7 @@ async function unlink(req, res) {
     const info = OError.getFullInfo(err)
     const errStatus = info?.status || 500
     logger.error(OError.getFullStack(err))
-    logger.error({ info }, "error unlinking Zotero account")
+    logger.error({ info }, 'error unlinking Zotero account')
     return res.status(errStatus).json({ message: err.message })
   }
 }
@@ -182,5 +183,5 @@ export default {
   getConnectionStatus,
   getGroups,
   getCollections,
-  unlink
+  unlink,
 }

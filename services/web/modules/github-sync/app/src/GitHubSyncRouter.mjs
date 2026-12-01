@@ -17,7 +17,7 @@ export default {
     // callback for GitHub OAuth flow
     webRouter.get(
       '/user/github-sync/oauth2/callback',
-      AuthenticationController.requireLogin(),
+      AuthenticationController.requireLogin({ discardReturnUrl: true }),
       GitHubSyncController.oauth2Callback
     )
 

@@ -21,7 +21,7 @@ export default {
       '/user/zotero',
       AuthenticationController.requireLogin(),
       ZoteroController.unlink
-   )
+    )
     webRouter.get(
       '/user/zotero/status',
       AuthenticationController.requireLogin(),
@@ -36,11 +36,8 @@ export default {
     // callback for Zotero OAuth flow
     webRouter.get(
       '/user/zotero/oauth/callback',
-      AuthenticationController.requireLogin(),
+      AuthenticationController.requireLogin({ discardReturnUrl: true }),
       ZoteroController.oauthCallback
     )
-
-
-
   },
 }
