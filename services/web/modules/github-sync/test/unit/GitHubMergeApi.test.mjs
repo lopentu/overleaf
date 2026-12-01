@@ -40,6 +40,126 @@ beforeEach(async () => {
 })
 
 describe('GitHub merge response and export visibility', () => {
+  it('only verifies a guarded ref update at the same immutable repository node and branch', async () => {
+    const identity = {
+      id: 42,
+      node_id: 'R_synthetic',
+      full_name: repo,
+      default_branch: 'main',
+      archived: false,
+      disabled: false,
+    }
+    test.fetchJson.mockResolvedValueOnce(identity)
+    const target = await test.api.getPersonalRefTarget(token, repo, 'main')
+    assert.ok(target)
+    expect(target).toEqual({
+      repoId: 42,
+      repositoryNodeId: 'R_synthetic',
+      repoFullName: repo,
+      defaultBranchName: 'main',
+    })
+    test.fetchJson.mockImplementationOnce(async (_, options) => ({
+      data: {
+        updateRefs: {
+          clientMutationId: options.json.variables.input.clientMutationId,
+        },
+      },
+    }))
+    test.fetchJson.mockResolvedValueOnce({
+      data: {
+        node: {
+          id: 'R_other',
+          nameWithOwner: repo,
+          defaultBranchRef: { prefix: 'refs/heads/', name: 'main' },
+          ref: { prefix: 'refs/heads/', name: 'main', target: { oid: head } },
+        },
+      },
+    })
+    await assert.rejects(
+      test.api.updatePersonalRef(token, target, 'main', source, head),
+      /outcome could not be verified/
+    )
+    const [, dispatch] = test.fetchJson.mock.calls[1]
+    expect(dispatch.redirect).toBe('error')
+    expect(dispatch.json.variables.input).toMatchObject({
+      repositoryId: 'R_synthetic',
+      refUpdates: [
+        {
+          name: 'refs/heads/main',
+          beforeOid: source,
+          afterOid: head,
+          force: false,
+        },
+      ],
+    })
+    expect(test.fetchJson.mock.calls[2][1].json.variables.repositoryId).toBe(
+      'R_synthetic'
+    )
+    expect(test.fetchJson).toHaveBeenCalledTimes(3)
+  })
+
+  it('classifies a readback conflict as an uncertain dispatched ref update', async () => {
+    const target = {
+      repoId: 42,
+      repositoryNodeId: 'R_synthetic',
+      repoFullName: repo,
+      defaultBranchName: 'main',
+    }
+    test.fetchJson.mockImplementationOnce(async (_, options) => ({
+      data: {
+        updateRefs: {
+          clientMutationId: options.json.variables.input.clientMutationId,
+        },
+      },
+    }))
+    test.fetchJson.mockRejectedValueOnce(
+      new test.RequestFailedError(409, 'synthetic readback conflict')
+    )
+    await assert.rejects(
+      test.api.updatePersonalRef(token, target, 'main', source, head),
+      /ref outcome could not be verified/
+    )
+    expect(
+      test.fetchJson.mock.calls.map(([, request]) => request.json.operationName)
+    ).toEqual(['UpdatePersonalRef', 'ReadPersonalRef'])
+  })
+
+  it('verifies an immutable-node personal merge before returning its commit', async () => {
+    const target = {
+      repoId: 42,
+      repositoryNodeId: 'R_synthetic',
+      repoFullName: repo,
+      defaultBranchName: 'main',
+    }
+    test.fetchJson.mockImplementationOnce(async (_, options) => ({
+      data: {
+        mergeBranch: {
+          clientMutationId: options.json.variables.input.clientMutationId,
+          mergeCommit: { oid: head },
+        },
+      },
+    }))
+    test.fetchJson.mockResolvedValueOnce({
+      data: {
+        node: {
+          id: target.repositoryNodeId,
+          nameWithOwner: repo,
+          defaultBranchRef: { prefix: 'refs/heads/', name: 'main' },
+          ref: { prefix: 'refs/heads/', name: 'main', target: { oid: head } },
+        },
+      },
+    })
+    expect(await test.api.mergePersonalRef(token, target, 'main', source)).toBe(
+      head
+    )
+    expect(test.fetchJson.mock.calls[0][1].json.variables.input).toMatchObject({
+      repositoryId: target.repositoryNodeId,
+      base: 'main',
+      head: source,
+    })
+    expect(test.fetchJson).toHaveBeenCalledTimes(2)
+  })
+
   it('keeps delegated preview requests on the exact ref with no redirects', async () => {
     const branch = 'release/main'
     const delegatedPreview = { delegatedPreview: true }

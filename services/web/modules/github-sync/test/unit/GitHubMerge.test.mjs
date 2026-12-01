@@ -10,6 +10,12 @@ const docId = '507f1f77bcf86cd799439013'
 const token = 'synthetic-provider-token'
 const repo = 'test-account/disposable'
 const branch = 'main'
+const boundTarget = {
+  repoId: 42,
+  repositoryNodeId: 'R_synthetic',
+  repoFullName: repo,
+  defaultBranchName: branch,
+}
 const prior = 'a'.repeat(40)
 const remote = 'b'.repeat(40)
 const local = 'c'.repeat(40)
@@ -62,10 +68,16 @@ async function setup() {
     claimPersonalMerge: vi.fn(),
     releasePersonalMerge: vi.fn(),
     getRefUpdateLedger: vi.fn(),
+    hasActiveRefReservation: vi.fn().mockResolvedValue(false),
+    updatePersonalMergeCheckpoint: vi.fn().mockResolvedValue(true),
   }
   const provider = {
     maxConcurrency: 2,
     getRepositoryImportId: vi.fn().mockResolvedValue(42),
+    getPersonalRefTarget: vi.fn().mockResolvedValue(boundTarget),
+    getPersonalRefHead: vi.fn().mockResolvedValue(remote),
+    updatePersonalRef: vi.fn().mockResolvedValue(undefined),
+    mergePersonalRef: vi.fn().mockResolvedValue(integrated),
     getBranchHead: vi.fn().mockResolvedValue(remote),
     isCommitIncluded: vi.fn().mockResolvedValue(false),
     getCommitTree: vi.fn().mockResolvedValue('base-tree'),
@@ -180,6 +192,143 @@ beforeEach(async () => {
 })
 
 describe('GitHub merge and recovery', () => {
+  it('rejects a stale stored repository ID before reserving or using the linked repo', async () => {
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue({
+      ...state,
+      _id: 'e'.repeat(24),
+      repoId: 51,
+    })
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /repository identity/i
+    )
+    expect(test.provider.getPersonalRefTarget).toHaveBeenCalledExactlyOnceWith(
+      token,
+      repo,
+      branch
+    )
+    expect(test.store.claimPersonalMerge).not.toHaveBeenCalled()
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+    expect(test.provider.getPersonalRefHead).not.toHaveBeenCalled()
+  })
+
+  it('keeps both reservations on an ambiguous ref update, without retrying it', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    test.provider.getBranchHead.mockResolvedValue(prior)
+    test.provider.getPersonalRefHead.mockResolvedValue(prior)
+    const error = new test.ProviderRequestError(
+      'synthetic lost provider reply',
+      { status: 504 }
+    )
+    test.provider.updateBranch.mockRejectedValue(error)
+    test.provider.updatePersonalRef.mockRejectedValue(error)
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /lost provider reply/
+    )
+    expect(test.provider.updatePersonalRef).toHaveBeenCalledExactlyOnceWith(
+      token,
+      boundTarget,
+      branch,
+      prior,
+      local
+    )
+    expect(test.provider.updateBranch).not.toHaveBeenCalled()
+    expect(test.provider.mergePersonalRef).not.toHaveBeenCalled()
+    expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+  })
+
+  it('keeps disabled legacy sync behind a durable reservation from another project', async () => {
+    test.store.hasActiveRefReservation.mockResolvedValue(true)
+    test.store.getRefUpdateLedger.mockResolvedValue({
+      personal: { projectId: 'e'.repeat(24) },
+    })
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /ref requires settlement/i
+    )
+    expect(test.provider.getPersonalRefTarget).toHaveBeenCalledExactlyOnceWith(
+      token,
+      repo,
+      branch
+    )
+    expect(test.store.getRefUpdateLedger).toHaveBeenCalledExactlyOnceWith(
+      42,
+      'refs/heads/main'
+    )
+    expect(test.store.claimPersonalMerge).not.toHaveBeenCalled()
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+  })
+
+  it('releases an owned reservation on a pre-mutation failure', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    test.provider.getPersonalRefHead.mockRejectedValue(
+      new Error('synthetic read failed')
+    )
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /read failed/
+    )
+    expect(test.store.releasePersonalMerge).toHaveBeenCalledOnce()
+    expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
+  })
+
+  it('retains the reservation when the owned local checkpoint cannot be verified', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.provider.getPersonalRefHead.mockResolvedValue(prior)
+    test.store.updatePersonalMergeCheckpoint.mockResolvedValue(false)
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /personal GitHub sync/i
+    )
+    expect(test.provider.updatePersonalRef).toHaveBeenCalledOnce()
+    expect(test.store.updatePersonalMergeCheckpoint).toHaveBeenCalledOnce()
+    expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+  })
+
+  it('keeps disabled idle legacy sync on the existing provider path without a reservation', async () => {
+    test.history.latestVersion.mockResolvedValue(1)
+    test.provider.getBranchHead.mockResolvedValue(prior)
+    await test.doGitMerge(userId, projectId, 'fixture')
+    expect(test.provider.getPersonalRefTarget).not.toHaveBeenCalled()
+    expect(test.store.claimPersonalMerge).not.toHaveBeenCalled()
+    expect(test.provider.getBranchHead).toHaveBeenCalledExactlyOnceWith(
+      token,
+      repo,
+      branch
+    )
+  })
+
   it('keeps the exact durable personal attempt until personal execution finishes', async () => {
     const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
     test.settings.githubSync.projectDelegationWritesEnabled = true
@@ -209,10 +358,12 @@ describe('GitHub merge and recovery', () => {
     )
     expect(
       test.store.claimPersonalMerge.mock.invocationCallOrder[0]
-    ).toBeLessThan(test.provider.getBranchHead.mock.invocationCallOrder[0])
+    ).toBeLessThan(test.provider.getPersonalRefHead.mock.invocationCallOrder[0])
     expect(
       test.store.releasePersonalMerge.mock.invocationCallOrder[0]
-    ).toBeGreaterThan(test.provider.getBranchHead.mock.invocationCallOrder[0])
+    ).toBeGreaterThan(
+      test.provider.getPersonalRefHead.mock.invocationCallOrder[0]
+    )
   })
 
   it('refuses to resume a second personal sync over a surviving claim even when writes are disabled', async () => {
@@ -233,6 +384,7 @@ describe('GitHub merge and recovery', () => {
       ...state,
       repoId: 42,
     })
+    test.store.hasActiveRefReservation.mockResolvedValue(true)
     test.store.getRefUpdateLedger.mockResolvedValue({
       pending: { attemptId: 'fixture' },
     })
@@ -253,7 +405,7 @@ describe('GitHub merge and recovery', () => {
       test.doGitMerge(userId, projectId, ''),
       /personal GitHub sync/i
     )
-    expect(test.provider.getRepositoryImportId).toHaveBeenCalledExactlyOnceWith(
+    expect(test.provider.getPersonalRefTarget).toHaveBeenCalledExactlyOnceWith(
       token,
       repo,
       branch

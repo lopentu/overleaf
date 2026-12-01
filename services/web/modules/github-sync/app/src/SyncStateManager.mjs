@@ -256,7 +256,23 @@ async function removeProjectState(projectId) {
   return result
 }
 
-/** @typedef {{repoId: number, repoFullName: string, defaultBranchName: string, storedRepoId?: number}} PersonalRefBinding */
+/** @typedef {{repoId: number, repoFullName: string, defaultBranchName: string, storedRepoId?: number | null}} PersonalRefBinding */
+
+/** @param {PersonalRefBinding} binding */
+function personalLinkBinding({
+  repoFullName,
+  defaultBranchName,
+  storedRepoId,
+}) {
+  return {
+    repoFullName,
+    defaultBranchName,
+    repoId:
+      storedRepoId === null
+        ? { $type: 'null' }
+        : (storedRepoId ?? { $exists: false }),
+  }
+}
 
 /** @param {(options: {session: import('mongoose').ClientSession, maxTimeMS: number, runValidators: true}) => Promise<boolean>} operation */
 async function withPersonalMergeTransaction(operation) {
@@ -290,7 +306,7 @@ async function withPersonalMergeTransaction(operation) {
  * @param {PersonalRefBinding} binding
  */
 async function claimPersonalMerge(projectId, linkId, attemptId, binding) {
-  const { repoId, repoFullName, defaultBranchName, storedRepoId } = binding
+  const { repoId, defaultBranchName } = binding
   const key = refLedgerKey(repoId, `refs/heads/${defaultBranchName}`)
   const personal = {
     projectId: projectId.toString(),
@@ -303,9 +319,7 @@ async function claimPersonalMerge(projectId, linkId, attemptId, binding) {
         normalizeQuery({
           projectId,
           _id: linkId,
-          repoFullName,
-          defaultBranchName,
-          repoId: storedRepoId ?? { $exists: false },
+          ...personalLinkBinding(binding),
           pendingPull: { $exists: false },
           personalMergeId: { $exists: false },
         }),
@@ -332,6 +346,34 @@ async function claimPersonalMerge(projectId, linkId, attemptId, binding) {
   }
 }
 
+/**
+ * @param {ProjectId} projectId
+ * @param {CleanPullBaseline['_id']} linkId
+ * @param {string} attemptId
+ * @param {PersonalRefBinding} binding
+ * @param {Partial<ProjectState>} checkpoint
+ */
+async function updatePersonalMergeCheckpoint(
+  projectId,
+  linkId,
+  attemptId,
+  binding,
+  checkpoint
+) {
+  const result = await GitHubSyncProjectStates.updateOne(
+    normalizeQuery({
+      projectId,
+      _id: linkId,
+      ...personalLinkBinding(binding),
+      personalMergeId: attemptId,
+      pendingPull: { $exists: false },
+    }),
+    { $set: checkpoint },
+    { maxTimeMS: 3_000, runValidators: true, writeConcern: { w: 'majority' } }
+  )
+  return result.acknowledged && result.matchedCount === 1
+}
+
 /** @param {ProjectId} projectId @param {CleanPullBaseline['_id']} linkId @param {string} attemptId @param {PersonalRefBinding} binding */
 async function releasePersonalMerge(projectId, linkId, attemptId, binding) {
   const key = refLedgerKey(
@@ -340,7 +382,12 @@ async function releasePersonalMerge(projectId, linkId, attemptId, binding) {
   )
   return await withPersonalMergeTransaction(async options => {
     const project = await GitHubSyncProjectStates.updateOne(
-      normalizeQuery({ projectId, _id: linkId, personalMergeId: attemptId }),
+      normalizeQuery({
+        projectId,
+        _id: linkId,
+        ...personalLinkBinding(binding),
+        personalMergeId: attemptId,
+      }),
       { $unset: { personalMergeId: '' } },
       options
     )
@@ -531,6 +578,19 @@ function getRefUpdateLedger(repoId, ref) {
   return readRefUpdateLedger(refLedgerKey(repoId, ref))
 }
 
+/** @param {string} ref */
+async function hasActiveRefReservation(ref) {
+  return (
+    (await GitHubSyncRefUpdateLedgers.exists({
+      ref,
+      $or: [{ pending: { $exists: true } }, { personal: { $exists: true } }],
+    })
+      .read('primary')
+      .readConcern('majority')
+      .maxTimeMS(3_000)) !== null
+  )
+}
+
 /**
  * Only settle a matching attempt after an exact known outcome. A failed
  * acknowledgement can be checked against the latest durable terminal receipt.
@@ -696,12 +756,14 @@ export default {
   finishDelegatedPull,
   removeProjectState,
   claimPersonalMerge,
+  updatePersonalMergeCheckpoint,
   releasePersonalMerge,
   markPersonalPreviewDiverged,
   claimProjectExport,
   releaseProjectExport,
   claimRefUpdate,
   getRefUpdateLedger,
+  hasActiveRefReservation,
   finishRefUpdate,
   commitOutgoingCheckpoint,
   settleConfirmedOutgoingRef,

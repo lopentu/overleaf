@@ -31,6 +31,28 @@ import DocumentUpdaterHandler from '../../../../app/src/Features/DocumentUpdater
 
 const SyncLockManager = LockManager.withTimeout(300) // 5 min
 
+async function verifyPersonalRepository(token, link) {
+  const target = await api.getPersonalRefTarget(
+    token,
+    link.repoFullName,
+    link.defaultBranchName
+  )
+  if (!target || (link.repoId != null && link.repoId !== target.repoId))
+    throw new OError('GitHub repository identity could not be verified', {
+      status: 409,
+    })
+  return target
+}
+
+async function requireUnreservedRef(repoId, ref) {
+  const ledger = await SyncStateManager.getRefUpdateLedger(repoId, ref)
+  if (ledger?.pending || ledger?.personal)
+    throw new OError('GitHub ref requires settlement', {
+      status: 409,
+      githubDelegationProblem: 'ref-pending',
+    })
+}
+
 /**
  * @param {string} userId
  * @param {string} projectId
@@ -80,22 +102,12 @@ async function doPersonalMerge(
   if (!link) throw new GitNotLinkedError(projectId)
   requireNoPendingPull(link)
   requireNoPersonalMerge(link)
-  const { repoFullName, defaultBranchName } = link
-  const repoId =
-    link.repoId ??
-    (await api.getRepositoryImportId(
-      await TokenManager.getUserToken(userId),
-      repoFullName,
-      defaultBranchName
-    ))
-  if (repoId == null)
-    throw new OError('GitHub repository identity could not be verified', {
-      status: 409,
-    })
+  const token = await TokenManager.getUserToken(userId)
+  const target = await verifyPersonalRepository(token, link)
   const binding = {
-    repoId,
-    repoFullName,
-    defaultBranchName,
+    repoId: target.repoId,
+    repoFullName: target.repoFullName,
+    defaultBranchName: target.defaultBranchName,
     ...(link.repoId === undefined ? {} : { storedRepoId: link.repoId }),
   }
   const attemptId = randomUUID()
@@ -108,6 +120,24 @@ async function doPersonalMerge(
     ))
   )
     throw new GitHubPersonalMergePendingError()
+  let mutationStarted = false
+  const reservation = {
+    token,
+    target,
+    binding,
+    linkId: link._id,
+    attemptId,
+    markMutation: () => {
+      mutationStarted = true
+    },
+  }
+  const release = () =>
+    SyncStateManager.releasePersonalMerge(
+      projectId,
+      link._id,
+      attemptId,
+      binding
+    )
   let result
   try {
     result = await doGitMergeWithoutLock(
@@ -116,26 +146,14 @@ async function doPersonalMerge(
       message,
       claimConflictIsResolved,
       undefined,
-      attemptId
+      reservation
     )
   } catch (error) {
-    await SyncStateManager.releasePersonalMerge(
-      projectId,
-      link._id,
-      attemptId,
-      binding
-    ).catch(() => false)
+    // A failed request can hide a ref mutation or a partial local import.
+    if (!mutationStarted) await release().catch(() => false)
     throw error
   }
-  if (
-    !(await SyncStateManager.releasePersonalMerge(
-      projectId,
-      link._id,
-      attemptId,
-      binding
-    ))
-  )
-    throw new GitHubPersonalMergePendingError()
+  if (!(await release())) throw new GitHubPersonalMergePendingError()
   return result
 }
 
@@ -145,30 +163,37 @@ async function doGitMergeWithoutLock(
   message,
   claimConflictIsResolved,
   delegated,
-  personalMergeId
+  reservation
 ) {
   const storedState = await SyncStateManager.getProjectState(projectId)
   if (!storedState) throw new GitNotLinkedError(projectId)
   requireNoPendingPull(storedState)
-  requireNoPersonalMerge(storedState, personalMergeId)
+  requireNoPersonalMerge(storedState, reservation?.attemptId)
+  let guardedToken = reservation?.token
+  let target = reservation?.target
   if (
-    !delegated &&
-    !personalMergeId &&
-    storedState.repoId &&
-    storedState.defaultBranchName
-  ) {
-    const ledger = await SyncStateManager.getRefUpdateLedger(
-      storedState.repoId,
-      `refs/heads/${storedState.defaultBranchName}`
-    )
-    if (ledger?.pending || ledger?.personal)
-      throw new OError('GitHub ref requires settlement', {
-        status: 409,
-        githubDelegationProblem: 'ref-pending',
-      })
+    reservation &&
+    (storedState.personalMergeId !== reservation.attemptId ||
+      storedState._id.toString() !== reservation.linkId.toString() ||
+      storedState.repoId !== reservation.binding.storedRepoId ||
+      storedState.repoFullName !== target.repoFullName ||
+      storedState.defaultBranchName !== target.defaultBranchName)
+  )
+    throw new GitHubPersonalMergePendingError()
+  if (!delegated && !reservation && storedState.defaultBranchName) {
+    const ref = `refs/heads/${storedState.defaultBranchName}`
+    // A disabled writer must still respect any durable pre-rollback claim.
+    // This read does not resolve the provider identity on the normal idle path.
+    if (await SyncStateManager.hasActiveRefReservation(ref)) {
+      if (storedState.repoId)
+        await requireUnreservedRef(storedState.repoId, ref)
+      guardedToken = await TokenManager.getUserToken(userId)
+      target = await verifyPersonalRepository(guardedToken, storedState)
+      await requireUnreservedRef(target.repoId, ref)
+    }
   }
   // The stored ID is a Mongo ObjectId. The editor and updater use string IDs.
-  const projectSyncState = { ...storedState, projectId }
+  const projectSyncState = { ...storedState, projectId, reservation, target }
   const { repoFullName, defaultBranchName, mergeStatus, unmergedBranchName } =
     projectSyncState
 
@@ -191,7 +216,10 @@ async function doGitMergeWithoutLock(
   )
     return { mergeStatus, repoFullName, unmergedBranchName }
 
-  const token = delegated?.token ?? (await TokenManager.getUserToken(userId))
+  const token =
+    delegated?.token ??
+    guardedToken ??
+    (await TokenManager.getUserToken(userId))
   const checkOutgoingPaths = delegated ? requireDelegatedPaths : undefined
 
   // Finishing a retirement can change the history version used to plan import.
@@ -201,9 +229,9 @@ async function doGitMergeWithoutLock(
   await DocumentUpdaterHandler.promises.flushProjectToMongo(projectId)
 
   const currentVersion = await HistoryManager.latestVersion(projectId)
-  const defaultBranchHead = await api.getBranchHead(
+  const defaultBranchHead = await readSyncBranch(
+    projectSyncState,
     token,
-    repoFullName,
     defaultBranchName
   )
 
@@ -257,6 +285,44 @@ async function doGitMergeWithoutLock(
   }
 }
 
+function readSyncBranch(state, token, branch) {
+  return state.target
+    ? api.getPersonalRefHead(token, state.target, branch)
+    : api.getBranchHead(token, state.repoFullName, branch)
+}
+
+function updateSyncBranch(state, token, expectedHead, intendedHead) {
+  const { target, repoFullName, defaultBranchName, reservation } = state
+  reservation?.markMutation()
+  return target
+    ? api.updatePersonalRef(
+        token,
+        target,
+        defaultBranchName,
+        expectedHead,
+        intendedHead
+      )
+    : api.updateBranch(token, repoFullName, defaultBranchName, intendedHead)
+}
+
+async function saveSyncCheckpoint(state, checkpoint) {
+  const { projectId, reservation } = state
+  if (!reservation)
+    return SyncStateManager.updateProjectState(projectId, checkpoint)
+  reservation.markMutation()
+  const { linkId, attemptId, binding } = reservation
+  if (
+    !(await SyncStateManager.updatePersonalMergeCheckpoint(
+      projectId,
+      linkId,
+      attemptId,
+      binding,
+      checkpoint
+    ))
+  )
+    throw new GitHubPersonalMergePendingError()
+}
+
 // ----------- clean flow
 async function resolveCleanSyncState(
   token,
@@ -277,6 +343,7 @@ async function resolveCleanSyncState(
     // Need to apply only GH changes
     const lastSyncCommit = defaultBranchHead
     const lastSyncVersion = await applyGitSnapshotToProject({
+      reservation: projectSyncState.reservation,
       token,
       userId,
       projectId,
@@ -285,7 +352,7 @@ async function resolveCleanSyncState(
       expectedVersion: currentVersion,
     })
 
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       lastSyncVersion,
       lastSyncCommit,
     })
@@ -306,7 +373,7 @@ async function resolveCleanSyncState(
 
   if (!olBranchHead) {
     if (defaultBranchHead === projectSyncState.lastSyncCommit) {
-      await SyncStateManager.updateProjectState(projectId, {
+      await saveSyncCheckpoint(projectSyncState, {
         lastSyncVersion: currentVersion,
       })
       return null
@@ -314,6 +381,7 @@ async function resolveCleanSyncState(
 
     const lastSyncCommit = defaultBranchHead
     const lastSyncVersion = await applyGitSnapshotToProject({
+      reservation: projectSyncState.reservation,
       token,
       userId,
       projectId,
@@ -321,7 +389,7 @@ async function resolveCleanSyncState(
       lastSyncCommit,
       expectedVersion: currentVersion,
     })
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       lastSyncVersion,
       lastSyncCommit,
     })
@@ -332,10 +400,10 @@ async function resolveCleanSyncState(
   if (defaultBranchHead === projectSyncState.lastSyncCommit) {
     let fastForwarded = false
     try {
-      await api.updateBranch(
+      await updateSyncBranch(
+        projectSyncState,
         token,
-        repoFullName,
-        defaultBranchName,
+        defaultBranchHead,
         olBranchHead
       )
       fastForwarded = true
@@ -343,9 +411,9 @@ async function resolveCleanSyncState(
       const isConflict = err instanceof GitConflictError
       const isValidationError = OError.getFullInfo(err)?.status === 422
       if (!isConflict && !isValidationError) throw err
-      conflictBase = await api.getBranchHead(
+      conflictBase = await readSyncBranch(
+        projectSyncState,
         token,
-        repoFullName,
         defaultBranchName
       )
       if (!isConflict && conflictBase === defaultBranchHead) throw err
@@ -353,6 +421,7 @@ async function resolveCleanSyncState(
     if (fastForwarded) {
       const lastSyncCommit = olBranchHead
       const lastSyncVersion = await applyGitSnapshotToProject({
+        reservation: projectSyncState.reservation,
         token,
         userId,
         projectId,
@@ -360,7 +429,7 @@ async function resolveCleanSyncState(
         lastSyncCommit,
         expectedVersion: currentVersion,
       })
-      await SyncStateManager.updateProjectState(projectId, {
+      await saveSyncCheckpoint(projectSyncState, {
         lastSyncVersion,
         lastSyncCommit,
       })
@@ -370,14 +439,13 @@ async function resolveCleanSyncState(
 
   // FF failed, fallback to merge
   const { mergeCommit, tempBranchName, conflict } = await mergeWithTempBranch(
+    projectSyncState,
     token,
-    repoFullName,
-    defaultBranchName,
     olBranchHead
   )
 
   if (conflict) {
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       mergeStatus: 'conflict',
       lastSyncCommit: conflictBase,
       unmergedBranchName: tempBranchName,
@@ -388,6 +456,7 @@ async function resolveCleanSyncState(
   } else {
     const lastSyncCommit = mergeCommit
     const lastSyncVersion = await applyGitSnapshotToProject({
+      reservation: projectSyncState.reservation,
       token,
       userId,
       projectId,
@@ -395,7 +464,7 @@ async function resolveCleanSyncState(
       lastSyncCommit,
       expectedVersion: currentVersion,
     })
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       lastSyncVersion,
       lastSyncCommit,
     })
@@ -415,7 +484,6 @@ async function resolveConflictSyncState(
   const {
     projectId,
     repoFullName,
-    defaultBranchName,
     conflictVersion,
     unmergedBranchHead,
     unmergedBranchName,
@@ -442,6 +510,7 @@ async function resolveConflictSyncState(
   if (currentVersion === conflictVersion) {
     const lastSyncCommit = defaultBranchHead
     const lastSyncVersion = await applyGitSnapshotToProject({
+      reservation: projectSyncState.reservation,
       token,
       userId,
       projectId,
@@ -450,7 +519,7 @@ async function resolveConflictSyncState(
       expectedVersion: currentVersion,
     })
 
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       mergeStatus: 'clean',
       lastSyncVersion,
       lastSyncCommit,
@@ -480,6 +549,7 @@ async function resolveConflictSyncState(
     // nothing to push to GH
     const lastSyncCommit = defaultBranchHead
     const lastSyncVersion = await applyGitSnapshotToProject({
+      reservation: projectSyncState.reservation,
       token,
       userId,
       projectId,
@@ -488,7 +558,7 @@ async function resolveConflictSyncState(
       expectedVersion: currentVersion,
     })
 
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       mergeStatus: 'clean',
       lastSyncVersion,
       lastSyncCommit,
@@ -501,15 +571,14 @@ async function resolveConflictSyncState(
 
   // merge
   const { mergeCommit, tempBranchName, conflict } = await mergeWithTempBranch(
+    projectSyncState,
     token,
-    repoFullName,
-    defaultBranchName,
     newOlBranchHead
   )
 
   if (conflict) {
     // conflict must be resolved manually
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       mergeStatus: 'conflict',
       lastSyncCommit: defaultBranchHead,
       unmergedBranchName: tempBranchName,
@@ -521,6 +590,7 @@ async function resolveConflictSyncState(
     // merge succeeded
     const lastSyncCommit = mergeCommit
     const lastSyncVersion = await applyGitSnapshotToProject({
+      reservation: projectSyncState.reservation,
       token,
       userId,
       projectId,
@@ -528,7 +598,7 @@ async function resolveConflictSyncState(
       lastSyncCommit,
       expectedVersion: currentVersion,
     })
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       mergeStatus: 'clean',
       lastSyncVersion,
       lastSyncCommit,
@@ -551,12 +621,13 @@ async function resolveDetachedSyncState(
   message,
   checkOutgoingPaths
 ) {
-  const { projectId, repoFullName, defaultBranchName } = projectSyncState
+  const { projectId, repoFullName } = projectSyncState
 
   // No changes in OL: re-anchor
   if (currentVersion === projectSyncState.lastSyncVersion) {
     const lastSyncCommit = defaultBranchHead
     const lastSyncVersion = await applyGitSnapshotToProject({
+      reservation: projectSyncState.reservation,
       token,
       userId,
       projectId,
@@ -564,7 +635,7 @@ async function resolveDetachedSyncState(
       lastSyncCommit,
       expectedVersion: currentVersion,
     })
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       mergeStatus: 'clean',
       lastSyncVersion,
       lastSyncCommit,
@@ -607,7 +678,7 @@ async function resolveDetachedSyncState(
 
   // were any changes introduced in GH?
   if (!hasChanges) {
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       mergeStatus: 'clean',
       lastSyncVersion: currentVersion,
       lastSyncCommit: defaultBranchHead,
@@ -625,14 +696,15 @@ async function resolveDetachedSyncState(
         entries: cleanLocalEntries,
         message,
       })
-      await api.updateBranch(
+      await updateSyncBranch(
+        projectSyncState,
         token,
-        repoFullName,
-        defaultBranchName,
+        defaultBranchHead,
         lastSyncCommit
       )
     }
     const lastSyncVersion = await applyGitSnapshotToProject({
+      reservation: projectSyncState.reservation,
       token,
       userId,
       projectId,
@@ -640,7 +712,7 @@ async function resolveDetachedSyncState(
       lastSyncCommit,
       expectedVersion: currentVersion,
     })
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       mergeStatus: 'clean',
       lastSyncVersion,
       lastSyncCommit,
@@ -697,19 +769,18 @@ async function resolveDetachedSyncState(
   })
 
   // default branch: --- H --- B --- GH
-  await api.updateBranch(
+  await updateSyncBranch(
+    projectSyncState,
     token,
-    repoFullName,
-    defaultBranchName,
+    defaultBranchHead,
     remoteChangesCommit
   )
 
   // temp branch: --- H --- B --- OL
   // merge: default <- temp (GH <- OL)
   const { mergeCommit, tempBranchName, conflict } = await mergeWithTempBranch(
+    projectSyncState,
     token,
-    repoFullName,
-    defaultBranchName,
     olChangesCommit
   )
 
@@ -717,6 +788,7 @@ async function resolveDetachedSyncState(
   if (!conflict) {
     const lastSyncCommit = mergeCommit
     const lastSyncVersion = await applyGitSnapshotToProject({
+      reservation: projectSyncState.reservation,
       token,
       userId,
       projectId,
@@ -724,7 +796,7 @@ async function resolveDetachedSyncState(
       lastSyncCommit,
       expectedVersion: currentVersion,
     })
-    await SyncStateManager.updateProjectState(projectId, {
+    await saveSyncCheckpoint(projectSyncState, {
       mergeStatus: 'clean',
       lastSyncVersion,
       lastSyncCommit,
@@ -733,7 +805,7 @@ async function resolveDetachedSyncState(
   }
 
   // merge failed: must manually resolve conflicts
-  await SyncStateManager.updateProjectState(projectId, {
+  await saveSyncCheckpoint(projectSyncState, {
     mergeStatus: 'conflict',
     lastSyncCommit: remoteChangesCommit,
     unmergedBranchName: tempBranchName,
@@ -745,6 +817,7 @@ async function resolveDetachedSyncState(
 
 // ----------- Helpers
 async function applyGitSnapshotToProject({
+  reservation,
   token,
   userId,
   projectId,
@@ -827,6 +900,7 @@ async function applyGitSnapshotToProject({
     }
     if (updates.length === 0 && deletions.length === 0) return expectedVersion
 
+    reservation?.markMutation()
     const localLimit = pLimit(5)
     const operationSource = {
       projectId: String(projectId),
@@ -1158,32 +1232,38 @@ async function createCommitFromEntries({
   })
 }
 
-/**
- * @param {string} token
- * @param {string} repoFullName
- * @param {string} branchName
- * @param {string} updateCommit
- */
-async function mergeWithTempBranch(
-  token,
-  repoFullName,
-  branchName,
-  updateCommit
-) {
+async function mergeWithTempBranch(state, token, updateCommit) {
+  const { target, reservation, repoFullName, defaultBranchName } = state
   try {
-    // GitHub accepts a commit SHA. Only a conflict needs a durable ref for the
-    // user's merge, so success and unrelated failures leave no extra branch.
-    const mergeCommit = await api.mergeBranch(
-      token,
-      repoFullName,
-      branchName,
-      updateCommit
-    )
+    // Only an explicit conflict needs a durable branch for manual resolution.
+    reservation?.markMutation()
+    const mergeCommit = target
+      ? await api.mergePersonalRef(
+          token,
+          target,
+          defaultBranchName,
+          updateCommit
+        )
+      : await api.mergeBranch(
+          token,
+          repoFullName,
+          defaultBranchName,
+          updateCommit
+        )
     return { conflict: false, mergeCommit }
   } catch (err) {
     if (!(err instanceof GitConflictError)) throw err
     const tempBranchName = generateBranchName()
-    await api.createBranch(token, repoFullName, tempBranchName, updateCommit)
+    if (target)
+      await api.updatePersonalRef(
+        token,
+        target,
+        tempBranchName,
+        null,
+        updateCommit
+      )
+    else
+      await api.createBranch(token, repoFullName, tempBranchName, updateCommit)
     return { conflict: true, tempBranchName }
   }
 }

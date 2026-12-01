@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   projectUpdate: vi.fn(),
   startSession: vi.fn(),
   find: vi.fn(),
+  exists: vi.fn(),
   primary: vi.fn(),
   concern: vi.fn(),
   lean: vi.fn(),
@@ -25,7 +26,11 @@ vi.mock('../../app/models/githubSyncProjectStates.mjs', () => ({
     updateOne: mocks.projectUpdate,
     startSession: mocks.startSession,
   },
-  GitHubSyncRefUpdateLedgers: { updateOne: mocks.update, findOne: mocks.find },
+  GitHubSyncRefUpdateLedgers: {
+    updateOne: mocks.update,
+    findOne: mocks.find,
+    exists: mocks.exists,
+  },
 }))
 vi.mock('../../app/src/GitHubDelegatedRefUpdate.mjs', () => ({
   updateDelegatedRef: mocks.guarded,
@@ -202,6 +207,56 @@ it('reserves and releases both personal-sync records in a majority transaction',
   expect(releaseUpdate).toEqual({ $unset: { personal: '' } })
   expect(releaseOptions.session).toBe(released)
   expect(released.commitTransaction).toHaveBeenCalledOnce()
+})
+
+it('checks for durable reservations for the exact branch without counting settled history', async () => {
+  const maxTimeMS = vi
+    .fn()
+    .mockResolvedValueOnce(null)
+    .mockResolvedValueOnce({ _id: 'present' })
+  const readConcern = vi.fn().mockReturnValue({ maxTimeMS })
+  const read = vi.fn().mockReturnValue({ readConcern })
+  mocks.exists.mockReturnValue({ read })
+  expect(await SyncStateManager.hasActiveRefReservation(first.ref)).toBe(false)
+  expect(await SyncStateManager.hasActiveRefReservation(first.ref)).toBe(true)
+  expect(mocks.exists).toHaveBeenCalledWith({
+    ref: first.ref,
+    $or: [{ pending: { $exists: true } }, { personal: { $exists: true } }],
+  })
+  expect(read).toHaveBeenCalledWith('primary')
+  expect(readConcern).toHaveBeenCalledWith('majority')
+  expect(maxTimeMS).toHaveBeenCalledWith(3000)
+})
+
+it('verifies the exact owned checkpoint before either record can be released', async () => {
+  const linkId = new Types.ObjectId(first.linkId)
+  const checkpoint = { lastSyncCommit: first.intendedHead, lastSyncVersion: 7 }
+  mocks.projectUpdate.mockResolvedValueOnce({
+    acknowledged: true,
+    matchedCount: 1,
+  })
+  expect(
+    await SyncStateManager.updatePersonalMergeCheckpoint(
+      first.projectId,
+      linkId,
+      first.attemptId,
+      personalBinding,
+      checkpoint
+    )
+  ).toBe(true)
+  expect(mocks.projectUpdate).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({
+      _id: linkId,
+      personalMergeId: first.attemptId,
+      repoId: { $exists: false },
+      repoFullName: personalBinding.repoFullName,
+      defaultBranchName: personalBinding.defaultBranchName,
+      pendingPull: { $exists: false },
+    }),
+    { $set: checkpoint },
+    expect.objectContaining({ writeConcern: { w: 'majority' } })
+  )
+  expect(mocks.update).not.toHaveBeenCalled()
 })
 
 it('aborts the project claim when a second linked project already holds the shared ref', async () => {

@@ -68,6 +68,11 @@ project. The connected project owner must prove current GitHub push
 permission on that exact repository and branch before granting delegation
 and admitting a delegated write.
 
+A guarded personal sync uses the acting user's OAuth token, verifies the
+current numeric repository identity and addresses ref mutations by GitHub's
+repository node ID. Ref readback and the attempt-owned checkpoint must agree
+before both reservations are released.
+
 Explicit delegated sync accepts clean fast-forwards in one direction.
 Set `GITHUB_SYNC_DELEGATED_MIXED_WRITES_ENABLED=true` in the isolated
 acceptance environment to check disjoint edits to existing text files in
@@ -87,7 +92,9 @@ When a personal sync is interrupted, review the original worker, the project
 attempt, the repository reservation and both checkpoints. Release the
 matching project and repository records together only after verifying the
 original worker has stopped and documenting both sides. A Redis lock expiry
-does not verify the outcome.
+does not verify the outcome. A failed provider response after ref dispatch can
+leave both records pending. Disabling the write gate preserves outstanding ref
+reservations, including for older projects linked by repository name.
 
 ## Recovery and rollback
 

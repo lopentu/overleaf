@@ -1,8 +1,10 @@
 import { parseTokenResponse } from './GitHubOAuthGrant.mjs'
 import {
   repositoryMetadata,
+  repositoryNodeId,
   repositoryRoute,
 } from './GitHubAppInstallationClient.mjs'
+import { randomUUID } from 'node:crypto'
 import { withProviderHttpsAgent } from '../../../../app/src/Features/Integrations/ProviderHttpsAgent.mjs'
 import logger from '@overleaf/logger'
 import Settings from '@overleaf/settings'
@@ -369,7 +371,7 @@ function getPushPermission(token, repoFullName) {
  * @param {string} repoFullName
  * @param {string} defaultBranchName
  * @param {string} [expectedHead]
- * @returns {Promise<{id: number, canPush: boolean} | null>}
+ * @returns {Promise<{id: number, canPush: boolean, nodeId?: string} | null>}
  */
 async function readRepositoryIdentity(
   token,
@@ -409,7 +411,12 @@ async function readRepositoryIdentity(
     metadata.data.default_branch !== defaultBranchName
   )
     return null
-  return { id: metadata.data.id, canPush: payload.permissions?.push === true }
+  const node = repositoryNodeId.safeParse(payload.node_id)
+  return {
+    id: metadata.data.id,
+    canPush: payload.permissions?.push === true,
+    ...(node.success ? { nodeId: node.data } : {}),
+  }
 }
 
 /**
@@ -431,6 +438,180 @@ async function getRepositoryImportId(
     expectedHead
   )
   return identity?.id ?? null
+}
+
+/** @typedef {{repoId: number, repositoryNodeId: string, repoFullName: string, defaultBranchName: string}} PersonalRefTarget */
+
+/** @returns {Promise<PersonalRefTarget | null>} */
+async function getPersonalRefTarget(token, repoFullName, defaultBranchName) {
+  const identity = await readRepositoryIdentity(
+    token,
+    repoFullName,
+    defaultBranchName
+  )
+  return identity?.nodeId
+    ? {
+        repoId: identity.id,
+        repositoryNodeId: identity.nodeId,
+        repoFullName,
+        defaultBranchName,
+      }
+    : null
+}
+
+function personalRefGraphql(token, operationName, query, variables) {
+  return fetchGitHubJson(
+    GITHUB_GRAPHQL,
+    {
+      method: 'POST',
+      headers: buildHeaders(token),
+      redirect: 'error',
+      size: 64 * 1024,
+      signal: AbortSignal.timeout(EXACT_REPOSITORY_READ_TIMEOUT_MS),
+      json: { operationName, query, variables },
+    },
+    operationName
+  )
+}
+
+function refNotVerified() {
+  return new ProviderRequestError('GitHub ref outcome could not be verified', {
+    status: 502,
+  })
+}
+
+function dispatchPersonalRefMutation(token, operationName, query, variables) {
+  return personalRefGraphql(token, operationName, query, variables).catch(
+    error => {
+      // A transport status does not prove that GraphQL rejected this mutation.
+      if (error instanceof GitConflictError) throw refNotVerified()
+      throw error
+    }
+  )
+}
+
+/** @param {string} token @param {PersonalRefTarget} repository @param {string} branch */
+async function getPersonalRefHead(token, repository, branch) {
+  const query = `query ReadPersonalRef($repositoryId: ID!, $ref: String!) {
+    node(id: $repositoryId) {
+      id
+      ... on Repository {
+        nameWithOwner
+        defaultBranchRef { name prefix }
+        ref(qualifiedName: $ref) { name prefix target { oid } }
+      }
+    }
+  }`
+  const reply = await personalRefGraphql(token, 'ReadPersonalRef', query, {
+    repositoryId: repository.repositoryNodeId,
+    ref: `refs/heads/${branch}`,
+  })
+  const node = reply?.data?.node
+  const observed = node?.ref?.target?.oid
+  if (
+    reply?.errors?.length ||
+    node?.id !== repository.repositoryNodeId ||
+    repositoryRoute(node.nameWithOwner)?.path !==
+      repositoryRoute(repository.repoFullName)?.path ||
+    node.defaultBranchRef?.prefix !== 'refs/heads/' ||
+    node.defaultBranchRef?.name !== repository.defaultBranchName ||
+    node.ref?.prefix !== 'refs/heads/' ||
+    node.ref?.name !== branch ||
+    !isGitObjectId(observed)
+  )
+    throw refNotVerified()
+  return observed
+}
+
+/** @param {string} token @param {PersonalRefTarget} repository @param {string} branch */
+async function readAfterPersonalRefMutation(token, repository, branch) {
+  // A failed read after dispatch cannot authorize the regular conflict fallback.
+  return getPersonalRefHead(token, repository, branch).catch(() => {
+    throw refNotVerified()
+  })
+}
+
+/** @param {string} token @param {PersonalRefTarget} repository @param {string} branch @param {string | null} expectedHead @param {string} intendedHead */
+async function updatePersonalRef(
+  token,
+  repository,
+  branch,
+  expectedHead,
+  intendedHead
+) {
+  const query = `mutation UpdatePersonalRef($input: UpdateRefsInput!) {
+    updateRefs(input: $input) { clientMutationId }
+  }`
+  const clientMutationId = randomUUID()
+  const reply = await dispatchPersonalRefMutation(
+    token,
+    'UpdatePersonalRef',
+    query,
+    {
+      input: {
+        repositoryId: repository.repositoryNodeId,
+        clientMutationId,
+        refUpdates: [
+          {
+            name: `refs/heads/${branch}`,
+            beforeOid: expectedHead ?? '0'.repeat(intendedHead.length),
+            afterOid: intendedHead,
+            force: false,
+          },
+        ],
+      },
+    }
+  )
+  if (
+    reply?.errors?.length ||
+    reply?.data?.updateRefs?.clientMutationId !== clientMutationId ||
+    (await readAfterPersonalRefMutation(token, repository, branch)) !==
+      intendedHead
+  )
+    throw refNotVerified()
+}
+
+/** @param {string} token @param {PersonalRefTarget} repository @param {string} branch @param {string} head */
+async function mergePersonalRef(token, repository, branch, head) {
+  const query = `mutation MergePersonalRef($input: MergeBranchInput!) {
+    mergeBranch(input: $input) { clientMutationId mergeCommit { oid } }
+  }`
+  const clientMutationId = randomUUID()
+  const reply = await dispatchPersonalRefMutation(
+    token,
+    'MergePersonalRef',
+    query,
+    {
+      input: {
+        repositoryId: repository.repositoryNodeId,
+        clientMutationId,
+        base: branch,
+        head,
+      },
+    }
+  )
+  if (
+    reply?.errors?.length === 1 &&
+    reply.errors[0]?.type === 'UNPROCESSABLE' &&
+    reply.errors[0]?.message === 'Merge conflict' &&
+    reply?.data?.mergeBranch == null
+  )
+    throw new GitConflictError('GitHub reported a conflict', { status: 409 })
+  const outcome = reply?.data?.mergeBranch
+  if (reply?.errors?.length || outcome?.clientMutationId !== clientMutationId)
+    throw refNotVerified()
+
+  const observed = await readAfterPersonalRefMutation(token, repository, branch)
+  if (outcome.mergeCommit === null) {
+    const included = await isCommitIncluded(
+      token,
+      repository.repoFullName,
+      head,
+      observed
+    ).catch(() => false)
+    if (included) return observed
+  } else if (outcome.mergeCommit?.oid === observed) return observed
+  throw refNotVerified()
 }
 
 /**
@@ -871,6 +1052,10 @@ export default {
   getUserAndOrgs,
   getPushPermission,
   getRepositoryImportId,
+  getPersonalRefTarget,
+  getPersonalRefHead,
+  updatePersonalRef,
+  mergePersonalRef,
   hasRepositoryWritePermission,
   verifyLegacyRepositoryBinding,
   createRepo,
