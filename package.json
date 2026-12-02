@@ -35,6 +35,8 @@
   },
   "resolutions": {
     "@xmldom/xmldom": "0.8.15",
+    "cross-spawn": "7.1.0",
+    "ws": "8.23.0",
     "argparse/underscore": "1.13.8",
     "east/underscore": "1.13.8",
     "js-yaml": "4.3.2",
