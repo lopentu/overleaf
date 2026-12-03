@@ -188,6 +188,162 @@ describe('ProjectRootDocManager', function () {
     })
   })
 
+  describe('setRootDocFromImportedDocs', function () {
+    const complete =
+      '\\documentclass{article}\n\\begin{document}\n\\end{document}'
+    const fragment = '\\documentclass{article}\nAbstract without document body'
+
+    beforeEach(function (ctx) {
+      ctx.ProjectEntityUpdateHandler.promises.setRootDoc = sinon
+        .stub()
+        .resolves()
+      ctx.ProjectEntityUpdateHandler.isPathValidForRootDoc = path =>
+        /\.(tex|ltx|Rtex|Rnw)$/i.test(path)
+    })
+
+    it('selects the exact imported valid root when a preferred extracted path was not imported', async function (ctx) {
+      const entries = [
+        {
+          doc: { _id: ctx.docId1 },
+          path: '/nested/paper.tex',
+          docLines: 'Imported fragment without documentclass',
+        },
+        { doc: { _id: ctx.docId2 }, path: '/valid.ltx', docLines: complete },
+      ]
+      await ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs(
+        ctx.project_id,
+        entries,
+        'paper',
+        false
+      )
+      expect(
+        ctx.ProjectEntityUpdateHandler.promises.setRootDoc
+      ).to.be.calledOnceWithExactly(ctx.project_id, ctx.docId2)
+    })
+
+    it('prefers a complete standalone root over an incomplete abstract when archive name is unrelated', async function (ctx) {
+      const entries = [
+        { doc: { _id: ctx.docId1 }, path: '/abstract.tex', docLines: fragment },
+        {
+          doc: { _id: ctx.docId2 },
+          path: '/neurips_2026.tex',
+          docLines: complete,
+        },
+      ]
+      await ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs(
+        ctx.project_id,
+        entries,
+        'Language Unalignability',
+        false
+      )
+      expect(
+        ctx.ProjectEntityUpdateHandler.promises.setRootDoc
+      ).to.be.calledOnceWithExactly(ctx.project_id, ctx.docId2)
+    })
+
+    it('prefers normalized archive stem over complete main and template files', async function (ctx) {
+      const entries = [
+        {
+          doc: { _id: ctx.docId1 },
+          path: '/acl_lualatex.tex',
+          docLines: complete,
+        },
+        {
+          doc: { _id: ctx.docId2 },
+          path: '/finnlp2026.tex',
+          docLines: complete,
+        },
+        { doc: { _id: ctx.docId3 }, path: '/main.tex', docLines: complete },
+      ]
+      await ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs(
+        ctx.project_id,
+        entries,
+        'FinNLP-2026',
+        false
+      )
+      expect(
+        ctx.ProjectEntityUpdateHandler.promises.setRootDoc
+      ).to.be.calledOnceWithExactly(ctx.project_id, ctx.docId2)
+    })
+
+    it('retains a matching valid root that delegates its document body to an input', async function (ctx) {
+      const entries = [
+        {
+          doc: { _id: ctx.docId1 },
+          path: '/paper.tex',
+          docLines: '\\documentclass{article}\n\\input{body}',
+        },
+        {
+          doc: { _id: ctx.docId2 },
+          path: '/template.tex',
+          docLines: complete,
+        },
+      ]
+      await ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs(
+        ctx.project_id,
+        entries,
+        'paper',
+        false
+      )
+      expect(
+        ctx.ProjectEntityUpdateHandler.promises.setRootDoc
+      ).to.be.calledOnceWithExactly(ctx.project_id, ctx.docId1)
+    })
+
+    it('prefers valid imported main when the archive name is unrelated', async function (ctx) {
+      const entries = [
+        { doc: { _id: ctx.docId1 }, path: '/template.tex', docLines: complete },
+        {
+          doc: { _id: ctx.docId2 },
+          path: '/paper/main.tex',
+          docLines: complete,
+        },
+      ]
+      await ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs(
+        ctx.project_id,
+        entries,
+        'unrelated',
+        false
+      )
+      expect(
+        ctx.ProjectEntityUpdateHandler.promises.setRootDoc
+      ).to.be.calledOnceWithExactly(ctx.project_id, ctx.docId2)
+    })
+
+    it('retains only the plain ZIP root-level fallback for incomplete imported fragments', async function (ctx) {
+      const entries = [
+        { doc: { _id: ctx.docId1 }, path: '/a.tex', docLines: 'A fragment' },
+        {
+          doc: { _id: ctx.docId2 },
+          path: '/paper.tex',
+          docLines: 'Paper fragment',
+        },
+        {
+          doc: { _id: ctx.docId3 },
+          path: '/notes.txt',
+          docLines: 'Not a root',
+        },
+      ]
+      await ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs(
+        ctx.project_id,
+        entries,
+        'paper',
+        false
+      )
+      expect(ctx.ProjectEntityUpdateHandler.promises.setRootDoc).not.to.be
+        .called
+      await ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs(
+        ctx.project_id,
+        entries,
+        'paper',
+        true
+      )
+      expect(
+        ctx.ProjectEntityUpdateHandler.promises.setRootDoc
+      ).to.be.calledOnceWithExactly(ctx.project_id, ctx.docId1)
+    })
+  })
+
   describe('findRootDocFileFromDirectory', function () {
     beforeEach(function (ctx) {
       ctx.fs.promises.readFile.withArgs('/foo/a.tex').resolves('Hello World!')

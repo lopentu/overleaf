@@ -91,6 +91,90 @@ async function findRootDocFileFromDirectory(directoryPath) {
   return { path: doc?.path, content: doc?.content }
 }
 
+/**
+ * Select an actual imported editable document, never a filesystem candidate or
+ * a basename lookup. Retain the plain ZIP's best-effort root-folder fallback.
+ * @param {string | import('mongodb-legacy').ObjectId} projectId
+ * @param {{ doc: { _id: import('mongodb-legacy').ObjectId }, path: string, docLines: string }[]} docEntries
+ * @param {string} preferredName
+ * @param {boolean} allowFallback
+ */
+async function setRootDocFromImportedDocs(
+  projectId,
+  docEntries,
+  preferredName,
+  allowFallback
+) {
+  const entries = docEntries
+    .filter(
+      entry =>
+        entry.doc?._id &&
+        ProjectEntityUpdateHandler.isPathValidForRootDoc(entry.path)
+    )
+    .map(entry => ({
+      entry,
+      path: entry.path,
+      name: Path.basename(entry.path),
+      elements: entry.path.split('/').filter(Boolean).length,
+      size: Buffer.byteLength(entry.docLines),
+    }))
+    .sort(_rootDocSort)
+  const fallback = allowFallback
+    ? entries.find(entry => entry.elements === 1)
+    : undefined
+  const withClass = entries.filter(({ entry }) =>
+    DocumentHelper.contentHasDocumentclass(entry.docLines)
+  )
+  // Prefer the archive stem and main first among valid root candidates.
+  // Complete standalone structure only breaks that priority tie: a valid
+  // archive-matched root may delegate its body to an input file.
+  const candidates = withClass.map(entry => ({
+    ...entry,
+    complete: _hasDocumentBody(entry.entry.docLines),
+  }))
+  const preferredStem = _normalizedRootName(preferredName)
+  candidates.sort(
+    (a, b) =>
+      _importRootPriority(a.path, preferredStem) -
+        _importRootPriority(b.path, preferredStem) ||
+      Number(b.complete) - Number(a.complete) ||
+      _rootDocSort(a, b)
+  )
+  const selected = candidates[0] ?? fallback
+  if (selected) {
+    return await ProjectEntityUpdateHandler.promises.setRootDoc(
+      projectId,
+      selected.entry.doc._id
+    )
+  }
+}
+
+/** @param {string} content */
+function _hasDocumentBody(content) {
+  let begin = false
+  for (const line of content.split('\n')) {
+    if (/^\s*\\begin\s*\{\s*document\s*\}/.test(line)) begin = true
+    if (begin && /^\s*\\end\s*\{\s*document\s*\}/.test(line)) return true
+  }
+  return false
+}
+
+/** @param {string} name */
+function _normalizedRootName(name) {
+  return name
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, '')
+}
+
+/** @param {string} file @param {string} preferredStem */
+function _importRootPriority(file, preferredStem) {
+  const stem = _normalizedRootName(Path.basename(file, Path.extname(file)))
+  if (preferredStem && stem === preferredStem) return 0
+  if (Path.basename(file).toLowerCase() === 'main.tex') return 1
+  return 2
+}
+
 async function setRootDocFromName(projectId, rootDocName) {
   const docPaths =
     await ProjectEntityHandler.promises.getAllDocPathsFromProjectById(projectId)
@@ -206,6 +290,7 @@ const ProjectRootDocManager = {
     setRootDocAutomatically,
     findRootDocFileFromDirectory,
     setRootDocFromName,
+    setRootDocFromImportedDocs,
     ensureRootDocumentIsValid,
   },
 }
