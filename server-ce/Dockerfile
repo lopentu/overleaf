@@ -92,6 +92,14 @@ RUN chmod 600 /etc/cron.d/crontab-deletion
 COPY server-ce/init_scripts/ /etc/my_init.d/
 COPY server-ce/init_preshutdown_scripts/ /etc/my_init.pre_shutdown.d/
 
+# Pinned Phusion init reports successful normal SIGTERM only after all
+# required Overleaf flush hooks and process shutdown complete.
+RUN --network=none \
+    --mount=type=bind,source=server-ce/qualify-my-init-shutdown.py,target=/run/qualify-my-init-shutdown.py,readonly \
+    --mount=type=bind,source=server-ce/test_my_init_shutdown.py,target=/run/test_my_init_shutdown.py,readonly \
+    /usr/bin/python3 -EsB /run/test_my_init_shutdown.py \
+    && /usr/bin/python3 -EsB /run/qualify-my-init-shutdown.py
+
 # Copy app settings files
 # -----------------------
 COPY --chmod=0644 server-ce/config/settings.js /etc/overleaf/settings.js
