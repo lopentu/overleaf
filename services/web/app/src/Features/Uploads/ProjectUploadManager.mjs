@@ -4,7 +4,6 @@ import { callbackify } from 'node:util'
 import ArchiveManager from './ArchiveManager.mjs'
 import { Doc } from '../../models/Doc.mjs'
 import DocstoreManager from '../Docstore/DocstoreManager.mjs'
-import DocumentHelper from '../Documents/DocumentHelper.mjs'
 import DocumentUpdaterHandler from '../DocumentUpdater/DocumentUpdaterHandler.mjs'
 import FileStoreHandler from '../FileStore/FileStoreHandler.mjs'
 import FileSystemImportManager from './FileSystemImportManager.mjs'
@@ -30,47 +29,14 @@ export default {
 }
 
 async function createProjectFromZipArchive(ownerId, defaultName, zipPath) {
-  const contentsPath = await _extractZip(zipPath)
-  try {
-    const { path, content } =
-      await ProjectRootDocManager.promises.findRootDocFileFromDirectory(
-        contentsPath
-      )
-
-    const projectName =
-      DocumentHelper.getTitleFromTexContent(content || '') || defaultName
-    const uniqueName = await _generateUniqueName(ownerId, projectName)
-    const project = await ProjectCreationHandler.promises.createBlankProject(
-      ownerId,
-      uniqueName
-    )
-    try {
-      await _initializeProjectWithZipContents(ownerId, project, contentsPath)
-
-      if (path) {
-        await ProjectRootDocManager.promises.setRootDocFromName(
-          project._id,
-          path
-        )
-      }
-    } catch (err) {
-      // no need to wait for the cleanup here
-      ProjectDeleter.promises
-        .deleteProject(project._id, {
-          deletedReason: DeletedProjectReasons.ZIP_IMPORT_FAILURE,
-        })
-        .catch(err =>
-          logger.error(
-            { err, projectId: project._id },
-            'there was an error cleaning up project after importing a zip failed'
-          )
-        )
-      throw err
-    }
-    return project
-  } finally {
-    await fs.promises.rm(contentsPath, { recursive: true, force: true })
-  }
+  const { project } = await _createProjectFromNamedArchive(
+    ownerId,
+    defaultName,
+    zipPath,
+    {},
+    true
+  )
+  return project
 }
 
 async function createProjectFromZipArchiveWithName(
@@ -79,8 +45,33 @@ async function createProjectFromZipArchiveWithName(
   zipPath,
   attributes = {}
 ) {
+  return await _createProjectFromNamedArchive(
+    ownerId,
+    proposedName,
+    zipPath,
+    attributes,
+    false
+  )
+}
+
+/**
+ * @param {string | import('mongodb-legacy').ObjectId} ownerId
+ * @param {string} proposedName
+ * @param {string} zipPath
+ * @param {Record<string, unknown>} attributes
+ * @param {boolean} allowFallback
+ */
+async function _createProjectFromNamedArchive(
+  ownerId,
+  proposedName,
+  zipPath,
+  attributes,
+  allowFallback
+) {
   const contentsPath = await _extractZip(zipPath)
   try {
+    const topLevelDir =
+      await ArchiveManager.promises.findTopLevelDirectory(contentsPath)
     const uniqueName = await _generateUniqueName(ownerId, proposedName)
     const project = await ProjectCreationHandler.promises.createBlankProject(
       ownerId,
@@ -90,10 +81,13 @@ async function createProjectFromZipArchiveWithName(
 
     try {
       const { fileEntries, docEntries } =
-        await _initializeProjectWithZipContents(ownerId, project, contentsPath)
+        await _initializeProjectWithZipContents(ownerId, project, topLevelDir)
       const result =
-        await ProjectRootDocManager.promises.setRootDocAutomatically(
-          project._id
+        await ProjectRootDocManager.promises.setRootDocFromImportedDocs(
+          project._id,
+          docEntries,
+          proposedName,
+          allowFallback
         )
       if (result) project.rootDoc_id = result.rootDocId
       return { fileEntries, docEntries, project }
@@ -143,10 +137,8 @@ async function _generateUniqueName(ownerId, originalName) {
 async function _initializeProjectWithZipContents(
   ownerId,
   project,
-  contentsPath
+  topLevelDir
 ) {
-  const topLevelDir =
-    await ArchiveManager.promises.findTopLevelDirectory(contentsPath)
   const importEntries =
     await FileSystemImportManager.promises.importDir(topLevelDir)
   const { fileEntries, docEntries } = await _createEntriesFromImports(

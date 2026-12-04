@@ -130,6 +130,7 @@ describe('ProjectUploadManager', function () {
           .stub()
           .resolves({ path: 'main.tex', content: ctx.mainContent }),
         setRootDocFromName: sinon.stub().resolves(),
+        setRootDocFromImportedDocs: sinon.stub().resolves(),
       },
     }
     ctx.ProjectDetailsHandler = {
@@ -239,8 +240,75 @@ describe('ProjectUploadManager', function () {
     timekeeper.reset()
   })
 
+  describe('ZIP root and name selection', function () {
+    it('uses only actual imported document entries, not filtered or binary extracted candidates', async function (ctx) {
+      ctx.ProjectRootDocManager.promises.findRootDocFileFromDirectory.resolves({
+        path: 'paper.tex',
+        content: ctx.mainContent,
+      })
+      ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs.resolves({
+        rootDocId: ctx.doc._id,
+      })
+      const { project } =
+        await ctx.ProjectUploadManager.promises.createProjectFromZipArchiveWithName(
+          ctx.ownerId,
+          'paper',
+          ctx.zipPath
+        )
+      expect(
+        ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs
+      ).to.be.calledOnceWithExactly(
+        ctx.project._id,
+        ctx.docEntries,
+        'paper',
+        false
+      )
+      expect(ctx.ProjectRootDocManager.promises.setRootDocFromName).not.to.be
+        .called
+      expect(project.rootDoc_id).to.equal(ctx.doc._id)
+    })
+
+    it('preserves the archive name instead of extracting an unrelated template title', async function (ctx) {
+      ctx.ProjectDetailsHandler.fixProjectName
+        .withArgs('FinNLP2026')
+        .returns('FinNLP2026')
+      await ctx.ProjectUploadManager.promises.createProjectFromZipArchive(
+        ctx.ownerId,
+        'FinNLP2026',
+        ctx.zipPath
+      )
+      expect(ctx.ProjectDetailsHandler.fixProjectName).to.be.calledWith(
+        'FinNLP2026'
+      )
+      expect(
+        ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs
+      ).to.be.calledWith(ctx.project._id, ctx.docEntries, 'FinNLP2026', true)
+    })
+
+    it('uses exact imported docs for a GitHub-named ZIP after stripping its wrapper directory', async function (ctx) {
+      ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs.resolves({
+        rootDocId: ctx.doc._id,
+      })
+      const { project } =
+        await ctx.ProjectUploadManager.promises.createProjectFromZipArchiveWithName(
+          ctx.ownerId,
+          ctx.projectName,
+          ctx.zipPath
+        )
+      expect(
+        ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs
+      ).to.be.calledWith(
+        ctx.project._id,
+        ctx.docEntries,
+        ctx.projectName,
+        false
+      )
+      expect(project.rootDoc_id).to.equal(ctx.doc._id)
+    })
+  })
+
   describe('createProjectFromZipArchive', function () {
-    describe('when the title can be read from the root document', function () {
+    describe('when the root document can be determined', function () {
       beforeEach(async function (ctx) {
         await ctx.ProjectUploadManager.promises.createProjectFromZipArchive(
           ctx.ownerId,
@@ -292,9 +360,11 @@ describe('ProjectUploadManager', function () {
       })
 
       it('should set the root document', function (ctx) {
-        ctx.ProjectRootDocManager.promises.setRootDocFromName.should.have.been.calledWith(
+        ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs.should.have.been.calledWith(
           ctx.project._id,
-          'main.tex'
+          ctx.docEntries,
+          ctx.projectName,
+          true
         )
       })
 
@@ -308,9 +378,7 @@ describe('ProjectUploadManager', function () {
 
     describe("when the root document can't be determined", function () {
       beforeEach(async function (ctx) {
-        ctx.ProjectRootDocManager.promises.findRootDocFileFromDirectory.resolves(
-          {}
-        )
+        ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs.resolves()
         await ctx.ProjectUploadManager.promises.createProjectFromZipArchive(
           ctx.ownerId,
           ctx.projectName,
@@ -318,7 +386,8 @@ describe('ProjectUploadManager', function () {
         )
       })
 
-      it('should not try to set the root doc', function (ctx) {
+      it('should leave the root doc unset when no imported candidate qualifies', function (ctx) {
+        expect(ctx.project.rootDoc_id).to.be.undefined
         ctx.ProjectRootDocManager.promises.setRootDocFromName.should.not.have
           .been.called
       })
@@ -390,9 +459,14 @@ describe('ProjectUploadManager', function () {
       )
     })
 
-    it('should automatically set the root doc', function (ctx) {
-      ctx.ProjectRootDocManager.promises.setRootDocAutomatically.should.have.been.calledWith(
-        ctx.project._id
+    it('should set the root doc from the shared selector without the plain-ZIP fallback', function (ctx) {
+      expect(
+        ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs
+      ).to.be.calledWith(
+        ctx.project._id,
+        ctx.docEntries,
+        ctx.projectName,
+        false
       )
     })
 
@@ -458,9 +532,9 @@ describe('ProjectUploadManager', function () {
       })
     })
 
-    describe('when setting automatically the root doc fails', function () {
+    describe('when setting the selected root doc fails', function () {
       beforeEach(async function (ctx) {
-        ctx.ProjectRootDocManager.promises.setRootDocAutomatically.rejects()
+        ctx.ProjectRootDocManager.promises.setRootDocFromImportedDocs.rejects()
         await expect(
           ctx.ProjectUploadManager.promises.createProjectFromZipArchiveWithName(
             ctx.ownerId,
