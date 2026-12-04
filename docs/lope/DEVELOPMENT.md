@@ -136,9 +136,15 @@ Do not substitute that result for a successful production image build.
   unchanged. V1 stored recovery journals remain readable.
   Owner recovery confirms an already-dispatched exact effect or aborts a
   never-dispatched unchanged attempt. It never replays an uncertain operation.
-  An interruption with a confirmed prefix and undispatched suffix remains
-  unresolved; explicit owner resume is not implemented. Larger schedules may
-  exceed the owner's finite credential lease and leave this partial state.
+  A confirmed nonempty prefix can be continued explicitly by the current
+  project owner from recovery controls. New tickets identify that owner as
+  the actual actor, require the original active unchanged grant and current
+  provider authority, and reprove the immutable base, head, tree and full
+  live prefix before continuing the same scheduler. The ordinary observation
+  path remains available after grant revocation. An unresolved uncertain
+  ticket, changed authority/ref/checkpoint, or unavailable history blocks
+  new effects. Larger schedules may exceed the finite owner credential lease;
+  a fresh explicit resume may continue another fully verified prefix.
   Aborting does not assert that unpublished docstore/blob staging never
   occurred; ordinary storage cleanup remains separate and no uncertain
   referenced entity is deleted by recovery.

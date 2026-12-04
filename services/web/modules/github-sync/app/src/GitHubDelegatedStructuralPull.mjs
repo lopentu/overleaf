@@ -39,9 +39,11 @@ import {
   dispatchScheduledStructuralPullStep,
   confirmScheduledStructuralPullStep,
   sealScheduledStructuralPullJournal,
+  scheduledStructuralPullPrefixDigest,
 } from './GitHubStructuralPullScheduleEvidence.mjs'
 import { maxPullDocuments } from './GitHubPullEvidence.mjs'
 import { GitHubPullPendingError } from './GitSyncErrors.mjs'
+import GitHubProjectDelegation from './GitHubProjectDelegation.mjs'
 import HistoryManager from './HistoryManager.mjs'
 import SyncStateManager from './SyncStateManager.mjs'
 
@@ -535,7 +537,7 @@ async function verifyPrefixEffects(projectId, journal, tree, count) {
       if (step.kind === 'add-folder' || old.kind === 'folder') throw pending()
       const actual = await observeLeafEffect(
         projectId,
-        journal.intent.editorId,
+        record.executor?.ownerId ?? journal.intent.editorId,
         step,
         candidate,
         record.ticketId,
@@ -578,7 +580,7 @@ async function observeScheduledStep(projectId, journal, ordinal, authorize) {
     if (record.candidate.action === 'add-folder') throw pending()
     effect = await observeLeafEffect(
       projectId,
-      journal.intent.editorId,
+      record.executor?.ownerId ?? journal.intent.editorId,
       step,
       record.candidate,
       record.ticketId,
@@ -652,6 +654,525 @@ function scheduledDigests(plan, base) {
   }
   if (digests.at(-1) !== plan.remoteContentDigest) throw unsupported()
   return digests
+}
+
+/** Stage immutable bytes once using the same classification and canonical checks for initial and resumed work.
+ * @param {string} projectId @param {ScheduledJournal['intent']['plan']} plan
+ * @param {ReadBlob} readBlob @param {Map<string,string>} staged @param {number} [start]
+ */
+async function stageValidatedOperations(
+  projectId,
+  plan,
+  readBlob,
+  staged,
+  start = 0
+) {
+  /** @type {Map<string,Buffer>} */
+  const blobs = new Map()
+  const verified = await verifyStructuralPullBlobs(
+    { ...plan, steps: plan.steps.slice(start) },
+    async (entry, limit) => {
+      const blob = await readBlob(entry, limit)
+      if (Buffer.isBuffer(blob) && blob.length <= limit)
+        blobs.set(entry.path, blob)
+      return blob
+    }
+  )
+  if (verified.kind !== 'verified') throw unsupported()
+  /** @type {Array<'folder'|'absent'|'document'|'file'>} */
+  const resultKinds = []
+  for (const step of plan.steps.slice(start)) {
+    if (step.kind === 'add-folder') {
+      resultKinds.push('folder')
+      continue
+    }
+    if (step.kind === 'move') {
+      resultKinds.push(step.target.kind)
+      continue
+    }
+    if (step.kind === 'delete') {
+      if (
+        step.target.kind === 'document' &&
+        (Settings.documentupdater?.enableRetirementQueue !== true ||
+          Settings.documentupdater?.enableRetirementWriterSeal !== true)
+      )
+        throw unsupported()
+      resultKinds.push('absent')
+      continue
+    }
+    if (
+      step.kind === 'replace' &&
+      step.target.kind === 'file' &&
+      step.target.rev >= Number.MAX_SAFE_INTEGER
+    )
+      throw unsupported()
+    const blob = blobs.get(step.path)
+    if (!blob) throw unsupported()
+    const fsPath = await UpdateMerger.promises.writeUpdateToDisk(
+      projectId,
+      Readable.from([blob])
+    )
+    staged.set(step.path, fsPath)
+    const type = await FileTypeManager.promises.getType(
+      '/' + step.path,
+      fsPath,
+      step.kind === 'replace'
+        ? step.target.kind === 'file'
+          ? 'file'
+          : 'doc'
+        : null
+    )
+    const kind =
+      (step.kind === 'replace' && step.target.kind === 'file') ||
+      type.binary ||
+      type.encoding !== 'utf-8'
+        ? 'file'
+        : 'document'
+    // The initial schedule only handles canonical editable bytes, or raw
+    // binary content. Never silently convert an existing doc into a file.
+    if (
+      step.kind === 'replace' &&
+      step.target.kind === 'document' &&
+      kind !== 'document'
+    )
+      throw unsupported()
+    if (kind === 'document') {
+      let text
+      try {
+        text = new TextDecoder('utf-8', {
+          fatal: true,
+          ignoreBOM: true,
+        }).decode(blob)
+      } catch {
+        throw unsupported()
+      }
+      if (
+        text.startsWith('\uFEFF') ||
+        text.includes('\r') ||
+        text.includes('\0') ||
+        !Buffer.from(text).equals(blob)
+      )
+        throw unsupported()
+    }
+    resultKinds.push(kind)
+  }
+  blobs.clear()
+  return resultKinds
+}
+
+/** Execute only the never-dispatched suffix of the exact persisted schedule.
+ * @param {{projectId:string,actorId:string,scope:Scope,journal:ScheduledJournal,staged:Map<string,string>,authorize:Authorize,readHead:()=>Promise<string>,advancePersisted:(next:ScheduledJournal)=>Promise<void>,finish:(journal:ScheduledJournal)=>Promise<boolean>,resumedByOwner?:string}} input
+ */
+async function executeRemainingSchedule(input) {
+  const {
+    projectId,
+    actorId,
+    scope,
+    staged,
+    authorize,
+    readHead,
+    advancePersisted,
+    finish,
+    resumedByOwner,
+  } = input
+  let journal = input.journal
+  const { plan, resultKinds } = journal.intent
+  if (
+    journal.verified ||
+    journal.dispatches.some(item => !item.verified) ||
+    (resumedByOwner
+      ? actorId !== resumedByOwner ||
+        resumedByOwner !== journal.intent.grant.ownerId ||
+        journal.dispatches.length === 0
+      : actorId !== journal.intent.editorId || journal.dispatches.length !== 0)
+  )
+    throw pending()
+  /** @param {ScheduledJournal|null} next */
+  async function advance(next) {
+    if (!next) throw pending()
+    await advancePersisted(next)
+    journal = next
+  }
+  for (
+    let ordinal = journal.dispatches.length;
+    ordinal < plan.steps.length;
+    ordinal++
+  ) {
+    const step = plan.steps[ordinal],
+      kind = resultKinds[ordinal],
+      previous = prefix(journal, ordinal)
+    const observed = await checkpoint(
+      projectId,
+      authorize,
+      previous.historyDigest,
+      true
+    )
+    if (
+      observed.historyVersion !== previous.historyVersion ||
+      observed.tree.structureVersion !== previous.structureVersion
+    )
+      throw pending()
+    await verifyPrefixEffects(projectId, journal, observed.tree, ordinal)
+    const parent = scheduledParents(step, journal, observed.tree)
+    const { parentId, sourceParentId } = parent
+    const path = step.kind === 'move' ? step.after.path : step.path,
+      absolute = '/' + path
+    if (
+      step.kind === 'add-folder'
+        ? !vacant(observed.tree, absolute)
+        : !(await matchesPlannedTarget(projectId, observed.tree, step, parent))
+    )
+      throw pending()
+    if (
+      (await HistoryManager.latestVersion(projectId)) !==
+        previous.historyVersion ||
+      (await currentStructureVersion(projectId)) !== previous.structureVersion
+    )
+      throw pending()
+    const expires = await freshRef(
+      authorize,
+      readHead,
+      plan.checkpoint.remoteCommit,
+      10_000
+    )
+    const operationId =
+      step.kind === 'delete' && step.target.kind === 'document'
+        ? gitHubDocumentOperationId(
+            {
+              projectId,
+              repoFullName: scope.repoFullName,
+              commit: plan.checkpoint.remoteCommit,
+            },
+            'retirement',
+            absolute,
+            step.target
+          )
+        : undefined
+    /** @param {ScheduledCandidate} candidate @param {number} minimumMs @param {string} [ticketId] */
+    async function dispatchCandidate(
+      candidate,
+      minimumMs,
+      ticketId = randomUUID()
+    ) {
+      if (
+        !journal ||
+        journal.dispatches.length !== ordinal ||
+        performance.now() >= expires
+      )
+        throw pending()
+      await advance(
+        dispatchScheduledStructuralPullStep(
+          journal,
+          ticketId,
+          new Date(),
+          candidate,
+          resumedByOwner
+            ? { kind: 'owner-resume', ownerId: resumedByOwner }
+            : undefined
+        )
+      )
+      await authorize(minimumMs)
+      if (performance.now() >= expires) throw pending()
+    }
+    /** @type {import('../../../../app/src/Features/Project/GuardedStructureWrite.mjs').AuthorizeStructureWrite} */
+    const authorizeStructureWrite = async (minimumMs, dispatch) => {
+      await authorize(minimumMs + 3_250)
+      if (
+        !journal ||
+        performance.now() >= expires ||
+        dispatch.path !== absolute ||
+        dispatch.parentFolderId !== parentId ||
+        dispatch.structureVersionBefore !== previous.structureVersion
+      )
+        throw pending()
+      const common = {
+        path,
+        entityId: dispatch.entityId,
+        parentId,
+        structureVersionBefore: previous.structureVersion,
+      }
+      const freshId = () =>
+        id.safeParse(dispatch.entityId).success &&
+        !observed.tree.ids.has(dispatch.entityId)
+      /** @type {ScheduledCandidate} */
+      let candidate
+      /** @type {string|undefined} */
+      let ticketId
+      if (step.kind === 'add-folder') {
+        if (dispatch.action !== 'add-folder' || !freshId()) throw pending()
+        candidate = { ...common, action: 'add-folder', entityKind: 'folder' }
+      } else if (step.kind === 'add') {
+        if (
+          dispatch.action !== 'add' ||
+          dispatch.entityType !== (kind === 'document' ? 'doc' : 'file') ||
+          dispatch.contentHash !== step.after.sha ||
+          !freshId()
+        )
+          throw pending()
+        candidate = {
+          ...common,
+          action: 'add',
+          entityKind: kind === 'document' ? 'document' : 'file',
+          contentHash: step.after.sha,
+        }
+      } else if (step.kind === 'replace') {
+        const old = step.target
+        if (
+          old.kind !== 'file' ||
+          dispatch.action !== 'replace-file' ||
+          dispatch.replacedId !== old.fileId ||
+          dispatch.rev !== old.rev ||
+          dispatch.oldContentHash !== step.before.sha ||
+          dispatch.newContentHash !== step.after.sha ||
+          !freshId()
+        )
+          throw pending()
+        candidate = {
+          ...common,
+          action: 'replace',
+          entityKind: 'file',
+          replacedId: old.fileId,
+          contentHash: step.after.sha,
+          priorVersionOrRev: old.rev,
+        }
+      } else if (step.kind === 'move') {
+        const old = step.target,
+          entityId = old.kind === 'document' ? old.docId : old.fileId,
+          prior = old.kind === 'document' ? old.version : old.rev
+        if (
+          dispatch.action !== 'move' ||
+          dispatch.sourcePath !== '/' + step.path ||
+          dispatch.sourceParentFolderId !== sourceParentId ||
+          dispatch.entityType !== (old.kind === 'document' ? 'doc' : 'file') ||
+          dispatch.entityId !== entityId ||
+          dispatch.versionOrRev !== prior ||
+          dispatch.contentHash !== step.before.sha ||
+          !sourceParentId
+        )
+          throw pending()
+        candidate = {
+          ...common,
+          action: 'move',
+          entityKind: old.kind,
+          sourcePath: step.path,
+          sourceParentId,
+          contentHash: step.after.sha,
+          priorVersionOrRev: prior,
+        }
+      } else if (step.target.kind === 'document') {
+        const old = step.target
+        if (
+          dispatch.action !== 'delete-doc' ||
+          dispatch.entityId !== old.docId ||
+          dispatch.version !== old.version ||
+          !operationId ||
+          dispatch.operationId !== operationId
+        )
+          throw pending()
+        candidate = {
+          ...common,
+          action: 'delete',
+          entityKind: 'document',
+          contentHash: step.before.sha,
+          priorVersionOrRev: old.version,
+        }
+        ticketId = operationId
+        if (dispatch.phase === 'publication') {
+          const admitted = journal.dispatches[ordinal]
+          if (
+            journal.dispatches.length !== ordinal + 1 ||
+            !admitted ||
+            admitted.ticketId !== operationId ||
+            admitted.verified ||
+            !isDeepStrictEqual(admitted.candidate, candidate)
+          )
+            throw pending()
+          await authorize(minimumMs)
+          if (performance.now() >= expires) throw pending()
+          return
+        }
+        if (dispatch.phase !== 'admission') throw pending()
+      } else {
+        const old = step.target
+        if (
+          dispatch.action !== 'delete-file' ||
+          dispatch.entityId !== old.fileId ||
+          dispatch.rev !== old.rev ||
+          dispatch.contentHash !== step.before.sha
+        )
+          throw pending()
+        candidate = {
+          ...common,
+          action: 'delete',
+          entityKind: 'file',
+          contentHash: step.before.sha,
+          priorVersionOrRev: old.rev,
+        }
+      }
+      await dispatchCandidate(candidate, minimumMs, ticketId)
+    }
+
+    if (step.kind === 'add-folder') {
+      const folder = await UpdateMerger.promises.createGuardedFolder(
+        actorId,
+        projectId,
+        'github',
+        {
+          vacant: true,
+          path: absolute,
+          folderId: parentId,
+          authorizeStructureWrite,
+        }
+      )
+      if (
+        String(folder._id) !== journal.dispatches[ordinal]?.candidate.entityId
+      )
+        throw pending()
+    } else if (step.kind === 'add' || step.kind === 'replace') {
+      const fsPath = staged.get(step.path)
+      if (!fsPath) throw pending()
+      const expected =
+        step.kind === 'add'
+          ? {
+              vacant: /** @type {const} */ (true),
+              path: absolute,
+              folderId: parentId,
+              authorizeStructureWrite,
+            }
+          : step.target.kind === 'file'
+            ? {
+                replace: /** @type {const} */ (true),
+                path: absolute,
+                fileId: step.target.fileId,
+                parentFolderId: parentId,
+                rev: step.target.rev,
+                oldContentHash: step.before.sha,
+                newContentHash: step.after.sha,
+                authorizeStructureWrite,
+              }
+            : {
+                docId: step.target.docId,
+                version: step.target.version,
+                expectedContentHash: step.after.sha,
+                authorizeWrite: async (/** @type {number} */ minimumMs) => {
+                  await authorize(minimumMs + 3_250)
+                  if (
+                    (await currentStructureVersion(projectId)) !==
+                      previous.structureVersion ||
+                    performance.now() >= expires
+                  )
+                    throw pending()
+                  if (step.target.kind !== 'document') throw pending()
+                  await dispatchCandidate(
+                    {
+                      action: 'replace',
+                      path,
+                      entityKind: 'document',
+                      entityId: step.target.docId,
+                      parentId,
+                      structureVersionBefore: previous.structureVersion,
+                      contentHash: step.after.sha,
+                      priorVersionOrRev: step.target.version,
+                    },
+                    minimumMs
+                  )
+                },
+              }
+      const added = await UpdateMerger.promises._mergeUpdate(
+        actorId,
+        projectId,
+        absolute,
+        fsPath,
+        'github',
+        expected
+      )
+      const candidate = journal.dispatches[ordinal]?.candidate
+      if (
+        !candidate ||
+        candidate.action === 'add-folder' ||
+        String(added.entityId) !== candidate.entityId ||
+        added.contentHash !== candidate.contentHash ||
+        added.entityType !==
+          (candidate.entityKind === 'document' ? 'doc' : 'file') ||
+        String(added.folderId) !== parentId ||
+        (step.kind === 'replace' &&
+          step.target.kind === 'file' &&
+          added.rev !== step.target.rev + 1)
+      )
+        throw pending()
+    } else if (step.kind === 'delete') {
+      const target = step.target,
+        entityId = target.kind === 'document' ? target.docId : target.fileId
+      if (target.kind === 'document' && !operationId) throw pending()
+      const deleted = await UpdateMerger.promises.deleteUpdate(
+        actorId,
+        projectId,
+        absolute,
+        'github',
+        target.kind === 'document' && operationId
+          ? {
+              path: absolute,
+              docId: target.docId,
+              version: target.version,
+              operationId,
+              authorizeStructureWrite,
+            }
+          : target.kind === 'file'
+            ? {
+                path: absolute,
+                fileId: target.fileId,
+                rev: target.rev,
+                contentHash: step.before.sha,
+                authorizeStructureWrite,
+              }
+            : undefined
+      )
+      if (String(deleted) !== entityId || !journal.dispatches[ordinal])
+        throw pending()
+    } else if (sourceParentId) {
+      const target = step.target
+      await UpdateMerger.promises.moveUpdate(actorId, projectId, 'github', {
+        path: absolute,
+        sourcePath: '/' + step.path,
+        entityType: target.kind === 'document' ? 'doc' : 'file',
+        entityId: target.kind === 'document' ? target.docId : target.fileId,
+        parentFolderId: parentId,
+        sourceParentFolderId: sourceParentId,
+        versionOrRev: target.kind === 'document' ? target.version : target.rev,
+        contentHash: step.before.sha,
+        authorizeStructureWrite,
+      })
+      if (!journal.dispatches[ordinal]) throw pending()
+    } else throw pending()
+    const confirmation = await observeScheduledStep(
+      projectId,
+      journal,
+      ordinal,
+      authorize
+    )
+    await advance(confirmScheduledStructuralPullStep(journal, confirmation))
+  }
+  const terminal = await observeScheduledTerminal(projectId, journal, authorize)
+  await freshRef(authorize, readHead, plan.checkpoint.remoteCommit, 10_000)
+  await advance(sealScheduledStructuralPullJournal(journal, terminal))
+  const deadline = await freshRef(
+    authorize,
+    readHead,
+    plan.checkpoint.remoteCommit,
+    10_000
+  )
+  if (
+    (await HistoryManager.latestVersion(projectId)) !==
+      terminal.historyVersion ||
+    (await currentStructureVersion(projectId)) !== terminal.structureVersion
+  )
+    throw pending()
+  await authorize(5_000)
+  if (performance.now() >= deadline || !(await finish(journal))) throw pending()
+  return {
+    lastSyncCommit: plan.checkpoint.remoteCommit,
+    lastSyncVersion: terminal.historyVersion,
+  }
 }
 
 /**
@@ -797,96 +1318,12 @@ export async function applyStructuralPullUnderLease(input) {
     if (expanded.kind !== 'planned' || !expanded.plan.steps.length)
       throw unsupported()
     const plan = expanded.plan
-    /** @type {Map<string,Buffer>} */
-    const blobs = new Map()
-    const verified = await verifyStructuralPullBlobs(
+    const resultKinds = await stageValidatedOperations(
+      projectId,
       plan,
-      async (entry, limit) => {
-        const blob = await readBlob(entry, limit)
-        if (Buffer.isBuffer(blob) && blob.length <= limit)
-          blobs.set(entry.path, blob)
-        return blob
-      }
+      readBlob,
+      staged
     )
-    if (verified.kind !== 'verified') throw unsupported()
-    /** @type {Array<'folder'|'absent'|'document'|'file'>} */
-    const resultKinds = []
-    for (const step of plan.steps) {
-      if (step.kind === 'add-folder') {
-        resultKinds.push('folder')
-        continue
-      }
-      if (step.kind === 'move') {
-        resultKinds.push(step.target.kind)
-        continue
-      }
-      if (step.kind === 'delete') {
-        if (
-          step.target.kind === 'document' &&
-          (Settings.documentupdater?.enableRetirementQueue !== true ||
-            Settings.documentupdater?.enableRetirementWriterSeal !== true)
-        )
-          throw unsupported()
-        resultKinds.push('absent')
-        continue
-      }
-      if (
-        step.kind === 'replace' &&
-        step.target.kind === 'file' &&
-        step.target.rev >= Number.MAX_SAFE_INTEGER
-      )
-        throw unsupported()
-      const blob = blobs.get(step.path)
-      if (!blob) throw unsupported()
-      const fsPath = await UpdateMerger.promises.writeUpdateToDisk(
-        projectId,
-        Readable.from([blob])
-      )
-      staged.set(step.path, fsPath)
-      const type = await FileTypeManager.promises.getType(
-        '/' + step.path,
-        fsPath,
-        step.kind === 'replace'
-          ? step.target.kind === 'file'
-            ? 'file'
-            : 'doc'
-          : null
-      )
-      const kind =
-        (step.kind === 'replace' && step.target.kind === 'file') ||
-        type.binary ||
-        type.encoding !== 'utf-8'
-          ? 'file'
-          : 'document'
-      // The initial schedule only handles canonical editable bytes, or raw
-      // binary content. Never silently convert an existing doc into a file.
-      if (
-        step.kind === 'replace' &&
-        step.target.kind === 'document' &&
-        kind !== 'document'
-      )
-        throw unsupported()
-      if (kind === 'document') {
-        let text
-        try {
-          text = new TextDecoder('utf-8', {
-            fatal: true,
-            ignoreBOM: true,
-          }).decode(blob)
-        } catch {
-          throw unsupported()
-        }
-        if (
-          text.startsWith('\uFEFF') ||
-          text.includes('\r') ||
-          text.includes('\0') ||
-          !Buffer.from(text).equals(blob)
-        )
-          throw unsupported()
-      }
-      resultKinds.push(kind)
-    }
-    blobs.clear()
     const refreshed = await checkpoint(
       projectId,
       authorize,
@@ -948,399 +1385,23 @@ export async function applyStructuralPullUnderLease(input) {
     )
       throw pending()
 
-    for (let ordinal = 0; ordinal < plan.steps.length; ordinal++) {
-      const step = plan.steps[ordinal],
-        kind = resultKinds[ordinal],
-        previous = prefix(journal, ordinal)
-      const observed = await checkpoint(
-        projectId,
-        authorize,
-        previous.historyDigest,
-        true
-      )
-      if (
-        observed.historyVersion !== previous.historyVersion ||
-        observed.tree.structureVersion !== previous.structureVersion
-      )
-        throw pending()
-      await verifyPrefixEffects(projectId, journal, observed.tree, ordinal)
-      const parent = scheduledParents(step, journal, observed.tree)
-      const { parentId, sourceParentId } = parent
-      const path = step.kind === 'move' ? step.after.path : step.path,
-        absolute = '/' + path
-      if (
-        step.kind === 'add-folder'
-          ? !vacant(observed.tree, absolute)
-          : !(await matchesPlannedTarget(
-              projectId,
-              observed.tree,
-              step,
-              parent
-            ))
-      )
-        throw pending()
-      if (
-        (await HistoryManager.latestVersion(projectId)) !==
-          previous.historyVersion ||
-        (await currentStructureVersion(projectId)) !== previous.structureVersion
-      )
-        throw pending()
-      const expires = await freshRef(
-        authorize,
-        readHead,
-        snapshot.remoteCommit,
-        10_000
-      )
-      const operationId =
-        step.kind === 'delete' && step.target.kind === 'document'
-          ? gitHubDocumentOperationId(
-              {
-                projectId,
-                repoFullName: scope.repoFullName,
-                commit: snapshot.remoteCommit,
-              },
-              'retirement',
-              absolute,
-              step.target
-            )
-          : undefined
-      /** @param {ScheduledCandidate} candidate @param {number} minimumMs @param {string} [ticketId] */
-      async function dispatchCandidate(
-        candidate,
-        minimumMs,
-        ticketId = randomUUID()
-      ) {
-        if (
-          !journal ||
-          journal.dispatches.length !== ordinal ||
-          performance.now() >= expires
-        )
-          throw pending()
-        await advance(
-          dispatchScheduledStructuralPullStep(
-            journal,
-            ticketId,
-            new Date(),
-            candidate
-          )
-        )
-        await authorize(minimumMs)
-        if (performance.now() >= expires) throw pending()
-      }
-      /** @type {import('../../../../app/src/Features/Project/GuardedStructureWrite.mjs').AuthorizeStructureWrite} */
-      const authorizeStructureWrite = async (minimumMs, dispatch) => {
-        await authorize(minimumMs + 3_250)
-        if (
-          !journal ||
-          performance.now() >= expires ||
-          dispatch.path !== absolute ||
-          dispatch.parentFolderId !== parentId ||
-          dispatch.structureVersionBefore !== previous.structureVersion
-        )
-          throw pending()
-        const common = {
-          path,
-          entityId: dispatch.entityId,
-          parentId,
-          structureVersionBefore: previous.structureVersion,
-        }
-        const freshId = () =>
-          id.safeParse(dispatch.entityId).success &&
-          !observed.tree.ids.has(dispatch.entityId)
-        /** @type {ScheduledCandidate} */
-        let candidate
-        /** @type {string|undefined} */
-        let ticketId
-        if (step.kind === 'add-folder') {
-          if (dispatch.action !== 'add-folder' || !freshId()) throw pending()
-          candidate = { ...common, action: 'add-folder', entityKind: 'folder' }
-        } else if (step.kind === 'add') {
-          if (
-            dispatch.action !== 'add' ||
-            dispatch.entityType !== (kind === 'document' ? 'doc' : 'file') ||
-            dispatch.contentHash !== step.after.sha ||
-            !freshId()
-          )
-            throw pending()
-          candidate = {
-            ...common,
-            action: 'add',
-            entityKind: kind === 'document' ? 'document' : 'file',
-            contentHash: step.after.sha,
-          }
-        } else if (step.kind === 'replace') {
-          const old = step.target
-          if (
-            old.kind !== 'file' ||
-            dispatch.action !== 'replace-file' ||
-            dispatch.replacedId !== old.fileId ||
-            dispatch.rev !== old.rev ||
-            dispatch.oldContentHash !== step.before.sha ||
-            dispatch.newContentHash !== step.after.sha ||
-            !freshId()
-          )
-            throw pending()
-          candidate = {
-            ...common,
-            action: 'replace',
-            entityKind: 'file',
-            replacedId: old.fileId,
-            contentHash: step.after.sha,
-            priorVersionOrRev: old.rev,
-          }
-        } else if (step.kind === 'move') {
-          const old = step.target,
-            entityId = old.kind === 'document' ? old.docId : old.fileId,
-            prior = old.kind === 'document' ? old.version : old.rev
-          if (
-            dispatch.action !== 'move' ||
-            dispatch.sourcePath !== '/' + step.path ||
-            dispatch.sourceParentFolderId !== sourceParentId ||
-            dispatch.entityType !==
-              (old.kind === 'document' ? 'doc' : 'file') ||
-            dispatch.entityId !== entityId ||
-            dispatch.versionOrRev !== prior ||
-            dispatch.contentHash !== step.before.sha ||
-            !sourceParentId
-          )
-            throw pending()
-          candidate = {
-            ...common,
-            action: 'move',
-            entityKind: old.kind,
-            sourcePath: step.path,
-            sourceParentId,
-            contentHash: step.after.sha,
-            priorVersionOrRev: prior,
-          }
-        } else if (step.target.kind === 'document') {
-          const old = step.target
-          if (
-            dispatch.action !== 'delete-doc' ||
-            dispatch.entityId !== old.docId ||
-            dispatch.version !== old.version ||
-            !operationId ||
-            dispatch.operationId !== operationId
-          )
-            throw pending()
-          candidate = {
-            ...common,
-            action: 'delete',
-            entityKind: 'document',
-            contentHash: step.before.sha,
-            priorVersionOrRev: old.version,
-          }
-          ticketId = operationId
-          if (dispatch.phase === 'publication') {
-            const admitted = journal.dispatches[ordinal]
-            if (
-              journal.dispatches.length !== ordinal + 1 ||
-              !admitted ||
-              admitted.ticketId !== operationId ||
-              admitted.verified ||
-              !isDeepStrictEqual(admitted.candidate, candidate)
-            )
-              throw pending()
-            await authorize(minimumMs)
-            if (performance.now() >= expires) throw pending()
-            return
-          }
-          if (dispatch.phase !== 'admission') throw pending()
-        } else {
-          const old = step.target
-          if (
-            dispatch.action !== 'delete-file' ||
-            dispatch.entityId !== old.fileId ||
-            dispatch.rev !== old.rev ||
-            dispatch.contentHash !== step.before.sha
-          )
-            throw pending()
-          candidate = {
-            ...common,
-            action: 'delete',
-            entityKind: 'file',
-            contentHash: step.before.sha,
-            priorVersionOrRev: old.rev,
-          }
-        }
-        await dispatchCandidate(candidate, minimumMs, ticketId)
-      }
-
-      if (step.kind === 'add-folder') {
-        const folder = await UpdateMerger.promises.createGuardedFolder(
-          editorId,
-          projectId,
-          'github',
-          {
-            vacant: true,
-            path: absolute,
-            folderId: parentId,
-            authorizeStructureWrite,
-          }
-        )
-        if (
-          String(folder._id) !== journal.dispatches[ordinal]?.candidate.entityId
-        )
-          throw pending()
-      } else if (step.kind === 'add' || step.kind === 'replace') {
-        const fsPath = staged.get(step.path)
-        if (!fsPath) throw pending()
-        const expected =
-          step.kind === 'add'
-            ? {
-                vacant: /** @type {const} */ (true),
-                path: absolute,
-                folderId: parentId,
-                authorizeStructureWrite,
-              }
-            : step.target.kind === 'file'
-              ? {
-                  replace: /** @type {const} */ (true),
-                  path: absolute,
-                  fileId: step.target.fileId,
-                  parentFolderId: parentId,
-                  rev: step.target.rev,
-                  oldContentHash: step.before.sha,
-                  newContentHash: step.after.sha,
-                  authorizeStructureWrite,
-                }
-              : {
-                  docId: step.target.docId,
-                  version: step.target.version,
-                  expectedContentHash: step.after.sha,
-                  authorizeWrite: async (/** @type {number} */ minimumMs) => {
-                    await authorize(minimumMs + 3_250)
-                    if (
-                      (await currentStructureVersion(projectId)) !==
-                        previous.structureVersion ||
-                      performance.now() >= expires
-                    )
-                      throw pending()
-                    if (step.target.kind !== 'document') throw pending()
-                    await dispatchCandidate(
-                      {
-                        action: 'replace',
-                        path,
-                        entityKind: 'document',
-                        entityId: step.target.docId,
-                        parentId,
-                        structureVersionBefore: previous.structureVersion,
-                        contentHash: step.after.sha,
-                        priorVersionOrRev: step.target.version,
-                      },
-                      minimumMs
-                    )
-                  },
-                }
-        const added = await UpdateMerger.promises._mergeUpdate(
-          editorId,
-          projectId,
-          absolute,
-          fsPath,
-          'github',
-          expected
-        )
-        const candidate = journal.dispatches[ordinal]?.candidate
-        if (
-          !candidate ||
-          candidate.action === 'add-folder' ||
-          String(added.entityId) !== candidate.entityId ||
-          added.contentHash !== candidate.contentHash ||
-          added.entityType !==
-            (candidate.entityKind === 'document' ? 'doc' : 'file') ||
-          String(added.folderId) !== parentId ||
-          (step.kind === 'replace' &&
-            step.target.kind === 'file' &&
-            added.rev !== step.target.rev + 1)
-        )
-          throw pending()
-      } else if (step.kind === 'delete') {
-        const target = step.target,
-          entityId = target.kind === 'document' ? target.docId : target.fileId
-        if (target.kind === 'document' && !operationId) throw pending()
-        const deleted = await UpdateMerger.promises.deleteUpdate(
-          editorId,
-          projectId,
-          absolute,
-          'github',
-          target.kind === 'document' && operationId
-            ? {
-                path: absolute,
-                docId: target.docId,
-                version: target.version,
-                operationId,
-                authorizeStructureWrite,
-              }
-            : target.kind === 'file'
-              ? {
-                  path: absolute,
-                  fileId: target.fileId,
-                  rev: target.rev,
-                  contentHash: step.before.sha,
-                  authorizeStructureWrite,
-                }
-              : undefined
-        )
-        if (String(deleted) !== entityId || !journal.dispatches[ordinal])
-          throw pending()
-      } else if (sourceParentId) {
-        const target = step.target
-        await UpdateMerger.promises.moveUpdate(editorId, projectId, 'github', {
-          path: absolute,
-          sourcePath: '/' + step.path,
-          entityType: target.kind === 'document' ? 'doc' : 'file',
-          entityId: target.kind === 'document' ? target.docId : target.fileId,
-          parentFolderId: parentId,
-          sourceParentFolderId: sourceParentId,
-          versionOrRev:
-            target.kind === 'document' ? target.version : target.rev,
-          contentHash: step.before.sha,
-          authorizeStructureWrite,
-        })
-        if (!journal.dispatches[ordinal]) throw pending()
-      } else throw pending()
-      const confirmation = await observeScheduledStep(
-        projectId,
-        journal,
-        ordinal,
-        authorize
-      )
-      await advance(confirmScheduledStructuralPullStep(journal, confirmation))
-    }
-    const terminal = await observeScheduledTerminal(
+    return await executeRemainingSchedule({
       projectId,
+      actorId: editorId,
+      scope,
       journal,
-      authorize
-    )
-    await freshRef(authorize, readHead, snapshot.remoteCommit, 10_000)
-    await advance(sealScheduledStructuralPullJournal(journal, terminal))
-    const deadline = await freshRef(
+      staged,
       authorize,
       readHead,
-      snapshot.remoteCommit,
-      10_000
-    )
-    if (
-      (await HistoryManager.latestVersion(projectId)) !==
-        terminal.historyVersion ||
-      (await currentStructureVersion(projectId)) !== terminal.structureVersion
-    )
-      throw pending()
-    await authorize(5_000)
-    if (
-      performance.now() >= deadline ||
-      !(await SyncStateManager.finishStructuralPull(
-        projectId,
-        baseline,
-        journal,
-        startedAt
-      ))
-    )
-      throw pending()
-    return {
-      lastSyncCommit: snapshot.remoteCommit,
-      lastSyncVersion: terminal.historyVersion,
-    }
+      advancePersisted: advance,
+      finish: current =>
+        SyncStateManager.finishStructuralPull(
+          projectId,
+          baseline,
+          current,
+          startedAt
+        ),
+    })
   } catch (error) {
     if (claimed) throw pending()
     throw error
@@ -1354,6 +1415,275 @@ export async function applyStructuralPullUnderLease(input) {
         'Delegated structural GitHub staging cleanup failed'
       )
   }
+}
+
+const resumeRequest = z.strictObject({
+  projectId: id,
+  ownerId: id,
+  linkId: id,
+  expectedRevision: z.uuid(),
+  attemptId: z.uuid(),
+  prefixDigest: z.string().regex(/^[a-f0-9]{64}$/),
+})
+
+/** Reprove the original plan against the saved immutable base, never a fresh
+ * plan of the partially changed live project.
+ * @param {ScheduledJournal} journal @param {unknown} baseHistory
+ * @param {Tree} current @param {Snapshot} snapshot @param {unknown} treeHeads
+ */
+function verifyResumedPlan(journal, baseHistory, current, snapshot, treeHeads) {
+  const { intent } = journal,
+    { plan } = intent
+  const hashes = historyFiles(baseHistory)
+  if (!hashes) throw pending()
+  /** @type {Map<string,unknown>} */
+  const targets = new Map()
+  for (const step of plan.steps) {
+    if (step.kind === 'add-folder') continue
+    if (step.kind === 'add') {
+      targets.set('/' + step.path, null)
+      continue
+    }
+    const { kind: _kind, ...original } = step.target
+    targets.set('/' + step.path, original)
+    if (step.kind === 'move') targets.set('/' + step.after.path, null)
+  }
+  const proof = planDelegatedStructuralPull({
+    checkpoint: {
+      baseCommit: plan.checkpoint.baseCommit,
+      baseVersion: plan.checkpoint.baseVersion,
+      currentVersion: plan.checkpoint.baseVersion,
+    },
+    git: snapshot,
+    treeHeads,
+    previousHistory: baseHistory,
+    currentHistory: baseHistory,
+    targets,
+  })
+  if (proof.kind !== 'planned') throw pending()
+  const addedFolders = new Set(
+    journal.dispatches.flatMap(item =>
+      item.verified?.effect.kind === 'folder'
+        ? [item.verified.effect.folderId]
+        : []
+    )
+  )
+  const expanded = expandStructuralPullFolders(
+    proof.plan,
+    [...current.folders]
+      .filter(([, folderId]) => !addedFolders.has(folderId))
+      .map(([path, folderId]) => ({ path: path.slice(1), folderId })),
+    [...hashes].map(([path, entry]) => ({ path, sha: entry.sha }))
+  )
+  if (
+    expanded.kind !== 'planned' ||
+    !isDeepStrictEqual(expanded.plan, plan) ||
+    !isDeepStrictEqual(
+      scheduledDigests(plan, hashes),
+      intent.stepHistoryDigests
+    )
+  )
+    throw pending()
+}
+
+/** Explicit owner-only continuation of a fully confirmed prefix. No ticket is
+ * ever replayed, and this never enters observation-only recovery authority.
+ * @param {unknown} input
+ * @param {ReturnType<import('./GitHubAppSnapshotReader.mjs').createGitHubAppSnapshotReader>} readSnapshot
+ */
+export async function resumeScheduledStructuralPull(input, readSnapshot) {
+  const parsed = resumeRequest.safeParse(input)
+  const unresolved = /** @type {const} */ ({
+    outcome: 'unresolved',
+    reason: 'proof-mismatch',
+  })
+  if (!parsed.success) return unresolved
+  const { attemptId, prefixDigest, ...action } = parsed.data
+  const { projectId, ownerId, linkId, expectedRevision } = action
+  return GitHubProjectDelegation.runAuthorizedOwnerStructuralResume(
+    action,
+    async (scope, leases) => {
+      /** @type {Map<string,string>} */
+      const staged = new Map()
+      try {
+        requireEnabled()
+        const baseline = await SyncStateManager.getProjectState(projectId)
+        const record = baseline?.pendingPull
+        const stored = readScheduledStructuralPullJournal(record?.structural)
+        const startedAt = record?.startedAt
+        if (
+          !baseline ||
+          !record ||
+          !stored ||
+          !baseline.delegation ||
+          !(startedAt instanceof Date) ||
+          !Number.isFinite(startedAt.getTime())
+        )
+          return unresolved
+        let journal = stored
+        const { intent } = journal,
+          { plan } = intent,
+          grant = baseline.delegation,
+          count = journal.dispatches.length
+        if (
+          journal.verified ||
+          count === 0 ||
+          count >= plan.steps.length ||
+          journal.dispatches.some(item => !item.verified) ||
+          scheduledStructuralPullPrefixDigest(journal) !== prefixDigest ||
+          Object.hasOwn(record, 'mixed') ||
+          Object.hasOwn(record, 'recovery') ||
+          Object.hasOwn(record, 'verified') ||
+          record.attemptId !== attemptId ||
+          record.attemptId !== intent.attemptId ||
+          record.editorId !== intent.editorId ||
+          record.remoteCommit !== plan.checkpoint.remoteCommit ||
+          intent.projectId !== projectId ||
+          intent.linkId !== linkId ||
+          baseline._id.toString() !== linkId ||
+          intent.grant.ownerId !== ownerId ||
+          grant.ownerId !== ownerId ||
+          intent.grant.connectionGeneration !== grant.connectionGeneration ||
+          intent.grant.ownershipRevision !==
+            (grant.ownershipRevision ?? null) ||
+          !sameScope(intent.scope, scope) ||
+          baseline.delegationRevision !== expectedRevision ||
+          grant.installationId !== scope.installationId ||
+          baseline.repoId !== scope.repoId ||
+          baseline.repoFullName !== scope.repoFullName ||
+          baseline.defaultBranchName !== scope.defaultBranchName ||
+          baseline.lastSyncCommit !== plan.checkpoint.baseCommit ||
+          baseline.lastSyncVersion !== plan.checkpoint.baseVersion ||
+          baseline.mergeStatus !== 'clean' ||
+          baseline.unmergedBranchName != null ||
+          baseline.unmergedBranchHead != null ||
+          baseline.conflictVersion != null
+        )
+          return unresolved
+        const resumeBaseline = baseline
+        const claimTime = startedAt
+        /** @type {Authorize} */
+        async function authorize(minimumMs) {
+          requireEnabled()
+          if (
+            Settings.githubSync?.projectDelegationWritesEnabled !== true ||
+            !sameScope(await leases.reauthorize(), scope)
+          )
+            throw pending()
+          await requireNoRefUpdate(scope)
+          if (
+            !(await SyncStateManager.matchesStructuralPullOwnerResumeState(
+              projectId,
+              resumeBaseline,
+              journal,
+              claimTime,
+              ownerId
+            ))
+          )
+            throw pending()
+          await requireLease(leases, minimumMs)
+        }
+        /** @param {ScheduledJournal} next */
+        async function advance(next) {
+          const accepted =
+            next.dispatches.length > journal.dispatches.length
+              ? await SyncStateManager.appendStructuralPullOwnerResume(
+                  projectId,
+                  resumeBaseline,
+                  journal,
+                  next,
+                  claimTime,
+                  ownerId
+                )
+              : await SyncStateManager.advanceStructuralPullOwnerResume(
+                  projectId,
+                  resumeBaseline,
+                  journal,
+                  next,
+                  claimTime,
+                  ownerId
+                )
+          if (!accepted) throw pending()
+          journal = next
+        }
+        const expected = prefix(journal, count)
+        const observed = await checkpoint(
+          projectId,
+          authorize,
+          expected.historyDigest,
+          true
+        )
+        if (
+          observed.historyVersion !== expected.historyVersion ||
+          observed.tree.structureVersion !== expected.structureVersion
+        )
+          throw pending()
+        await verifyPrefixEffects(projectId, journal, observed.tree, count)
+        await authorize(branchObservationTimeoutMs)
+        const { snapshot, treeHeads, readBlob, readHead } = await readSnapshot(
+          scope,
+          plan.checkpoint.baseCommit
+        )
+        if (
+          snapshot.baseCommit !== plan.checkpoint.baseCommit ||
+          snapshot.remoteCommit !== plan.checkpoint.remoteCommit
+        )
+          throw pending()
+        await authorize(proofBudget)
+        const baseHistory = await HistoryManager.getCheckpointSnapshot(
+          projectId,
+          plan.checkpoint.baseVersion
+        )
+        verifyResumedPlan(
+          journal,
+          baseHistory,
+          observed.tree,
+          snapshot,
+          treeHeads
+        )
+        const kinds = await stageValidatedOperations(
+          projectId,
+          plan,
+          readBlob,
+          staged,
+          count
+        )
+        if (!isDeepStrictEqual(kinds, intent.resultKinds.slice(count)))
+          throw pending()
+        const result = await executeRemainingSchedule({
+          projectId,
+          actorId: ownerId,
+          scope,
+          journal,
+          staged,
+          authorize,
+          readHead,
+          advancePersisted: advance,
+          resumedByOwner: ownerId,
+          finish: current =>
+            SyncStateManager.finishStructuralPullOwnerResume(
+              projectId,
+              resumeBaseline,
+              current,
+              claimTime,
+              ownerId
+            ),
+        })
+        return { outcome: /** @type {const} */ ('settled'), ...result }
+      } catch {
+        return unresolved
+      } finally {
+        const cleanup = await Promise.allSettled(
+          [...staged.values()].map(path => fsPromises.unlink(path))
+        )
+        if (cleanup.some(result => result.status === 'rejected'))
+          logger.warn(
+            { projectId },
+            'Delegated structural GitHub staging cleanup failed'
+          )
+      }
+    }
+  )
 }
 
 /** @typedef {{project:Authority['project'],owner:Authority['owner'],ownershipRevision:string|null,reauthorize:()=>Promise<Link>}} OwnerAuthority */
@@ -1407,7 +1737,7 @@ async function originalScheduleMatches(projectId, journal, tree) {
 /**
  * Owner recovery never creates a new dispatch or repeats a project mutation.
  * If only a prefix completed, acknowledge exact evidence and leave suffix
- * unresolved for attended owner reconciliation.
+ * unresolved. The separate explicit owner-resume path may admit new tickets.
  * @param {{projectId:string,ownerId:string,expectedRevision:string|null,attemptId:string,link:Link,leases:OwnerAuthority,readHead:ReadBranchHead}} input
  * @param {ScheduledJournal} prepared
  */

@@ -602,11 +602,11 @@ export function sealStructuralPullJournal(input, observation) {
 /**
  * Both persisted variants admit only the exact next dispatch, confirmation,
  * or seal; reconstruct it from the already validated prior state.
- * @template {{intentDigest:string,dispatches:Array<{ticketId:string,claimedAt:Date,candidate:unknown,verified?:unknown}>,verified?:unknown}} T
+ * @template {{intentDigest:string,dispatches:Array<{ticketId:string,claimedAt:Date,candidate:unknown,verified?:unknown,executor?:unknown}>,verified?:unknown}} T
  * @param {T|null} prior
  * @param {T|null} target
  * @param {{
- *   dispatch:(prior:T,ticketId:string,claimedAt:Date,candidate:unknown)=>T|null,
+ *   dispatch:(prior:T,ticketId:string,claimedAt:Date,candidate:unknown,executor?:unknown)=>T|null,
  *   confirm:(prior:T,proof:unknown)=>T|null,
  *   seal:(prior:T,proof:unknown)=>T|null,
  *   terminalObservation:(target:T)=>unknown,
@@ -629,7 +629,8 @@ export function exactStructuralJournalTransition(prior, target, operations) {
             prior,
             last.ticketId,
             last.claimedAt,
-            last.candidate
+            last.candidate,
+            last.executor
           )
         : operations.confirm(prior, last.verified))
   return expected != null && JSON.stringify(expected) === JSON.stringify(target)

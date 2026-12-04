@@ -21,6 +21,7 @@ import {
   readStoredStructuralPullJournal,
   isStoredStructuralPullTransition,
 } from './GitHubStructuralPullJournal.mjs'
+import { readScheduledStructuralPullJournal } from './GitHubStructuralPullScheduleEvidence.mjs'
 const { normalizeQuery } = Mongo
 
 /** @typedef {string | import('mongoose').Types.ObjectId | import('mongodb-legacy').ObjectId} ProjectId */
@@ -132,7 +133,7 @@ async function bindLegacyRepository(projectId, link, repoId) {
   return result.acknowledged && result.modifiedCount === 1
 }
 
-/** @typedef {Pick<NonNullable<Awaited<ReturnType<typeof getProjectState>>>, '_id' | 'repoId' | 'repoFullName' | 'defaultBranchName' | 'delegationRevision' | 'lastSyncCommit' | 'lastSyncVersion' | 'unmergedBranchName' | 'unmergedBranchHead' | 'conflictVersion'>} CleanPullBaseline */
+/** @typedef {Pick<NonNullable<Awaited<ReturnType<typeof getProjectState>>>, '_id' | 'repoId' | 'repoFullName' | 'defaultBranchName' | 'delegationRevision' | 'delegation' | 'lastSyncCommit' | 'lastSyncVersion' | 'unmergedBranchName' | 'unmergedBranchHead' | 'conflictVersion'>} CleanPullBaseline */
 /** @typedef {import('./GitHubPullEvidence.mjs').PullRecoveryEvidence} PullRecoveryEvidence */
 /** @typedef {import('./GitHubPullEvidence.mjs').VerifiedPullEvidence} VerifiedPullEvidence */
 /** @typedef {{attemptId: string, editorId: string, remoteCommit: string, startedAt: Date, recovery?: PullRecoveryEvidence, verified?: VerifiedPullEvidence}} PendingPull */
@@ -255,7 +256,7 @@ async function finishDelegatedPull(projectId, base, pull, lastSyncVersion) {
  * @param {CleanPullBaseline} base
  * @param {unknown} input
  * @param {Date} startedAt
- * @param {'live'|'owner-recovery'} [mode]
+ * @param {'live'|'owner-recovery'|'owner-resume'} [mode]
  */
 function structuralPullRecord(
   projectId,
@@ -274,7 +275,11 @@ function structuralPullRecord(
     base.repoId !== scope.repoId ||
     base.repoFullName !== scope.repoFullName ||
     base.defaultBranchName !== scope.defaultBranchName ||
-    (mode === 'live' && base.delegationRevision !== scope.revision) ||
+    (mode !== 'owner-recovery' && base.delegationRevision !== scope.revision) ||
+    (mode === 'live' &&
+      structural.dispatches.some(
+        dispatch => 'executor' in dispatch && dispatch.executor !== undefined
+      )) ||
     (mode === 'owner-recovery' &&
       !z.uuid().nullable().optional().safeParse(base.delegationRevision)
         .success) ||
@@ -390,6 +395,202 @@ function advanceStructuralPullRecovery(
     startedAt,
     'owner-recovery'
   )
+}
+
+/**
+ * Owner resume is a fresh active-grant mutation, never the revoked-grant
+ * observation mode. Bind both the current revision and the frozen grant
+ * fields in the atomic query. The authority wrapper separately verifies
+ * actual project ownership, credential epoch, repository and lease.
+ * @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt @param {string} ownerId
+ */
+function ownerResumeRecord(projectId, base, current, startedAt, ownerId) {
+  const pull = structuralPullRecord(
+    projectId,
+    base,
+    current,
+    startedAt,
+    'owner-resume'
+  )
+  const structural = readScheduledStructuralPullJournal(pull?.structural)
+  if (!pull || !structural || !structural.dispatches.length) return null
+  const { intent } = structural
+  const { grant, scope } = intent
+  const active = base.delegation
+  if (
+    ownerId !== grant.ownerId ||
+    !active ||
+    active.ownerId !== ownerId ||
+    (active.ownershipRevision ?? null) !== grant.ownershipRevision ||
+    active.connectionGeneration !== grant.connectionGeneration ||
+    active.repoId !== scope.repoId ||
+    active.repoFullName !== scope.repoFullName ||
+    active.defaultBranchName !== scope.defaultBranchName ||
+    active.installationId !== scope.installationId ||
+    !active.editorIds?.includes(intent.editorId)
+  )
+    return null
+  return { ...pull, structural }
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {NonNullable<ReturnType<typeof ownerResumeRecord>>} pull */
+function ownerResumeFilter(projectId, base, pull) {
+  const { scope, grant, editorId } = pull.structural.intent
+  return {
+    ...structuralPullFilter(projectId, base, pull),
+    'delegation.ownerId': grant.ownerId,
+    'delegation.ownershipRevision': grant.ownershipRevision,
+    'delegation.connectionGeneration': grant.connectionGeneration,
+    'delegation.repoId': scope.repoId,
+    'delegation.repoFullName': scope.repoFullName,
+    'delegation.defaultBranchName': scope.defaultBranchName,
+    'delegation.installationId': scope.installationId,
+    'delegation.editorIds': editorId,
+  }
+}
+
+/**
+ * Keep an exact verified editor/owner prefix. Only append the next explicitly
+ * owner-attributed ticket; no other change to the prior journal or proof.
+ * @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {StructuralJournal} next @param {Date} startedAt @param {string} ownerId
+ * @param {'append'|'observe'} action
+ */
+async function transitionOwnerResume(
+  projectId,
+  base,
+  current,
+  next,
+  startedAt,
+  ownerId,
+  action
+) {
+  const pull = ownerResumeRecord(projectId, base, current, startedAt, ownerId)
+  const after = ownerResumeRecord(projectId, base, next, startedAt, ownerId)
+  if (
+    !pull ||
+    !after ||
+    !isStoredStructuralPullTransition(pull.structural, after.structural)
+  )
+    return false
+  const prior = pull.structural.dispatches
+  const target = after.structural.dispatches
+  if (action === 'append') {
+    if (
+      pull.structural.verified ||
+      prior.length >= pull.structural.intent.plan.steps.length ||
+      !prior.every(dispatch => !!dispatch.verified) ||
+      target.length !== prior.length + 1 ||
+      target.at(-1)?.executor?.ownerId !== ownerId
+    )
+      return false
+  } else if (
+    prior.length !== target.length ||
+    prior.at(-1)?.executor?.ownerId !== ownerId
+  )
+    return false
+  const result = await GitHubSyncProjectStates.updateOne(
+    ownerResumeFilter(projectId, base, pull),
+    { $set: { 'pendingPull.structural': after.structural } },
+    structuralWriteOptions
+  )
+  return result.acknowledged && result.modifiedCount === 1
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {StructuralJournal} next @param {Date} startedAt @param {string} ownerId */
+function appendStructuralPullOwnerResume(
+  projectId,
+  base,
+  current,
+  next,
+  startedAt,
+  ownerId
+) {
+  return transitionOwnerResume(
+    projectId,
+    base,
+    current,
+    next,
+    startedAt,
+    ownerId,
+    'append'
+  )
+}
+
+/**
+ * Active owner confirms/seals an already owner-dispatched ticket. The
+ * observation-only recovery API remains available after grant rotation.
+ * @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {StructuralJournal} next @param {Date} startedAt @param {string} ownerId
+ */
+function advanceStructuralPullOwnerResume(
+  projectId,
+  base,
+  current,
+  next,
+  startedAt,
+  ownerId
+) {
+  return transitionOwnerResume(
+    projectId,
+    base,
+    current,
+    next,
+    startedAt,
+    ownerId,
+    'observe'
+  )
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt @param {string} ownerId */
+async function matchesStructuralPullOwnerResumeState(
+  projectId,
+  base,
+  current,
+  startedAt,
+  ownerId
+) {
+  const pull = ownerResumeRecord(projectId, base, current, startedAt, ownerId)
+  if (!pull) return false
+  return !!(await GitHubSyncProjectStates.exists(
+    ownerResumeFilter(projectId, base, pull)
+  )
+    .read('primary')
+    .readConcern('majority')
+    .maxTimeMS(3000))
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt @param {string} ownerId */
+async function finishStructuralPullOwnerResume(
+  projectId,
+  base,
+  current,
+  startedAt,
+  ownerId
+) {
+  const pull = ownerResumeRecord(projectId, base, current, startedAt, ownerId)
+  if (
+    !pull?.structural.verified ||
+    pull.structural.dispatches.at(-1)?.executor?.ownerId !== ownerId
+  )
+    return false
+  const result = await GitHubSyncProjectStates.updateOne(
+    ownerResumeFilter(projectId, base, pull),
+    {
+      $set: {
+        lastSyncCommit: pull.remoteCommit,
+        lastSyncVersion: pull.structural.verified.historyVersion,
+      },
+      $unset: { pendingPull: '' },
+    },
+    structuralWriteOptions
+  )
+  return result.acknowledged && result.modifiedCount === 1
 }
 
 /** @param {ProjectId} projectId @param {CleanPullBaseline} base
@@ -1425,6 +1626,10 @@ export default {
   advanceStructuralPullRecovery,
   matchesStructuralPullRecoveryState,
   finishStructuralPullRecovery,
+  appendStructuralPullOwnerResume,
+  advanceStructuralPullOwnerResume,
+  matchesStructuralPullOwnerResumeState,
+  finishStructuralPullOwnerResume,
   removeProjectState,
   claimPersonalMerge,
   updatePersonalMergeCheckpoint,

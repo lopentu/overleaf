@@ -75,7 +75,17 @@ const proof = leaf.proof.extend({
   structureVersion: version,
   effect: stepEffect,
 })
-const dispatch = leaf.dispatch.extend({ candidate, verified: proof.optional() })
+// Existing editor dispatches omit this field, preserving their canonical
+// serialized shape and proof digest. New owner work is explicitly attributed.
+const ownerExecutor = z.strictObject({
+  kind: z.literal('owner-resume'),
+  ownerId: id,
+})
+const dispatch = leaf.dispatch.extend({
+  candidate,
+  verified: proof.optional(),
+  executor: ownerExecutor.optional(),
+})
 const terminal = leaf.terminal.extend({ structureVersion: version })
 const observedTerminal = terminal.omit({ proofDigest: true }).extend({
   effects: z.array(finalEffect).min(1).max(maxScheduledJournalSteps),
@@ -90,6 +100,7 @@ const journal = z.strictObject({
 /** @typedef {z.infer<typeof intent>} ScheduledStructuralPullIntent */
 /** @typedef {z.infer<typeof journal>} ScheduledStructuralPullJournal */
 /** @typedef {z.infer<typeof candidate>} ScheduledStructuralPullCandidate */
+/** @typedef {z.infer<typeof ownerExecutor>} ScheduledStructuralPullOwnerExecutor */
 /** @typedef {z.infer<typeof stepEffect>} ScheduledStructuralPullEffect */
 /** @typedef {z.infer<typeof finalEffect>} ScheduledStructuralFinalEffect */
 /** @typedef {z.infer<typeof scheduledStep>} ScheduledStep */
@@ -299,9 +310,14 @@ export function readScheduledStructuralPullJournal(input) {
   let previousHistory = intent.plan.checkpoint.baseVersion
   let previousDigest = intent.plan.baseContentDigest
   let incomplete = false
+  let ownerSuffix = false
   for (const [index, item] of value.dispatches.entries()) {
     const step = intent.plan.steps[index]
-    const { candidate, verified } = item
+    const { candidate, verified, executor } = item
+    if (executor) {
+      if (index === 0 || executor.ownerId !== intent.grant.ownerId) return null
+      ownerSuffix = true
+    } else if (ownerSuffix) return null
     if (
       incomplete ||
       tickets.has(item.ticketId) ||
@@ -404,6 +420,21 @@ export function readScheduledStructuralPullJournal(input) {
   return value
 }
 
+/**
+ * Bind the advisory owner resume action to the exact validated durable prefix.
+ * The caller must separately prove a nonempty confirmed, incomplete prefix.
+ * @param {unknown} input
+ */
+export function scheduledStructuralPullPrefixDigest(input) {
+  const value = readScheduledStructuralPullJournal(input)
+  return value
+    ? structuralPullDigest('github-structural-pull-resume-prefix-v2', [
+        value.intentDigest,
+        value.dispatches,
+      ])
+    : null
+}
+
 /** @param {unknown} input @returns {ScheduledStructuralPullJournal|null} */
 export function createScheduledStructuralPullJournal(input) {
   const parsed = intent.safeParse(input)
@@ -415,12 +446,16 @@ export function createScheduledStructuralPullJournal(input) {
   }
 }
 
-/** @param {unknown} input @param {string} ticketId @param {Date} claimedAt @param {unknown} candidate */
+/**
+ * @param {unknown} input @param {string} ticketId @param {Date} claimedAt
+ * @param {unknown} candidate @param {unknown} [executor]
+ */
 export function dispatchScheduledStructuralPullStep(
   input,
   ticketId,
   claimedAt,
-  candidate
+  candidate,
+  executor
 ) {
   const value = readScheduledStructuralPullJournal(input)
   if (
@@ -432,7 +467,15 @@ export function dispatchScheduledStructuralPullStep(
     return null
   return readScheduledStructuralPullJournal({
     ...value,
-    dispatches: [...value.dispatches, { ticketId, claimedAt, candidate }],
+    dispatches: [
+      ...value.dispatches,
+      {
+        ticketId,
+        claimedAt,
+        candidate,
+        ...(executor === undefined ? {} : { executor }),
+      },
+    ],
   })
 }
 

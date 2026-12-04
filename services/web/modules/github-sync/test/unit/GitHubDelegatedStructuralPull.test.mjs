@@ -16,6 +16,7 @@ const m = vi.hoisted(() => ({
     },
     githubSync: {
       projectDelegationEnabled: true,
+      projectDelegationWritesEnabled: true,
       projectDelegationStructuralPullEnabled: false,
     },
   },
@@ -24,6 +25,11 @@ const m = vi.hoisted(() => ({
   authorized: vi.fn(),
   mutation: vi.fn(),
   ownerRecovery: vi.fn(),
+  ownerResume: vi.fn(),
+  resumeAdvance: vi.fn(),
+  resumeAppend: vi.fn(),
+  resumeMatches: vi.fn(),
+  resumeFinish: vi.fn(),
   claim: vi.fn(),
   advance: vi.fn(),
   matches: vi.fn(),
@@ -61,6 +67,10 @@ vi.mock('../../app/src/SyncStateManager.mjs', () => ({
     matchesStructuralPullState: m.matches,
     finishStructuralPull: m.finish,
     advanceStructuralPullRecovery: m.recoveryAdvance,
+    advanceStructuralPullOwnerResume: m.resumeAdvance,
+    appendStructuralPullOwnerResume: m.resumeAppend,
+    matchesStructuralPullOwnerResumeState: m.resumeMatches,
+    finishStructuralPullOwnerResume: m.resumeFinish,
     matchesStructuralPullRecoveryState: m.recoveryMatches,
     finishStructuralPullRecovery: m.recoveryFinish,
     abortPreparedStructuralPull: m.recoveryAbort,
@@ -71,6 +81,7 @@ vi.mock('../../app/src/GitHubProjectDelegation.mjs', () => ({
     runAuthorized: m.authorized,
     runAuthorizedMutation: m.mutation,
     runAuthorizedOwnerRecovery: m.ownerRecovery,
+    runAuthorizedOwnerStructuralResume: m.ownerResume,
   },
 }))
 vi.mock('../../app/src/HistoryManager.mjs', () => ({
@@ -304,6 +315,14 @@ beforeEach(() => {
       owner: { assertHeldFor: held },
     })
   )
+  m.ownerResume.mockImplementation(async (request, fn) =>
+    fn(scope, {
+      binding: request,
+      reauthorize,
+      project: { assertHeldFor: held },
+      owner: { assertHeldFor: held },
+    })
+  )
   reauthorize.mockResolvedValue(scope)
   held.mockImplementation(async budget => performance.now() + budget + 30_000)
   m.matchesPrepared.mockResolvedValue(true)
@@ -365,6 +384,13 @@ beforeEach(() => {
   }
   m.advance.mockImplementation(advance)
   m.recoveryAdvance.mockImplementation(advance)
+  m.resumeAdvance.mockImplementation(advance)
+  m.resumeAppend.mockImplementation(advance)
+  m.resumeMatches.mockResolvedValue(true)
+  m.resumeFinish.mockImplementation(async () => {
+    pending = undefined
+    return true
+  })
   m.finish.mockImplementation(async () => {
     pending = undefined
     return true
@@ -1017,7 +1043,7 @@ it('schedules canonical existing-doc edit, explicit folder creation, then a depe
   expect(m.finish).toHaveBeenCalledTimes(1)
 })
 
-it('owner confirms an exact lost folder reply but never dispatches the untouched suffix', async () => {
+it('owner confirms an exact lost folder reply and separately resumes only the verified suffix', async () => {
   fixture('newdir/new.png', binary, 'add')
   const newFolder = '5'.repeat(24)
   m.createFolder.mockImplementation(async (_, __, ___, guard) => {
@@ -1035,6 +1061,20 @@ it('owner confirms an exact lost folder reply but never dispatches the untouched
   })
   await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
   const attemptId = pending?.attemptId
+  const { resumeScheduledStructuralPull } =
+    await import('../../app/src/GitHubDelegatedStructuralPull.mjs')
+  const { scheduledStructuralPullPrefixDigest } =
+    await import('../../app/src/GitHubStructuralPullScheduleEvidence.mjs')
+  const uncertain = {
+    ...ownerRequest,
+    linkId,
+    attemptId,
+    prefixDigest: scheduledStructuralPullPrefixDigest(pending?.structural),
+  }
+  expect(await resumeScheduledStructuralPull(uncertain, read)).toMatchObject({
+    outcome: 'unresolved',
+  })
+  expect(m.apply).not.toHaveBeenCalled()
   expect(pending?.structural.dispatches).toHaveLength(1)
   expect(pending?.structural.dispatches[0].verified).toBeUndefined()
   expect(
@@ -1048,6 +1088,215 @@ it('owner confirms an exact lost folder reply but never dispatches the untouched
   expect(m.createFolder).toHaveBeenCalledTimes(1)
   expect(m.apply).not.toHaveBeenCalled()
   expect(m.recoveryFinish).not.toHaveBeenCalled()
+
+  const prefix = structuredClone(pending?.structural)
+  const request = {
+    ...ownerRequest,
+    linkId,
+    attemptId,
+    prefixDigest: scheduledStructuralPullPrefixDigest(prefix),
+  }
+  m.apply.mockImplementation(async (actor, _, path, __, ___, guard) => {
+    expect(actor).toBe(ownerId)
+    expect(path).toBe('/newdir/new.png')
+    expect(guard).toMatchObject({ folderId: newFolder })
+    await guard.authorizeStructureWrite(10_000, {
+      action: 'add',
+      path,
+      entityType: 'file',
+      entityId: candidateId,
+      parentFolderId: newFolder,
+      contentHash: hash(binary),
+      structureVersionBefore: structureVersion,
+    })
+    expect(pending?.structural.dispatches[0]).toEqual(prefix?.dispatches[0])
+    expect(pending?.structural.dispatches[1]).toMatchObject({
+      executor: { kind: 'owner-resume', ownerId },
+    })
+    live.files.push({
+      path,
+      file: { _id: candidateId, rev: 0, hash: hash(binary) },
+    })
+    history['newdir/new.png'] = { data: { hash: hash(binary) } }
+    version++
+    structureVersion++
+    return {
+      entityType: 'file',
+      entityId: candidateId,
+      rev: 0,
+      folderId: newFolder,
+      contentHash: hash(binary),
+    }
+  })
+  expect(
+    await resumeScheduledStructuralPull(
+      { ...request, prefixDigest: '0'.repeat(64) },
+      read
+    )
+  ).toMatchObject({ outcome: 'unresolved' })
+  expect(m.apply).not.toHaveBeenCalled()
+  // Even a valid confirmed prefix does not permit a changed branch.
+  const exactSnapshot = await read()
+  read.mockResolvedValueOnce({
+    ...exactSnapshot,
+    snapshot: { ...exactSnapshot.snapshot, remoteCommit: 'c'.repeat(40) },
+  })
+  expect(await resumeScheduledStructuralPull(request, read)).toMatchObject({
+    outcome: 'unresolved',
+  })
+  expect(m.apply).not.toHaveBeenCalled()
+  structureVersion++
+  expect(await resumeScheduledStructuralPull(request, read)).toMatchObject({
+    outcome: 'unresolved',
+  })
+  expect(m.apply).not.toHaveBeenCalled()
+  structureVersion--
+  read.mockResolvedValueOnce({
+    ...exactSnapshot,
+    treeHeads: { ...exactSnapshot.treeHeads, remote: 'c'.repeat(40) },
+  })
+  expect(await resumeScheduledStructuralPull(request, read)).toMatchObject({
+    outcome: 'unresolved',
+  })
+  expect(m.apply).not.toHaveBeenCalled()
+  head.mockResolvedValueOnce(baseCommit)
+  expect(await resumeScheduledStructuralPull(request, read)).toMatchObject({
+    outcome: 'unresolved',
+  })
+  expect(m.apply).not.toHaveBeenCalled()
+  expect(m.resumeAppend).not.toHaveBeenCalled()
+  expect(await resumeScheduledStructuralPull(request, read)).toEqual({
+    outcome: 'settled',
+    lastSyncCommit: remoteCommit,
+    lastSyncVersion: baseVersion + 1,
+  })
+  expect(m.createFolder).toHaveBeenCalledTimes(1)
+  expect(m.apply).toHaveBeenCalledTimes(1)
+  expect(m.resumeAdvance).toHaveBeenCalled()
+  expect(pending).toBeUndefined()
+})
+
+it('observes a lost owner-resumed retirement reply using actual owner attribution, never replay', async () => {
+  const { resumeScheduledStructuralPull } =
+    await import('../../app/src/GitHubDelegatedStructuralPull.mjs')
+  const { scheduledStructuralPullPrefixDigest } =
+    await import('../../app/src/GitHubStructuralPullScheduleEvidence.mjs')
+  const originalDoc = 'retire me',
+    base = tree([
+      leaf('main.tex', stable),
+      leaf('a.png', binary),
+      leaf('z.tex', originalDoc),
+    ]),
+    remote = tree([leaf('main.tex', stable)])
+  read.mockResolvedValue({
+    snapshot: { baseCommit, remoteCommit, fastForward: true, base, remote },
+    treeHeads: {
+      base: gitTreeSha(base, true),
+      remote: gitTreeSha(remote, true),
+    },
+    readBlob,
+    readHead: head,
+  })
+  live.files.push({
+    path: '/a.png',
+    file: { _id: candidateId, rev: 4, hash: hash(binary) },
+  })
+  live.docs.push({ path: '/z.tex', doc: { _id: removedId } })
+  history['a.png'] = { data: { hash: hash(binary) } }
+  history['z.tex'] = { data: { hash: hash(originalDoc) } }
+  const oldHistory = structuredClone(history)
+  m.checkpoint.mockImplementation(async (_, requestedVersion) =>
+    structuredClone(requestedVersion === baseVersion ? oldHistory : history)
+  )
+  m.delete.mockImplementation(async (actor, _, path, __, guard) => {
+    if (path === '/a.png') {
+      expect(actor).toBe(editorId)
+      await guard.authorizeStructureWrite(10_000, {
+        action: 'delete-file',
+        path,
+        entityType: 'file',
+        entityId: candidateId,
+        parentFolderId: rootId,
+        rev: 4,
+        contentHash: hash(binary),
+        structureVersionBefore: structureVersion,
+      })
+      live.files = []
+      delete history['a.png']
+      version++
+      structureVersion++
+      throw new Error('synthetic lost original delete reply')
+    }
+    expect(path).toBe('/z.tex')
+    expect(actor).toBe(ownerId)
+    const operationId = guard.operationId
+    for (const phase of ['admission', 'publication']) {
+      await guard.authorizeStructureWrite(10_000, {
+        action: 'delete-doc',
+        phase,
+        path,
+        entityType: 'doc',
+        entityId: removedId,
+        parentFolderId: rootId,
+        version: 12,
+        operationId,
+        structureVersionBefore: structureVersion,
+      })
+    }
+    live.docs = live.docs.filter(row => row.doc._id !== removedId)
+    delete history['z.tex']
+    version++
+    structureVersion++
+    m.retirement.mockResolvedValue({
+      status: 'committed',
+      retirement: {
+        projectId,
+        docId: removedId,
+        operationId,
+        version: 12,
+        folderId: rootId,
+        path,
+        userId: ownerId,
+        requiresDelegatedAuthority: true,
+        completedAt: new Date(),
+      },
+    })
+    throw new Error('synthetic lost owner retirement reply')
+  })
+  await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+  const attemptId = pending?.attemptId
+  expect(
+    await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+  ).toMatchObject({ outcome: 'unresolved' })
+  const request = {
+    ...ownerRequest,
+    attemptId,
+    linkId,
+    prefixDigest: scheduledStructuralPullPrefixDigest(pending?.structural),
+  }
+  expect(await resumeScheduledStructuralPull(request, read)).toMatchObject({
+    outcome: 'unresolved',
+  })
+  expect(pending?.structural.dispatches[1]).toMatchObject({
+    executor: { kind: 'owner-resume', ownerId },
+  })
+  expect(pending?.structural.dispatches[1].verified).toBeUndefined()
+  const updatedRequest = {
+    ...request,
+    prefixDigest: scheduledStructuralPullPrefixDigest(pending?.structural),
+  }
+  expect(
+    await resumeScheduledStructuralPull(updatedRequest, read)
+  ).toMatchObject({ outcome: 'unresolved' })
+  expect(m.delete).toHaveBeenCalledTimes(2)
+  expect(
+    await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+  ).toEqual({
+    outcome: 'settled',
+    lastSyncCommit: remoteCommit,
+    lastSyncVersion: baseVersion + 2,
+  })
+  expect(m.delete).toHaveBeenCalledTimes(2)
 })
 
 it('refuses a final callback whose actual structure version changed before journal dispatch', async () => {

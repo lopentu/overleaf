@@ -942,6 +942,67 @@ describe('GitHub mutation authorization', () => {
     expect(operation).not.toHaveBeenCalled()
   })
 
+  it('requires live owner and active unchanged grant plus personal repository authority for explicit structural resume', async () => {
+    const previous = Settings.githubSync
+    Settings.githubSync = {
+      ...previous,
+      projectDelegationEnabled: true,
+      projectDelegationWritesEnabled: true,
+      projectDelegationStructuralPullEnabled: true,
+    }
+    try {
+      const revision = await storedGrant()
+      const action = { projectId, ownerId, linkId, expectedRevision: revision }
+      const operation = vi.fn().mockResolvedValue('synthetic-resumed')
+      mocks.verifyWritePermission.mockClear()
+      expect(
+        await GitHubProjectDelegation.runAuthorizedOwnerStructuralResume(
+          action,
+          operation
+        )
+      ).toBe('synthetic-resumed')
+      expect(mocks.verifyWritePermission).toHaveBeenCalledExactlyOnceWith(
+        personalToken,
+        repository
+      )
+      expect(operation).toHaveBeenCalledTimes(1)
+      mocks.verifyWritePermission.mockResolvedValueOnce(false)
+      await assert.rejects(
+        GitHubProjectDelegation.runAuthorizedOwnerStructuralResume(
+          action,
+          operation
+        ),
+        /delegation/
+      )
+      expect(operation).toHaveBeenCalledTimes(1)
+      mocks.verifyWritePermission.mockImplementationOnce(async () => {
+        mocks.generation.mockResolvedValue(otherGeneration)
+        return true
+      })
+      await assert.rejects(
+        GitHubProjectDelegation.runAuthorizedOwnerStructuralResume(
+          action,
+          operation
+        ),
+        /delegation/
+      )
+      expect(operation).toHaveBeenCalledTimes(1)
+      mocks.generation.mockResolvedValue(generation)
+      const link = await mocks.state()
+      mocks.state.mockResolvedValue({ ...link, delegation: undefined })
+      await assert.rejects(
+        GitHubProjectDelegation.runAuthorizedOwnerStructuralResume(
+          action,
+          operation
+        ),
+        /delegation/
+      )
+      expect(operation).toHaveBeenCalledTimes(1)
+    } finally {
+      Settings.githubSync = previous
+    }
+  })
+
   it('lets the current owner hold exact settlement authority after the original editor is removed', async () => {
     const revision = await storedGrant()
     mocks.project.mockResolvedValue({ owner_ref: ownerId, editors: [] })
