@@ -4,12 +4,32 @@ For a standalone installation, use the [portable Docker Compose guide](../../dep
 It includes image preparation, configuration, accounts and recovery on a
 separate Linux Docker host.
 
-The [LOPE lab service](https://overleaf.lopen.linguistics.ntu.edu.tw/) serves
-source `cb7f6803035fb8f4a5df5db9bc215a1f025cbecd` and image
-`sha256:19957473a0d23ddfc363a0882a9584a8b08ece6b28979932cce138f93e7704a2`.
-Its deployment and recovery use the managed
-[runtime contract](https://github.com/lopentu/server-utils/blob/main/services/overleaf/lope-service.json)
-and [lab operations runbook](https://github.com/lopentu/server-utils/blob/main/services/overleaf/OPERATIONS.md).
+The [LOPE lab service](https://overleaf.lopen.linguistics.ntu.edu.tw/) has its
+live image and recovery decisions maintained in the fleet repository. Use the
+managed [runtime contract](https://github.com/lopentu/server-utils/blob/main/services/overleaf/lope-service.json)
+and [lab operations runbook](https://github.com/lopentu/server-utils/blob/main/services/overleaf/OPERATIONS.md)
+for current deployment and recovery instructions.
+
+For exact recovery of the December 3, 2026 accepted deployment, use the
+immutable fleet record for the
+[Web image and authenticated archive](https://github.com/lopentu/server-utils/blob/4f50885aa17d619a8a0f44368958843afc842bb1/docs/OVERLEAF_RELEASE_CHECKLIST.md#december-3--zip-web-production-publication),
+[paired Native Git admission](https://github.com/lopentu/server-utils/blob/4f50885aa17d619a8a0f44368958843afc842bb1/services/overleaf/git-artifact.json),
+and [compiler recovery](https://github.com/lopentu/server-utils/blob/4f50885aa17d619a8a0f44368958843afc842bb1/docs/OVERLEAF_COMPILER_WORKFLOW_2026-11-13.md#december-3--shared-system-font-compiler-publication).
+The authenticated archives and recorded image identities are the exact
+recovery inputs.
+
+On December 4, 2026, [PR #52](https://github.com/lopentu/overleaf/pull/52)
+and [PR #53](https://github.com/lopentu/overleaf/pull/53) were integrated into
+`ext-ce` at [a37292b7](https://github.com/lopentu/overleaf/commit/a37292b7c29c8af2d34a4bf092361c7d919372e1).
+The resulting source tree `fb2463fe0ff3220e5621281ba88488f5738b146c` matches the
+qualified source at `787c3bdeeba20a7e4ea908512c6c18ae4f4c31be`.
+[PR #54](https://github.com/lopentu/overleaf/pull/54), which updates Mongoose
+to 8.24.10, was then merged at
+[a641e505](https://github.com/lopentu/overleaf/commit/a641e505fe2571a34eafcd2e3f1d7502fd605e9c).
+That source merge passed the strict offline runtime audit but did not deploy
+its new candidate image. Candidate promotion, provider feature activation
+and remaining workflow acceptance continue under the fleet release checklist
+below.
 
 ## Build and local checks
 
