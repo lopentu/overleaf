@@ -387,6 +387,226 @@ describe('delegated structural evidence', function () {
     ).not.toBeNull()
   })
 
+  it('requires ordinary binary replacement to publish a fresh exact identity and increment the old revision by one', function () {
+    const value = intent()
+    const replacement = {
+      ...value,
+      plan: {
+        ...value.plan,
+        steps: [
+          {
+            kind: 'replace',
+            path: 'image.png',
+            before: leaf('image.png', old),
+            after: leaf('image.png', updated),
+            target: { kind: 'file', fileId: id, rev: 4 },
+          },
+        ],
+      },
+      resultKinds: ['file'],
+      parentBindings: [{ parentId }],
+    }
+    const journal = createStructuralPullJournal(replacement)
+    assert(journal)
+    const candidate = {
+      action: 'replace',
+      path: 'image.png',
+      entityId: id2,
+      entityKind: 'file',
+      contentHash: updated,
+      parentId,
+      priorVersionOrRev: 4,
+      replacedId: id,
+    }
+    const dispatched = dispatchStructuralPullStep(
+      journal,
+      ticketA,
+      claimTime,
+      candidate
+    )
+    assert(dispatched)
+    expect(
+      dispatchStructuralPullStep(journal, ticketA, claimTime, {
+        ...candidate,
+        entityId: id,
+        replacedId: undefined,
+      })
+    ).toBeNull()
+    expect(
+      dispatchStructuralPullStep(journal, ticketA, claimTime, {
+        ...candidate,
+        priorVersionOrRev: 3,
+      })
+    ).toBeNull()
+    expect(
+      dispatchStructuralPullStep(journal, ticketA, claimTime, {
+        ...candidate,
+        contentHash: old,
+      })
+    ).toBeNull()
+    const effect = {
+      kind: 'file',
+      path: 'image.png',
+      fileId: id2,
+      rev: 5,
+      contentHash: updated,
+      parentId,
+      replacedId: id,
+    }
+    for (const changed of [
+      { ...effect, rev: 4 },
+      { ...effect, rev: 6 },
+      { ...effect, fileId: id },
+      { ...effect, replacedId: undefined },
+      { ...effect, contentHash: old },
+      { ...effect, retirementId: ticketA },
+    ]) {
+      expect(
+        confirmStructuralPullStep(dispatched, { ...receiptA, effect: changed })
+      ).toBeNull()
+    }
+    const complete = confirmStructuralPullStep(dispatched, {
+      ...receiptA,
+      historyDigest: ending,
+      effect,
+    })
+    assert(complete)
+    const sealed = sealStructuralPullJournal(complete, {
+      ...terminal,
+      historyVersion: receiptA.historyVersion,
+      effects: [effect],
+    })
+    expect(readStructuralPullJournal(sealed)).toEqual(sealed)
+    expect(sealed?.verified?.proofDigest).toMatch(/^[0-9a-f]{64}$/)
+    expect(
+      createStructuralPullJournal({
+        ...replacement,
+        plan: {
+          ...replacement.plan,
+          steps: [
+            {
+              ...replacement.plan.steps[0],
+              target: {
+                kind: 'file',
+                fileId: id,
+                rev: Number.MAX_SAFE_INTEGER,
+              },
+            },
+          ],
+        },
+      })
+    ).toBeNull()
+  })
+
+  it('preserves edit-only document replacement without permitting a new document identity', function () {
+    const value = intent()
+    const journal = createStructuralPullJournal({
+      ...value,
+      plan: {
+        ...value.plan,
+        steps: [
+          {
+            kind: 'replace',
+            path: 'old.tex',
+            before: leaf('old.tex', old),
+            after: leaf('old.tex', updated),
+            target: {
+              kind: 'document',
+              docId: id,
+              version: 2,
+              contentHash: old,
+            },
+          },
+        ],
+      },
+      resultKinds: ['document'],
+      parentBindings: [{ parentId }],
+    })
+    const candidate = {
+      action: 'replace',
+      path: 'old.tex',
+      entityId: id,
+      entityKind: 'document',
+      parentId,
+      contentHash: updated,
+      priorVersionOrRev: 2,
+    }
+    const dispatched = dispatchStructuralPullStep(
+      journal,
+      ticketA,
+      claimTime,
+      candidate
+    )
+    assert(dispatched)
+    expect(
+      dispatchStructuralPullStep(journal, ticketA, claimTime, {
+        ...candidate,
+        entityId: id2,
+        replacedId: id,
+      })
+    ).toBeNull()
+    const effect = {
+      kind: 'document',
+      path: 'old.tex',
+      docId: id,
+      version: 4,
+      parentId,
+      contentHash: updated,
+    }
+    expect(
+      confirmStructuralPullStep(dispatched, { ...receiptA, effect })
+    ).not.toBeNull()
+  })
+
+  it('cannot reuse an earlier retired identity for a new binary replacement', function () {
+    const value = intent()
+    const secondId = '6'.repeat(24)
+    const journal = createStructuralPullJournal({
+      ...value,
+      plan: {
+        ...value.plan,
+        steps: [
+          value.plan.steps[0],
+          {
+            kind: 'replace',
+            path: 'image.png',
+            before: leaf('image.png', old),
+            after: leaf('image.png', updated),
+            target: { kind: 'file', fileId: secondId, rev: 4 },
+          },
+        ],
+      },
+      resultKinds: ['absent', 'file'],
+    })
+    const first = dispatchStructuralPullStep(
+      journal,
+      ticketA,
+      claimTime,
+      candidateA
+    )
+    const settled = confirmStructuralPullStep(first, receiptA)
+    assert(settled)
+    const next = {
+      action: 'replace',
+      path: 'image.png',
+      entityId: id,
+      entityKind: 'file',
+      contentHash: updated,
+      parentId,
+      priorVersionOrRev: 4,
+      replacedId: secondId,
+    }
+    expect(
+      dispatchStructuralPullStep(settled, ticketB, claimTime, next)
+    ).toBeNull()
+    expect(
+      dispatchStructuralPullStep(settled, ticketB, claimTime, {
+        ...next,
+        entityId: id2,
+      })
+    ).not.toBeNull()
+  })
+
   it('binds a document-to-file replacement to exact retirement and replacement IDs', function () {
     const value = intent()
     const journal = createStructuralPullJournal({

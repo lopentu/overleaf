@@ -11,6 +11,8 @@ import FileTypeManager from '../Uploads/FileTypeManager.mjs'
 import ProjectEntityHandler from '../Project/ProjectEntityHandler.mjs'
 import {
   guardedAddition,
+  guardedFolderAddition,
+  guardedFileReplacement,
   guardedDeletion,
   guardedMove,
   guardedStructureChanged,
@@ -101,7 +103,8 @@ async function _determineFileType(path, fsPath, existingFileType) {
 /** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedFileDeletion} GuardedFileDeletion */
 /** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedDocumentDeletion} GuardedDocumentDeletion */
 /** @typedef {ExpectedDocument | ExpectedDocumentReplacement | ExpectedFile | null} ExpectedEntity */
-/** @typedef {ExpectedEntity | GuardedAddition} ExpectedUpdate */
+/** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedFileReplacement} GuardedFileReplacement */
+/** @typedef {ExpectedEntity | GuardedAddition | GuardedFileReplacement} ExpectedUpdate */
 /** @typedef {(ExpectedDocument & {operationId?: string}) | ExpectedFile | GuardedFileDeletion | GuardedDocumentDeletion} ExpectedDeletion */
 
 /**
@@ -142,7 +145,10 @@ async function _mergeUpdate(
   source,
   expectedEntity
 ) {
-  const vacancy = guardedAddition(expectedEntity, path, source)
+  const binaryReplacement = guardedFileReplacement(expectedEntity, path, source)
+  const vacancy = binaryReplacement
+    ? null
+    : guardedAddition(expectedEntity, path, source)
   const expectedDocument = expectedEntity && 'docId' in expectedEntity
   let existingFileType
   if (expectedEntity === undefined) {
@@ -188,6 +194,14 @@ async function _mergeUpdate(
       userId,
       expectedEntity
     )
+    if (
+      binaryReplacement &&
+      (file.hash !== binaryReplacement.newContentHash ||
+        file.rev !== binaryReplacement.rev + 1 ||
+        String(file._id) === binaryReplacement.fileId ||
+        String(folder._id) !== binaryReplacement.parentFolderId)
+    )
+      throw guardedStructureChanged()
     if (replacement && file.hash !== replacement.blobHash) {
       throw new OError(
         'The binary replacement did not match the GitHub blob.',
@@ -202,7 +216,9 @@ async function _mergeUpdate(
       entityId: file._id,
       rev: file.rev,
       folderId: folder._id,
-      ...(replacement || vacancy ? { contentHash: file.hash } : {}),
+      ...(replacement || vacancy || binaryReplacement
+        ? { contentHash: file.hash }
+        : {}),
     }
   } else if (fileType === 'doc') {
     const { doc, folder, contentHash } = await _processDoc(
@@ -318,6 +334,22 @@ async function createFolder(projectId, path, userId) {
   return folder
 }
 
+// Explicit single folder creation. Git does not track empty directories;
+// the structural journal must claim each parent separately, never recurse.
+/** @param {string} userId @param {string} projectId @param {string} source @param {import('../Project/GuardedStructureWrite.mjs').GuardedAddition} expected */
+async function createGuardedFolder(userId, projectId, source, expected) {
+  const guard = guardedFolderAddition(expected, source)
+  if (!guard) throw guardedStructureChanged()
+  return EditorController.promises.addFolder(
+    projectId,
+    guard.folderId,
+    path.basename(guard.path),
+    source,
+    userId,
+    guard
+  )
+}
+
 // This entry point is server-internal and requires a guarded existing leaf.
 // Keep the ordinary editor notification and project history path.
 /** @param {string} userId @param {string} projectId @param {string} source @param {import('../Project/GuardedStructureWrite.mjs').GuardedMove} expected */
@@ -358,5 +390,6 @@ export default {
     deleteUpdate,
     moveUpdate,
     createFolder,
+    createGuardedFolder,
   },
 }

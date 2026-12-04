@@ -219,20 +219,39 @@ async function applyBoundPull(
   if (!proof.success || proof.data.baseCommit !== lastSyncCommit)
     throw unsupported()
   if (Settings.githubSync?.projectDelegationStructuralPullEnabled === true) {
-    const basePaths = new Set(
+    const baseLeaves = new Map(
       proof.data.base
         .filter(entry => entry.type !== 'tree')
-        .map(entry => entry.path)
+        .map(entry => [entry.path, entry])
     )
-    const remotePaths = new Set(
+    const remoteLeaves = new Map(
       proof.data.remote
         .filter(entry => entry.type !== 'tree')
-        .map(entry => entry.path)
+        .map(entry => [entry.path, entry])
     )
-    if (
-      basePaths.size !== remotePaths.size ||
-      [...basePaths].some(path => !remotePaths.has(path))
-    ) {
+    const pathChange =
+      baseLeaves.size !== remoteLeaves.size ||
+      [...baseLeaves.keys()].some(path => !remoteLeaves.has(path))
+    let binaryChange = false
+    if (!pathChange) {
+      const changed = [...remoteLeaves.values()]
+        .filter(
+          entry =>
+            entry.type === 'blob' &&
+            baseLeaves.get(entry.path)?.sha !== entry.sha
+        )
+        .map(entry => entry.path)
+      if (changed.length) {
+        // This is a read-only routing observation, never authority. The
+        // structural worker independently proves the exact current target.
+        const targets = await captureImportTargets(projectId, changed)
+        binaryChange = changed.some(path => {
+          const target = targets.get('/' + path)
+          return target && 'fileId' in target
+        })
+      }
+    }
+    if (pathChange || binaryChange) {
       const { applyStructuralPullUnderLease } =
         await import('./GitHubDelegatedStructuralPull.mjs')
       return withProjectAndOwnerMutationScope(

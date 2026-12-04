@@ -4,6 +4,7 @@ import OError from '@overleaf/o-error'
 import Metrics from '@overleaf/metrics'
 import ProjectEntityUpdateHandler from '../Project/ProjectEntityUpdateHandler.mjs'
 import { retirementEnabled } from '../Project/ProjectDocumentRetirementCoordinator.mjs'
+import { guardedFolderAddition } from '../Project/GuardedStructureWrite.mjs'
 import ProjectOptionsHandler from '../Project/ProjectOptionsHandler.mjs'
 import ProjectDetailsHandler from '../Project/ProjectDetailsHandler.mjs'
 import ProjectDeleter from '../Project/ProjectDeleter.mjs'
@@ -340,7 +341,25 @@ const EditorController = {
     )
   },
 
-  addFolder(projectId, folderId, folderName, source, userId, callback) {
+  addFolder(
+    projectId,
+    folderId,
+    folderName,
+    source,
+    userId,
+    expected,
+    callback
+  ) {
+    if (typeof expected === 'function') {
+      callback = expected
+      expected = undefined
+    }
+    let guard
+    try {
+      guard = guardedFolderAddition(expected, source)
+    } catch (err) {
+      return callback(err)
+    }
     folderName = folderName.trim()
     Metrics.inc('editor.add-folder')
     ProjectEntityUpdateHandler.addFolder(
@@ -348,6 +367,7 @@ const EditorController = {
       folderId,
       folderName,
       userId,
+      ...(guard ? [guard] : []),
       (err, folder, folderId) => {
         if (err) {
           OError.tag(err, 'could not add folder', {

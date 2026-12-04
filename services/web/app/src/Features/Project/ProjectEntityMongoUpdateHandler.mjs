@@ -7,7 +7,9 @@ import Settings from '@overleaf/settings'
 import OError from '@overleaf/o-error'
 import {
   guardedAddition,
+  guardedFolderAddition,
   guardedFileDeletion,
+  guardedFileReplacement,
   guardedMove,
   guardedStructureChanged,
   structureWriteBudgetMs,
@@ -170,59 +172,171 @@ async function addFile(projectId, folderId, fileRef, userId, expected) {
   return { result, project: newProject }
 }
 
-async function addFolder(projectId, parentFolderId, folderName, userId) {
+async function addFolder(
+  projectId,
+  parentFolderId,
+  folderName,
+  userId,
+  expected
+) {
+  const guard = guardedFolderAddition(expected, 'github')
+  if (guard && String(parentFolderId) !== guard.folderId)
+    throw guardedStructureChanged()
   const project = await ProjectGetter.promises.getProjectWithoutLock(
     projectId,
-    { rootFolder: true, name: true, overleaf: true }
+    {
+      rootFolder: true,
+      name: true,
+      overleaf: true,
+      ...(guard ? { version: true } : {}),
+    }
   )
   parentFolderId = _confirmFolder(project, parentFolderId)
   const folder = new Folder({ name: folderName })
-  await _putElement(project, parentFolderId, folder, 'folder', userId)
+  const { project: newProject } = await _putElement(
+    project,
+    parentFolderId,
+    folder,
+    'folder',
+    userId,
+    guard
+  )
+  if (guard) {
+    const added = await ProjectLocator.promises.findElement({
+      project: newProject,
+      element_id: folder._id,
+      type: 'folder',
+    })
+    if (
+      String(added.element._id) !== String(folder._id) ||
+      String(added.folder._id) !== guard.folderId ||
+      added.path.fileSystem !== guard.path ||
+      added.element.docs?.length ||
+      added.element.fileRefs?.length ||
+      added.element.folders?.length
+    )
+      throw guardedStructureChanged()
+  }
   return { folder, parentFolderId }
 }
 
-async function replaceFileWithNew(projectId, fileId, newFileRef, userId) {
+async function replaceFileWithNew(
+  projectId,
+  fileId,
+  newFileRef,
+  userId,
+  expected
+) {
+  const guard = guardedFileReplacement(expected, undefined, 'github')
+  if (expected !== undefined && (!guard || guard.fileId !== String(fileId)))
+    throw guardedStructureChanged()
   const project = await ProjectGetter.promises.getProjectWithoutLock(
     projectId,
-    { rootFolder: true, name: true, overleaf: true }
+    {
+      rootFolder: true,
+      name: true,
+      overleaf: true,
+      ...(guard ? { version: true } : {}),
+    }
   )
-  const { element: fileRef, path } = await ProjectLocator.promises.findElement({
+  const {
+    element: fileRef,
+    path,
+    folder,
+  } = await ProjectLocator.promises.findElement({
     project,
     element_id: fileId,
     type: 'file',
   })
-  const newProject = await Project.findOneAndUpdate(
-    { _id: project._id, [path.mongo]: { $exists: true } },
-    {
-      $set: {
-        [`${path.mongo}._id`]: newFileRef._id,
-        [`${path.mongo}.created`]: new Date(),
-        [`${path.mongo}.linkedFileData`]: newFileRef.linkedFileData,
-        [`${path.mongo}.hash`]: newFileRef.hash,
-        lastUpdated: new Date(),
-        lastUpdatedBy: userId,
-      },
-      $inc: {
-        version: 1,
-        [`${path.mongo}.rev`]: 1,
-      },
+  const query = { _id: project._id, [path.mongo]: { $exists: true } }
+  const update = {
+    $set: {
+      [`${path.mongo}._id`]: newFileRef._id,
+      [`${path.mongo}.created`]: new Date(),
+      [`${path.mongo}.linkedFileData`]: newFileRef.linkedFileData,
+      [`${path.mongo}.hash`]: newFileRef.hash,
+      lastUpdated: new Date(),
+      lastUpdatedBy: userId,
     },
-    // Note: Mongoose uses new:true to return the modified document
-    // https://mongoosejs.com/docs/api.html#model_Model.findOneAndUpdate
-    // but Mongo uses returnNewDocument:true instead
-    // https://docs.mongodb.com/manual/reference/method/db.collection.findOneAndUpdate/
-    // We are using Mongoose here, but if we ever switch to a direct mongo call
-    // the next line will need to be updated.
-    { new: true }
+    $inc: {
+      version: 1,
+      [`${path.mongo}.rev`]: 1,
+    },
+  }
+  const candidateId = guard ? String(newFileRef._id) : null
+  if (guard) {
+    if (
+      String(fileRef._id) !== guard.fileId ||
+      path.fileSystem !== guard.path ||
+      String(folder._id) !== guard.parentFolderId ||
+      fileRef.rev !== guard.rev ||
+      fileRef.hash !== guard.oldContentHash ||
+      fileRef.linkedFileData != null ||
+      newFileRef.linkedFileData != null ||
+      newFileRef.name !== fileRef.name ||
+      newFileRef.hash !== guard.newContentHash ||
+      !/^[a-f0-9]{24}$/.test(candidateId) ||
+      candidateId === guard.fileId
+    )
+      throw guardedStructureChanged()
+    Object.assign(query, {
+      version: guardedStructureVersion(project),
+      [`${_getParentMongoPath(path.mongo)}._id`]: folder._id,
+      [`${path.mongo}._id`]: fileRef._id,
+      [`${path.mongo}.name`]: fileRef.name,
+      [`${path.mongo}.rev`]: fileRef.rev,
+      [`${path.mongo}.hash`]: fileRef.hash,
+      [`${path.mongo}.linkedFileData`]: null,
+    })
+    // Ordinary file replacement uses the new candidate ID so project history
+    // records the old file's retirement and the new content's introduction.
+    await guard.authorizeStructureWrite(
+      structureWriteBudgetMs,
+      Object.freeze({
+        action: 'replace-file',
+        entityType: 'file',
+        path: path.fileSystem,
+        replacedId: String(fileRef._id),
+        entityId: candidateId,
+        parentFolderId: String(folder._id),
+        rev: fileRef.rev,
+        oldContentHash: fileRef.hash,
+        newContentHash: newFileRef.hash,
+      })
+    )
+  }
+  const newProject = await Project.findOneAndUpdate(
+    query,
+    update,
+    guard ? guardedStructureOptions : { new: true }
   ).exec()
   if (newProject == null) {
+    if (guard) throw guardedStructureChanged()
     throw new OError('Project not found or path not found in filetree', {
       projectId,
       path,
     })
   }
-  // Refresh newFileRef with the version returned from the database
+  // Refresh newFileRef with the version returned from the database.
   newFileRef = ProjectLocator.findElementByMongoPath(newProject, path.mongo)
+  if (guard) {
+    if (!newFileRef) throw guardedStructureChanged()
+    const located = await ProjectLocator.promises.findElement({
+      project: newProject,
+      element_id: newFileRef._id,
+      type: 'file',
+    })
+    if (
+      String(newFileRef._id) !== candidateId ||
+      newFileRef.rev !== guard.rev + 1 ||
+      newFileRef.hash !== guard.newContentHash ||
+      newFileRef.linkedFileData != null ||
+      located.path.fileSystem !== guard.path ||
+      String(located.folder._id) !== guard.parentFolderId ||
+      located.folder.fileRefs.some(file => String(file._id) === guard.fileId)
+    )
+      throw guardedStructureChanged()
+  }
   return { oldFileRef: fileRef, project, path, newProject, newFileRef }
 }
 
@@ -922,23 +1036,37 @@ async function _putElement(
       [`${path.mongo}.fileRefs.name`]: { $ne: element.name },
       [`${path.mongo}.folders.name`]: { $ne: element.name },
     })
-    if (
-      (type !== 'doc' && type !== 'file') ||
-      typeof contentHash !== 'string' ||
-      !/^[a-f0-9]{40}$/.test(contentHash)
-    )
-      throw guardedStructureChanged()
-    await guard.authorizeStructureWrite(
-      structureWriteBudgetMs,
-      Object.freeze({
-        action: 'add',
-        path: guard.path,
-        entityType: type,
-        entityId: String(element._id),
-        parentFolderId: String(folder._id),
-        contentHash,
-      })
-    )
+    const dispatchIdentity = {
+      path: guard.path,
+      entityId: String(element._id),
+      parentFolderId: String(folder._id),
+    }
+    if (type === 'folder') {
+      await guard.authorizeStructureWrite(
+        structureWriteBudgetMs,
+        Object.freeze({
+          action: 'add-folder',
+          entityType: 'folder',
+          ...dispatchIdentity,
+        })
+      )
+    } else {
+      if (
+        (type !== 'doc' && type !== 'file') ||
+        typeof contentHash !== 'string' ||
+        !/^[a-f0-9]{40}$/.test(contentHash)
+      )
+        throw guardedStructureChanged()
+      await guard.authorizeStructureWrite(
+        structureWriteBudgetMs,
+        Object.freeze({
+          action: 'add',
+          entityType: type,
+          ...dispatchIdentity,
+          contentHash,
+        })
+      )
+    }
   }
   const newProject = await Project.findOneAndUpdate(
     query,

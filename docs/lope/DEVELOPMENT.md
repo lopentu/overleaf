@@ -122,13 +122,15 @@ Do not substitute that result for a successful production image build.
   Ambiguous rename pairs become deletion/addition; prefix/file-folder exchanges,
   case collisions, special Git objects and modified executable modes refuse.
   The guarded dispatcher is default-off and supports one new editable or
-  binary file, one guarded document/nonlinked binary deletion, or one
-  identity-preserving leaf rename/move between existing parents. Editable
-  deletion requires the normal durable retirement receipt and deterministic
+  binary file, one guarded document/nonlinked binary deletion, one ordinary
+  binary replacement, or one identity-preserving leaf rename/move between
+  existing parents. Editable deletion requires the normal durable retirement receipt and deterministic
   operation ID. It requires exact live parents/target, immutable blob,
   authority and pending journal proof; noncanonical editable encodings/line
-  endings, new folders, binary replacement and broader structural plans
-  remain unsupported. The existing edit-only flow remains unchanged.
+  endings, new folders, document conversion and broader structural plans
+  remain unsupported. Binary replacement preserves ordinary new-ID and
+  incremented-revision history semantics, with exact old ID absence proof.
+  The existing edit-only flow remains unchanged.
   Owner recovery only settles a dispatched, exact live and full History
   outcome or aborts a prepared, never-dispatched attempt with unchanged
   synchronized leaves and exact target/parent. An abort does not assert that

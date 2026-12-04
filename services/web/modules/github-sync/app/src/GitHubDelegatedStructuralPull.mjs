@@ -192,7 +192,7 @@ async function matchesPlannedTarget(projectId, tree, step, parent) {
   const destination = step.kind === 'move' ? '/' + step.after.path : source
   if (tree.folders.get(dirname(destination)) !== parent.parentId) return false
   if (step.kind === 'add') return vacant(tree, destination)
-  if (step.kind !== 'delete' && step.kind !== 'move') return false
+  if (step.kind === 'replace' && step.target.kind !== 'file') return false
   if (
     step.kind === 'move' &&
     (tree.folders.get(dirname(source)) !== parent.sourceParentId ||
@@ -305,7 +305,7 @@ async function observeEffect(projectId, journal, authorize) {
     }
   } else {
     if (
-      (candidate.action !== 'add' && candidate.action !== 'move') ||
+      !['add', 'move', 'replace'].includes(candidate.action) ||
       actual?.id !== candidate.entityId ||
       actual.kind !== candidate.entityKind
     )
@@ -338,6 +338,16 @@ async function observeEffect(projectId, journal, authorize) {
         parentId: candidate.parentId,
         contentHash: candidate.contentHash,
       }
+    }
+    if (candidate.action === 'replace') {
+      if (
+        effect.kind !== 'file' ||
+        !candidate.replacedId ||
+        tree.ids.has(candidate.replacedId) ||
+        effect.rev !== (candidate.priorVersionOrRev ?? -2) + 1
+      )
+        throw pending()
+      effect.replacedId = candidate.replacedId
     }
     if (candidate.action === 'move') {
       if (
@@ -372,8 +382,8 @@ function terminalObservation(journal, observation) {
 }
 
 /**
- * Single-step structural slice: add, guarded delete or existing-parent move,
- * no mkdir or replacement. The planner remains inert; the guard is the actual write seam.
+ * Single-step structural slice: add, guarded delete, existing-parent move
+ * or ordinary binary replacement; no implicit folder creation. The planner remains inert; the guard is the actual write seam.
  * @param {{projectId:string,editorId:string,scope:Scope,leases:Authority,baseline:Link,snapshot:Snapshot,treeHeads:unknown,readBlob:ReadBlob,readHead:()=>Promise<string>}} input
  */
 export async function applyStructuralPullUnderLease(input) {
@@ -446,14 +456,22 @@ export async function applyStructuralPullUnderLease(input) {
     const hashes = historyFiles(history)
     const tree = await liveTree(projectId)
     if (!hashes || !matchesHistory(tree, hashes)) throw unsupported()
-    const before = new Set(
-      snapshot.base.filter(e => e.type !== 'tree').map(e => e.path)
+    const before = new Map(
+      snapshot.base.filter(e => e.type !== 'tree').map(e => [e.path, e])
     )
-    const after = new Set(
-      snapshot.remote.filter(e => e.type !== 'tree').map(e => e.path)
+    const after = new Map(
+      snapshot.remote.filter(e => e.type !== 'tree').map(e => [e.path, e])
     )
-    const paths = [...new Set([...before, ...after])].filter(
-      path => before.has(path) !== after.has(path)
+    const paths = [...new Set([...before.keys(), ...after.keys()])].filter(
+      path => {
+        const old = before.get(path),
+          next = after.get(path)
+        return (
+          old?.sha !== next?.sha ||
+          old?.mode !== next?.mode ||
+          old?.type !== next?.type
+        )
+      }
     )
     if (paths.length < 1 || paths.length > 2) throw unsupported()
     /** @type {Map<string,unknown>} */
@@ -496,7 +514,12 @@ export async function applyStructuralPullUnderLease(input) {
       throw unsupported()
     const plan = result.plan
     const step = plan.steps[0]
-    if (step.kind === 'replace') throw unsupported()
+    if (
+      step.kind === 'replace' &&
+      (step.target.kind !== 'file' ||
+        step.target.rev >= Number.MAX_SAFE_INTEGER)
+    )
+      throw unsupported()
     const path = step.kind === 'move' ? step.after.path : step.path
     const absolute = '/' + path
     const parentId = tree.folders.get(dirname(absolute))
@@ -531,8 +554,13 @@ export async function applyStructuralPullUnderLease(input) {
           )
         : undefined
     /** @type {'absent'|'document'|'file'} */
-    let resultKind = step.kind === 'move' ? step.target.kind : 'absent'
-    if (step.kind === 'add') {
+    let resultKind =
+      step.kind === 'move'
+        ? step.target.kind
+        : step.kind === 'replace'
+          ? 'file'
+          : 'absent'
+    if (step.kind === 'add' || step.kind === 'replace') {
       /** @type {Buffer|undefined} */
       let stagedBlob
       const verified = await verifyStructuralPullBlobs(
@@ -552,10 +580,14 @@ export async function applyStructuralPullUnderLease(input) {
       const fileType = await FileTypeManager.promises.getType(
         absolute,
         fsPath,
-        null
+        step.kind === 'replace' ? 'file' : null
       )
       resultKind =
-        fileType.binary || fileType.encoding !== 'utf-8' ? 'file' : 'document'
+        step.kind === 'replace' ||
+        fileType.binary ||
+        fileType.encoding !== 'utf-8'
+          ? 'file'
+          : 'document'
       if (resultKind === 'document') {
         let text
         try {
@@ -659,6 +691,29 @@ export async function applyStructuralPullUnderLease(input) {
           parentId,
           contentHash: step.after.sha,
         }
+      } else if (step.kind === 'replace') {
+        const old = step.target
+        if (
+          old.kind !== 'file' ||
+          dispatch.action !== 'replace-file' ||
+          dispatch.replacedId !== old.fileId ||
+          dispatch.rev !== old.rev ||
+          dispatch.oldContentHash !== step.before.sha ||
+          dispatch.newContentHash !== step.after.sha ||
+          !id.safeParse(dispatch.entityId).success ||
+          verifiedBase.tree.ids.has(dispatch.entityId)
+        )
+          throw pending()
+        candidate = {
+          action: 'replace',
+          path,
+          entityId: dispatch.entityId,
+          replacedId: old.fileId,
+          entityKind: 'file',
+          parentId,
+          contentHash: step.after.sha,
+          priorVersionOrRev: old.rev,
+        }
       } else if (step.kind === 'move') {
         const old = step.target
         const entityId = old.kind === 'document' ? old.docId : old.fileId
@@ -744,19 +799,35 @@ export async function applyStructuralPullUnderLease(input) {
       await authorize(minimumMs)
       if (performance.now() >= expires) throw pending()
     }
-    if (step.kind === 'add' && fsPath) {
+    if ((step.kind === 'add' || step.kind === 'replace') && fsPath) {
+      const expected =
+        step.kind === 'add'
+          ? {
+              vacant: /** @type {const} */ (true),
+              path: absolute,
+              folderId: parentId,
+              authorizeStructureWrite,
+            }
+          : step.target.kind === 'file'
+            ? {
+                replace: /** @type {const} */ (true),
+                path: absolute,
+                fileId: step.target.fileId,
+                parentFolderId: parentId,
+                rev: step.target.rev,
+                oldContentHash: step.before.sha,
+                newContentHash: step.after.sha,
+                authorizeStructureWrite,
+              }
+            : null
+      if (!expected) throw pending()
       const added = await UpdateMerger.promises._mergeUpdate(
         editorId,
         projectId,
         absolute,
         fsPath,
         'github',
-        {
-          vacant: true,
-          path: absolute,
-          folderId: parentId,
-          authorizeStructureWrite,
-        }
+        expected
       )
       const candidate = journal.dispatches[0]?.candidate
       if (
@@ -765,7 +836,9 @@ export async function applyStructuralPullUnderLease(input) {
         added.contentHash !== candidate.contentHash ||
         added.entityType !==
           (candidate.entityKind === 'document' ? 'doc' : 'file') ||
-        String(added.folderId) !== parentId
+        String(added.folderId) !== parentId ||
+        (step.kind === 'replace' &&
+          (step.target.kind !== 'file' || added.rev !== step.target.rev + 1))
       )
         throw pending()
     } else if (step.kind === 'delete') {
@@ -922,7 +995,7 @@ export async function recoverStructuralPullUnderLease(input) {
       link.unmergedBranchHead != null ||
       link.conflictVersion != null ||
       plan.steps.length !== 1 ||
-      step.kind === 'replace'
+      (step.kind === 'replace' && step.target.kind !== 'file')
     )
       return unresolved
     const scope = { ...intent.scope, revision: currentRevision.data }

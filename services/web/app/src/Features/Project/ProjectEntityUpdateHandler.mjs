@@ -22,7 +22,9 @@ import ProjectEntityMongoUpdateHandler from './ProjectEntityMongoUpdateHandler.m
 import SafePath from './SafePath.mjs'
 import {
   guardedAddition,
+  guardedFolderAddition,
   guardedFileDeletion,
+  guardedFileReplacement,
   guardedDeletion,
   guardedMove,
   guardedStructureChanged,
@@ -1160,7 +1162,13 @@ const upsertFileWithPath = wrapWithLock({
     source,
     expectedFile
   ) {
-    guardedAddition(expectedFile, elementPath, source)
+    const replacement = guardedFileReplacement(
+      expectedFile,
+      elementPath,
+      source
+    )
+    if (!replacement) guardedAddition(expectedFile, elementPath, source)
+    if (replacement && linkedFileData != null) throw guardedStructureChanged()
     if (!SafePath.isCleanPath(elementPath)) {
       throw new Errors.InvalidNameError('invalid element name')
     }
@@ -1205,6 +1213,42 @@ const upsertFileWithPath = wrapWithLock({
     source,
     expectedFile,
   }) {
+    const replacement = guardedFileReplacement(
+      expectedFile,
+      elementPath,
+      source
+    )
+    if (replacement) {
+      const located = await findGitHubImportTarget(projectId, elementPath)
+      if (
+        located?.type !== 'file' ||
+        String(located.element._id) !== replacement.fileId ||
+        located.element.rev !== replacement.rev ||
+        located.element.hash !== replacement.oldContentHash ||
+        located.element.linkedFileData != null ||
+        String(located.folder?._id) !== replacement.parentFolderId ||
+        fileRef.hash !== replacement.newContentHash ||
+        fileRef.linkedFileData != null
+      )
+        throw guardedStructureChanged()
+      const updatedFileRef = await ProjectEntityUpdateHandler._replaceFile(
+        projectId,
+        located.element._id,
+        userId,
+        fileRef,
+        located.folder._id,
+        source,
+        createdBlob,
+        replacement
+      )
+      return {
+        fileRef: updatedFileRef,
+        isNew: false,
+        oldFileRef: located.element,
+        newFolders: [],
+        folder: located.folder,
+      }
+    }
     const structureGuard = guardedAddition(expectedFile, elementPath, source)
     if (expectedFile && 'docId' in expectedFile) {
       const { docId, version, operationId, sourceCommit, blobHash } =
@@ -1436,7 +1480,8 @@ const mkdirpWithExactCase = wrapWithLock(
 )
 
 const addFolder = wrapWithLock(
-  async function (projectId, parentFolderId, folderName, userId) {
+  async function (projectId, parentFolderId, folderName, userId, expected) {
+    const guard = guardedFolderAddition(expected, 'github')
     if (!SafePath.isCleanFilename(folderName)) {
       throw new Errors.InvalidNameError('invalid element name')
     }
@@ -1444,7 +1489,8 @@ const addFolder = wrapWithLock(
       projectId,
       parentFolderId,
       folderName,
-      userId
+      userId,
+      ...(guard ? [guard] : [])
     )
   }
 )
@@ -1975,7 +2021,8 @@ const ProjectEntityUpdateHandler = {
     newFileRef,
     folderId,
     source,
-    createdBlob
+    createdBlob,
+    guard
   ) {
     const {
       oldFileRef,
@@ -1987,7 +2034,8 @@ const ProjectEntityUpdateHandler = {
       projectId,
       fileId,
       newFileRef,
-      userId
+      userId,
+      ...(guard ? [guard] : [])
     )
 
     const oldFiles = [

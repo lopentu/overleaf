@@ -68,6 +68,7 @@ describe('UpdateMerger :', function () {
       promises: {
         deleteEntityWithPath: sinon.stub().resolves(new ObjectId()),
         moveEntity: sinon.stub().resolves(),
+        addFolder: sinon.stub().resolves(),
         renameEntity: sinon.stub().resolves(),
         upsertDocWithPath: sinon
           .stub()
@@ -140,6 +141,90 @@ describe('UpdateMerger :', function () {
   })
 
   describe('guarded GitHub writes', function () {
+    it('returns a guarded binary replacement actual new identity, rev and hash', async function (ctx) {
+      ctx.file.hash = 'b'.repeat(40)
+      ctx.file.rev = 5
+      const guard = {
+        replace: true,
+        path: ctx.existingFilePath,
+        fileId: String(new ObjectId()),
+        parentFolderId: String(ctx.folder._id),
+        rev: 4,
+        oldContentHash: 'a'.repeat(40),
+        newContentHash: ctx.file.hash,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: true,
+        encoding: 'binary',
+      })
+      const result = await ctx.UpdateMerger.promises._mergeUpdate(
+        ctx.userId,
+        ctx.projectId,
+        ctx.existingFilePath,
+        ctx.fsPath,
+        'github',
+        guard
+      )
+      expect(
+        ctx.EditorController.promises.upsertFileWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        ctx.existingFilePath,
+        ctx.fsPath,
+        null,
+        'github',
+        ctx.userId,
+        guard
+      )
+      expect(result).to.deep.equal({
+        projectId: ctx.projectId,
+        entityType: 'file',
+        entityId: ctx.file._id,
+        rev: 5,
+        folderId: ctx.folder._id,
+        contentHash: ctx.file.hash,
+      })
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
+    })
+
+    it('creates exactly one guarded folder through the ordinary addFolder adapter', async function (ctx) {
+      const guard = {
+        vacant: true,
+        path: '/folder/new-folder',
+        folderId: String(ctx.folder._id),
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.EditorController.promises.addFolder.resolves(ctx.folder)
+      const result = await ctx.UpdateMerger.promises.createGuardedFolder(
+        ctx.userId,
+        ctx.projectId,
+        'github',
+        guard
+      )
+      expect(
+        ctx.EditorController.promises.addFolder
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        guard.folderId,
+        'new-folder',
+        'github',
+        ctx.userId,
+        guard
+      )
+      expect(result).to.equal(ctx.folder)
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
+      await assert.rejects(
+        ctx.UpdateMerger.promises.createGuardedFolder(
+          ctx.userId,
+          ctx.projectId,
+          'editor',
+          guard
+        ),
+        /guarded structural/i
+      )
+    })
+
     it('uses ordinary rename or move with an exact guarded leaf without authorizing prematurely', async function (ctx) {
       const guard = {
         sourcePath: '/folder/a.tex',

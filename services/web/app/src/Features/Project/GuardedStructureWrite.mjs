@@ -5,7 +5,10 @@ import OError from '@overleaf/o-error'
 /** @typedef {Readonly<{action: 'delete-file', path: string, entityType: 'file', entityId: string, parentFolderId: string, rev: number | null, contentHash: string}>} FileDeletionDispatch */
 /** @typedef {Readonly<{action: 'delete-doc', phase: 'admission' | 'publication', path: string, entityType: 'doc', entityId: string, parentFolderId: string, version: number, operationId: string}>} DocumentDeletionDispatch */
 /** @typedef {Readonly<{action: 'move', sourcePath: string, path: string, entityType: 'doc' | 'file', entityId: string, sourceParentFolderId: string, parentFolderId: string, versionOrRev: number, contentHash: string}>} MoveDispatch */
-/** @typedef {AdditionDispatch | FileDeletionDispatch | DocumentDeletionDispatch | MoveDispatch} StructureDispatch */
+/** @typedef {Readonly<{action: 'add-folder', path: string, entityType: 'folder', entityId: string, parentFolderId: string}>} FolderAdditionDispatch */
+/** @typedef {Readonly<{action: 'replace-file', path: string, entityType: 'file', entityId: string, replacedId: string, parentFolderId: string, rev: number, oldContentHash: string, newContentHash: string}>} FileReplacementDispatch */
+/** @typedef {AdditionDispatch | FileDeletionDispatch | DocumentDeletionDispatch | MoveDispatch | FolderAdditionDispatch | FileReplacementDispatch} StructureDispatch */
+/** @typedef {{replace: true, path: string, fileId: string, parentFolderId: string, rev: number, oldContentHash: string, newContentHash: string, authorizeStructureWrite: AuthorizeStructureWrite}} GuardedFileReplacement */
 /** @typedef {Omit<MoveDispatch, 'action'> & {authorizeStructureWrite: AuthorizeStructureWrite}} GuardedMove */
 /** @typedef {(minimumMs: number, dispatch: StructureDispatch) => Promise<void>} AuthorizeStructureWrite */
 /** @typedef {{vacant: true, path: string, folderId: string, authorizeStructureWrite: AuthorizeStructureWrite}} GuardedAddition */
@@ -60,6 +63,14 @@ export function guardedAddition(expected, path, source) {
   )
     throw guardedStructureChanged()
   return /** @type {GuardedAddition} */ (candidate)
+}
+
+/** @param {unknown} expected @param {string} source @returns {GuardedAddition | null} */
+export function guardedFolderAddition(expected, source) {
+  if (expected === undefined) return null
+  const candidate = guardedAddition(expected, undefined, source)
+  if (!candidate) throw guardedStructureChanged()
+  return candidate
 }
 
 /** @param {unknown} expected @param {string} [path] @param {string} [source] @returns {GuardedFileDeletion | null} */
@@ -138,4 +149,37 @@ export function guardedMove(expected, source) {
   )
     throw guardedStructureChanged()
   return /** @type {GuardedMove} */ (candidate)
+}
+
+/** @param {unknown} expected @param {string | undefined} path @param {string} source @returns {GuardedFileReplacement | null} */
+export function guardedFileReplacement(expected, path, source) {
+  const candidate = record(expected)
+  if (
+    !candidate ||
+    !(
+      'replace' in candidate ||
+      'oldContentHash' in candidate ||
+      'newContentHash' in candidate
+    )
+  )
+    return null
+  if (
+    candidate.replace !== true ||
+    'vacant' in candidate ||
+    'docId' in candidate ||
+    !isId(candidate.fileId) ||
+    !isId(candidate.parentFolderId) ||
+    typeof candidate.rev !== 'number' ||
+    !Number.isSafeInteger(candidate.rev) ||
+    candidate.rev < 0 ||
+    candidate.rev >= Number.MAX_SAFE_INTEGER ||
+    typeof candidate.oldContentHash !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(candidate.oldContentHash) ||
+    typeof candidate.newContentHash !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(candidate.newContentHash) ||
+    candidate.oldContentHash === candidate.newContentHash ||
+    !validAuthority(candidate, path, source)
+  )
+    throw guardedStructureChanged()
+  return /** @type {GuardedFileReplacement} */ (candidate)
 }

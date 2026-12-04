@@ -252,6 +252,13 @@ function validIntent(value) {
     if ((item.kind === 'delete') !== (resultKinds[i] === 'absent')) return false
     if (item.kind === 'replace' && item.before.sha === item.after.sha)
       return false
+    if (
+      item.kind === 'replace' &&
+      item.target.kind === 'file' &&
+      resultKinds[i] === 'file' &&
+      item.target.rev === Number.MAX_SAFE_INTEGER
+    )
+      return false
     for (const name of item.kind === 'move'
       ? [item.path, item.after.path]
       : [item.path]) {
@@ -316,7 +323,12 @@ function matchesCandidate(value, ordinal, candidate) {
     return false
   if (item.kind === 'add') return candidate.replacedId === undefined
   const target = targetId(item.target)
-  if (item.kind !== 'replace' || item.target.kind === candidate.entityKind) {
+  // Normal binary replacement swaps the file ID and increments the old rev.
+  // Only an editable-to-editable replacement retains the existing identity.
+  if (
+    item.kind !== 'replace' ||
+    (item.target.kind === 'document' && candidate.entityKind === 'document')
+  ) {
     return candidate.entityId === target && candidate.replacedId === undefined
   }
   return candidate.replacedId === target && candidate.entityId !== target
@@ -371,16 +383,20 @@ function matchesEffect(value, ordinal, receipt, candidate) {
   if (result.sourceAbsent !== undefined) return false
   if (step.kind === 'add')
     return result.replacedId === undefined && result.retirementId === undefined
-  if (step.target.kind === result.kind) {
+  if (step.target.kind === 'document' && result.kind === 'document') {
     return (
-      presentId(result) === targetId(step.target) &&
+      result.docId === step.target.docId &&
       result.replacedId === undefined &&
       result.retirementId === undefined &&
-      (step.target.kind === 'document' && result.kind === 'document'
-        ? result.version > step.target.version
-        : step.target.kind === 'file' &&
-          result.kind === 'file' &&
-          result.rev > step.target.rev)
+      result.version > step.target.version
+    )
+  }
+  if (step.target.kind === 'file' && result.kind === 'file') {
+    return (
+      result.replacedId === step.target.fileId &&
+      result.fileId !== step.target.fileId &&
+      result.retirementId === undefined &&
+      result.rev === step.target.rev + 1
     )
   }
   return (
@@ -430,7 +446,7 @@ export function readStructuralPullJournal(input) {
     if (
       planned.kind === 'add' ||
       (planned.kind === 'replace' &&
-        item.candidate.entityKind !== planned.target.kind)
+        item.candidate.entityId !== targetId(planned.target))
     ) {
       const entityId = item.candidate.entityId
       if (initialIds.has(entityId) || freshIds.has(entityId)) return null

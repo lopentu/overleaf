@@ -2348,6 +2348,115 @@ describe('ProjectEntityUpdateHandler', function () {
     })
   })
 
+  describe('guarded binary replacement forwarding', function () {
+    beforeEach(function (ctx) {
+      ctx.existing = {
+        _id: fileId,
+        rev: 4,
+        name: 'file.png',
+        hash: 'a'.repeat(40),
+      }
+      ctx.staged = {
+        _id: newFileId,
+        rev: 0,
+        name: 'file.png',
+        hash: 'b'.repeat(40),
+      }
+      ctx.updated = { ...ctx.staged, rev: 5 }
+      ctx.folder = {
+        _id: folderId,
+        fileRefs: [ctx.existing],
+        docs: [],
+        folders: [],
+      }
+      ctx.guard = {
+        replace: true,
+        path: '/folder/file.png',
+        fileId,
+        parentFolderId: folderId,
+        rev: 4,
+        oldContentHash: ctx.existing.hash,
+        newContentHash: ctx.staged.hash,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.ProjectLocator.promises.findElementByPath.resolves({
+        element: ctx.existing,
+        type: 'file',
+        folder: ctx.folder,
+      })
+      ctx.FileStoreHandler.promises.uploadFileFromDisk.resolves({
+        fileRef: ctx.staged,
+        createdBlob: true,
+      })
+      ctx.newProject = { version: 5 }
+      ctx.ProjectEntityMongoUpdateHandler.promises.replaceFileWithNew.resolves({
+        oldFileRef: ctx.existing,
+        project: ctx.project,
+        path: { fileSystem: ctx.guard.path },
+        newProject: ctx.newProject,
+        newFileRef: ctx.updated,
+      })
+      ctx.runReplacement = () =>
+        ctx.ProjectEntityUpdateHandler.promises.upsertFileWithPath(
+          projectId,
+          ctx.guard.path,
+          ctx.fileSystemPath,
+          null,
+          userId,
+          'github',
+          ctx.guard
+        )
+    })
+
+    it('uses the ordinary staged blob, history, TPDS and authoritative returned revision', async function (ctx) {
+      const result = await ctx.runReplacement()
+      expect(
+        ctx.ProjectEntityMongoUpdateHandler.promises.replaceFileWithNew
+      ).to.have.been.calledWithExactly(
+        projectId,
+        fileId,
+        ctx.staged,
+        userId,
+        ctx.guard
+      )
+      expect(ctx.ProjectEntityMongoUpdateHandler.promises.mkdirp).not.to.have
+        .been.called
+      expect(
+        ctx.DocumentUpdaterHandler.promises.updateProjectStructure
+      ).to.have.been.calledWithExactly(
+        projectId,
+        projectHistoryId,
+        userId,
+        {
+          oldFiles: [{ file: ctx.existing, path: ctx.guard.path }],
+          newFiles: [
+            { file: ctx.updated, createdBlob: true, path: ctx.guard.path },
+          ],
+          newProject: ctx.newProject,
+        },
+        'github'
+      )
+      expect(result).to.deep.equal({
+        fileRef: ctx.updated,
+        isNew: false,
+        oldFileRef: ctx.existing,
+        newFolders: [],
+        folder: ctx.folder,
+      })
+      expect(ctx.guard.authorizeStructureWrite).not.to.have.been.called
+    })
+
+    it('does not publish after staged or current hash drift', async function (ctx) {
+      ctx.staged.hash = 'c'.repeat(40)
+      await assert.rejects(ctx.runReplacement(), /guarded structural/i)
+      ctx.staged.hash = ctx.guard.newContentHash
+      ctx.existing.hash = 'd'.repeat(40)
+      await assert.rejects(ctx.runReplacement(), /guarded structural/i)
+      expect(ctx.ProjectEntityMongoUpdateHandler.promises.replaceFileWithNew)
+        .not.to.have.been.called
+    })
+  })
+
   describe('upsertFileWithPath', function () {
     describe('upserting a file', function () {
       let upsertFileWithPathResult
@@ -2859,6 +2968,37 @@ describe('ProjectEntityUpdateHandler', function () {
       ctx.ProjectEntityMongoUpdateHandler.promises.mkdirp
         .calledWith(projectId, ctx.docPath, userId, { exactCaseMatch: true })
         .should.equal(true)
+    })
+  })
+
+  describe('guarded folder forwarding', function () {
+    it('passes existing-parent authority to the ordinary Mongo folder creation, not mkdirp', async function (ctx) {
+      const guard = {
+        vacant: true,
+        path: '/parent/new-folder',
+        folderId,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.ProjectEntityMongoUpdateHandler.promises.addFolder.resolves({})
+      await ctx.ProjectEntityUpdateHandler.promises.addFolder(
+        projectId,
+        folderId,
+        'new-folder',
+        userId,
+        guard
+      )
+      expect(
+        ctx.ProjectEntityMongoUpdateHandler.promises.addFolder
+      ).to.have.been.calledWithExactly(
+        projectId,
+        folderId,
+        'new-folder',
+        userId,
+        guard
+      )
+      expect(ctx.ProjectEntityMongoUpdateHandler.promises.mkdirp).not.to.have
+        .been.called
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
     })
   })
 

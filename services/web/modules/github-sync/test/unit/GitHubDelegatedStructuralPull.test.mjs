@@ -74,6 +74,7 @@ vi.mock('../../app/src/GitHubProjectDelegation.mjs', () => ({
 vi.mock('../../app/src/HistoryManager.mjs', () => ({
   default: {
     getCheckpointSnapshot: m.checkpoint,
+    getProjectSnapshot: m.checkpoint,
     latestVersion: m.latest,
   },
 }))
@@ -288,18 +289,21 @@ beforeEach(() => {
       new Map(
         paths.flatMap((/** @type {string} */ path) => {
           const doc = live.docs.find(row => row.path === '/' + path)
-          return doc
-            ? [
-                [
-                  '/' + path,
-                  {
-                    docId: doc.doc._id,
-                    version: 12,
-                    contentHash: history[path]?.data.hash,
-                  },
-                ],
-              ]
-            : []
+          const file = live.files.find(row => row.path === '/' + path)
+          if (doc)
+            return [
+              [
+                '/' + path,
+                {
+                  docId: doc.doc._id,
+                  version: 12,
+                  contentHash: history[path]?.data.hash,
+                },
+              ],
+            ]
+          if (file)
+            return [['/' + path, { fileId: file.file._id, rev: file.file.rev }]]
+          return []
         })
       )
   )
@@ -791,4 +795,80 @@ it('refuses editable retirement publication before its exact durable admission',
   expect(pending?.structural.dispatches).toEqual([])
   expect(m.advance).not.toHaveBeenCalled()
   expect(live.docs.some(doc => doc.doc._id === removedId)).toBe(true)
+})
+
+it('replaces an existing binary via actual new ID/old rev/hash and settles only exact lost reply', async () => {
+  const path = 'figures/image.png',
+    oldBytes = Buffer.from([0, 1, 2]),
+    newBytes = Buffer.from([0, 255, 9])
+  const oldSha = hash(oldBytes),
+    newSha = hash(newBytes)
+  const base = tree([leaf('main.tex', stable), leaf(path, oldBytes)])
+  const remote = tree([leaf('main.tex', stable), leaf(path, newBytes)])
+  read.mockResolvedValue({
+    snapshot: { baseCommit, remoteCommit, fastForward: true, base, remote },
+    treeHeads: {
+      base: gitTreeSha(base, true),
+      remote: gitTreeSha(remote, true),
+    },
+    readBlob,
+    readHead: head,
+  })
+  readBlob.mockResolvedValue(newBytes)
+  live.files.push({
+    path: '/' + path,
+    file: { _id: removedId, rev: 4, hash: oldSha },
+  })
+  history[path] = { data: { hash: oldSha } }
+  m.apply.mockImplementation(async (_, __, absolute, ___, ____, guard) => {
+    expect(guard).toMatchObject({
+      replace: true,
+      path: absolute,
+      fileId: removedId,
+      parentFolderId: folderId,
+      rev: 4,
+      oldContentHash: oldSha,
+      newContentHash: newSha,
+    })
+    await guard.authorizeStructureWrite(10000, {
+      action: 'replace-file',
+      entityType: 'file',
+      path: absolute,
+      replacedId: removedId,
+      entityId: candidateId,
+      parentFolderId: folderId,
+      rev: 4,
+      oldContentHash: oldSha,
+      newContentHash: newSha,
+    })
+    expect(pending?.structural.dispatches[0].candidate).toMatchObject({
+      action: 'replace',
+      entityId: candidateId,
+      replacedId: removedId,
+      priorVersionOrRev: 4,
+      contentHash: newSha,
+    })
+    live.files = [
+      { path: absolute, file: { _id: candidateId, rev: 5, hash: newSha } },
+    ]
+    history[path] = { data: { hash: newSha } }
+    version = 11
+    throw new Error('synthetic lost replacement reply')
+  })
+  await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+  const attemptId = pending?.attemptId
+  live.files[0].file.rev = 6
+  expect(
+    await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+  ).toMatchObject({ outcome: 'unresolved' })
+  live.files[0].file.rev = 5
+  expect(
+    await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+  ).toEqual({
+    outcome: 'settled',
+    lastSyncCommit: remoteCommit,
+    lastSyncVersion: 11,
+  })
+  expect(m.apply).toHaveBeenCalledTimes(1)
+  expect(m.delete).not.toHaveBeenCalled()
 })

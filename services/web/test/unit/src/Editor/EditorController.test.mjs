@@ -485,6 +485,63 @@ describe('EditorController', function () {
     })
   })
 
+  describe('guarded binary replacement notification', function () {
+    it('forwards internal replacement authority and notifies with the actual new candidate and old ID', async function (ctx) {
+      const guard = {
+        replace: true,
+        path: '/folder/file.png',
+        fileId: ctx.file._id,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      const updated = { ...ctx.newFile, rev: 5 }
+      ctx.ProjectEntityUpdateHandler.upsertFileWithPath = sinon
+        .stub()
+        .yields(null, updated, false, ctx.file, [], ctx.folder)
+      const result = await ctx.EditorController.promises.upsertFileWithPath(
+        ctx.project_id,
+        guard.path,
+        ctx.fsPath,
+        null,
+        'github',
+        ctx.user_id,
+        guard
+      )
+      expect(
+        ctx.ProjectEntityUpdateHandler.upsertFileWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.project_id,
+        guard.path,
+        ctx.fsPath,
+        null,
+        ctx.user_id,
+        'github',
+        guard,
+        sinon.match.func
+      )
+      expect(
+        ctx.EditorRealTimeController.emitToRoom
+      ).to.have.been.calledWithExactly(
+        ctx.project_id,
+        'removeEntity',
+        ctx.file._id,
+        'github'
+      )
+      expect(
+        ctx.EditorRealTimeController.emitToRoom
+      ).to.have.been.calledWithExactly(
+        ctx.project_id,
+        'reciveNewFile',
+        ctx.folder._id,
+        updated,
+        'github',
+        null,
+        ctx.user_id
+      )
+      expect(result).to.deep.equal({ file: updated, folder: ctx.folder })
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
+    })
+  })
+
   describe('upsertFileWithPath', function () {
     beforeEach(function (ctx) {
       ctx.filePath = '/folder/file'
@@ -585,6 +642,52 @@ describe('EditorController', function () {
           )
           .should.equal(true)
       })
+    })
+  })
+
+  describe('guarded folder notification', function () {
+    it('passes internal authority and uses the normal new-folder notification', async function (ctx) {
+      ctx.folder_id = String(new ObjectId())
+      const guard = {
+        vacant: true,
+        path: '/parent/new-folder',
+        folderId: ctx.folder_id,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.EditorController._notifyProjectUsersOfNewFolder = sinon
+        .stub()
+        .yields()
+      ctx.ProjectEntityUpdateHandler.addFolder = sinon
+        .stub()
+        .yields(null, ctx.folder, ctx.folder_id)
+      const result = await ctx.EditorController.promises.addFolder(
+        ctx.project_id,
+        ctx.folder_id,
+        'new-folder',
+        'github',
+        ctx.user_id,
+        guard
+      )
+      expect(
+        ctx.ProjectEntityUpdateHandler.addFolder
+      ).to.have.been.calledWithExactly(
+        ctx.project_id,
+        ctx.folder_id,
+        'new-folder',
+        ctx.user_id,
+        guard,
+        sinon.match.func
+      )
+      expect(
+        ctx.EditorController._notifyProjectUsersOfNewFolder
+      ).to.have.been.calledWith(
+        ctx.project_id,
+        ctx.folder_id,
+        ctx.folder,
+        ctx.user_id
+      )
+      expect(result).to.equal(ctx.folder)
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
     })
   })
 
