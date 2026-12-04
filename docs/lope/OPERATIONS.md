@@ -141,6 +141,28 @@ are governed by the canonical runbook. Preserve the stock rollback and never
 downgrade migrated stores in place. Test new releases against isolated state, project names and private test origins with
 explicit health and useful-workflow acceptance. Preserve failed evidence privately.
 
+### Graceful Web shutdown
+
+The image's pinned Phusion `my_init` previously returned exit 2 for ordinary
+SIGTERM even after its shutdown hooks. Do not interpret that exit as a
+successful journal cutover. The image build now verifies the original init
+digest and runs focused checks before applying the normal-SIGTERM contract.
+Zero and `LOPE_INIT_GRACEFUL_SHUTDOWN_COMPLETE` require the ordered site-close,
+document-updater and project-history hooks, successful runit service stops
+and residual cleanup; failure, forced-stop fallback or missing hooks remain
+nonzero. A base-image update must review the changed init digest.
+
+The December 4 isolated ordinary-stop fixture used a single derived layer
+on the accepted Web parent `sha256:c744a14288624b7d4f4f5115bd7201990825bb4c051eb6e2c6c9c5d14c351a6f`.
+The disposable child `sha256:8fb3ab214609312eaee6c099bce2ee4784fb27cb1c82629417ca9c5d3ca50216`
+exited zero in 19.191 seconds, executed the three hooks in order, emitted the
+completion marker, preserved the other processes and released the isolated
+scope (sanitized stop receipt SHA-256
+`457cb9d132fbc801807bf9d4faddedb0ef144b4b2374217c476d38fe387ac143`).
+This is candidate evidence, not a production deployment. Keep the
+strict stopped-Web journal gate and authenticate the normal release and
+recovery evidence before any managed mode transition.
+
 ## Handoff
 
 Read AGENTS.md, DEVELOPMENT.md and the foundation design/plan under
