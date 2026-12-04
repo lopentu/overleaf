@@ -6,9 +6,14 @@ import { beforeEach, expect, it, vi } from 'vitest'
 import { gitTreeSha } from '../../app/src/GitHubAppSnapshotReader.mjs'
 import { applyDelegatedPull } from '../../app/src/GitHubDelegatedPull.mjs'
 import { recoverDelegatedPull } from '../../app/src/GitHubDelegatedPullRecovery.mjs'
+import { v5 as uuidv5 } from 'uuid'
 
 const m = vi.hoisted(() => ({
   settings: {
+    documentupdater: {
+      enableRetirementQueue: true,
+      enableRetirementWriterSeal: true,
+    },
     githubSync: {
       projectDelegationEnabled: true,
       projectDelegationStructuralPullEnabled: false,
@@ -37,6 +42,8 @@ const m = vi.hoisted(() => ({
   classify: vi.fn(),
   apply: vi.fn(),
   delete: vi.fn(),
+  move: vi.fn(),
+  retirement: vi.fn(),
   remove: vi.fn(),
 }))
 
@@ -101,9 +108,14 @@ vi.mock(
         writeUpdateToDisk: m.stage,
         _mergeUpdate: m.apply,
         deleteUpdate: m.delete,
+        moveUpdate: m.move,
       },
     },
   })
+)
+vi.mock(
+  '../../../../app/src/Features/Project/ProjectDocumentRetirement.mjs',
+  () => ({ readDocumentRetirement: m.retirement })
 )
 vi.mock('../../../../app/src/Features/Uploads/FileTypeManager.mjs', () => ({
   default: {
@@ -583,4 +595,200 @@ it('reflushes and proves complete baseline after provider staging before any cla
   expect(m.flush).toHaveBeenCalledTimes(2)
   expect(m.claim).not.toHaveBeenCalled()
   expect(m.apply).not.toHaveBeenCalled()
+})
+
+it('retires an exact editable document through one deterministic admitted and published ticket', async () => {
+  const spec = fixture('figures/old.tex', 'retire me', 'delete')
+  live.files = []
+  live.docs.push({ path: '/figures/old.tex', doc: { _id: removedId } })
+  const operationId = uuidv5(
+    JSON.stringify([
+      'overleaf/github/document-retirement/v1',
+      projectId,
+      scope.repoFullName,
+      remoteCommit,
+      '/figures/old.tex',
+      removedId,
+      12,
+    ]),
+    uuidv5.URL
+  )
+  m.delete.mockImplementation(async (_, __, path, ____, guard) => {
+    expect(guard).toMatchObject({
+      path,
+      docId: removedId,
+      version: 12,
+      operationId,
+    })
+    for (const phase of ['admission', 'publication']) {
+      await guard.authorizeStructureWrite(10000, {
+        action: 'delete-doc',
+        phase,
+        path,
+        entityType: 'doc',
+        entityId: removedId,
+        parentFolderId: spec.parentId,
+        version: 12,
+        operationId,
+      })
+      expect(pending?.structural.dispatches).toHaveLength(1)
+      expect(pending?.structural.dispatches[0].ticketId).toBe(operationId)
+    }
+    live.docs = live.docs.filter(row => row.doc._id !== removedId)
+    delete history[spec.path]
+    version = 9
+    m.retirement.mockResolvedValue({
+      status: 'committed',
+      retirement: {
+        projectId,
+        docId: removedId,
+        operationId,
+        version: 12,
+        folderId: spec.parentId,
+        path: '/figures/old.tex',
+        userId: editorId,
+        requiresDelegatedAuthority: true,
+        completedAt: new Date(),
+      },
+    })
+    throw new Error('synthetic lost retirement reply')
+  })
+  await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+  const attemptId = pending?.attemptId
+  m.retirement.mockResolvedValueOnce({ status: 'unknown' })
+  expect(
+    await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+  ).toMatchObject({ outcome: 'unresolved' })
+  expect(
+    await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+  ).toMatchObject({ outcome: 'settled', lastSyncVersion: 9 })
+  expect(m.delete).toHaveBeenCalledTimes(1)
+})
+
+/** @param {string} from @param {string} to @param {'document'|'file'} kind */
+function moveFixture(from, to, kind) {
+  const contents = kind === 'document' ? 'move document' : binary
+  const base = tree([leaf('main.tex', stable), leaf(from, contents)])
+  const remote = tree([leaf('main.tex', stable), leaf(to, contents)])
+  read.mockResolvedValue({
+    snapshot: { baseCommit, remoteCommit, fastForward: true, base, remote },
+    treeHeads: {
+      base: gitTreeSha(base, true),
+      remote: gitTreeSha(remote, true),
+    },
+    readBlob,
+    readHead: head,
+  })
+  if (kind === 'document')
+    live.docs.push({ path: '/' + from, doc: { _id: removedId } })
+  else
+    live.files.push({
+      path: '/' + from,
+      file: { _id: removedId, rev: 4, hash: hash(contents) },
+    })
+  history[from] = { data: { hash: hash(contents) } }
+  return {
+    from,
+    to,
+    sha: hash(contents),
+    kind,
+    sourceParent: from.startsWith('figures/') ? folderId : rootId,
+    parent: to.startsWith('figures/') ? folderId : rootId,
+  }
+}
+
+it.each([
+  ['old.png', 'new.png', 'file'],
+  ['old.tex', 'figures/new.tex', 'document'],
+])(
+  'preserves entity identity in guarded move %s → %s (%s)',
+  async (from, to, kind) => {
+    const spec = moveFixture(
+      from,
+      to,
+      kind === 'document' ? 'document' : 'file'
+    )
+    const entityType = kind === 'document' ? 'doc' : 'file'
+    m.move.mockImplementation(async (_, __, ____, guard) => {
+      expect(guard).toMatchObject({
+        sourcePath: '/' + from,
+        path: '/' + to,
+        entityId: removedId,
+        entityType,
+        sourceParentFolderId: spec.sourceParent,
+        parentFolderId: spec.parent,
+        versionOrRev: kind === 'document' ? 12 : 4,
+        contentHash: spec.sha,
+      })
+      await guard.authorizeStructureWrite(10000, {
+        action: 'move',
+        sourcePath: guard.sourcePath,
+        path: guard.path,
+        entityType,
+        entityId: removedId,
+        sourceParentFolderId: spec.sourceParent,
+        parentFolderId: spec.parent,
+        versionOrRev: guard.versionOrRev,
+        contentHash: spec.sha,
+      })
+      expect(pending?.structural.dispatches[0].candidate.entityId).toBe(
+        removedId
+      )
+      if (kind === 'document') {
+        const doc = live.docs.find(row => row.doc._id === removedId)
+        if (!doc) throw new Error('fixture doc missing')
+        doc.path = '/' + to
+      } else live.files[0].path = '/' + to
+      delete history[from]
+      history[to] = { data: { hash: spec.sha } }
+      version = 10
+      if (kind === 'document') throw new Error('synthetic move reply lost')
+    })
+    if (kind === 'document') {
+      await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+      const attemptId = pending?.attemptId
+      live.folders[0].folder._id = '4'.repeat(24)
+      expect(
+        await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+      ).toMatchObject({ outcome: 'unresolved' })
+      live.folders[0].folder._id = rootId
+      expect(
+        await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+      ).toEqual({
+        outcome: 'settled',
+        lastSyncCommit: remoteCommit,
+        lastSyncVersion: 10,
+      })
+    } else
+      expect(await applyDelegatedPull(authority, read)).toEqual({
+        lastSyncCommit: remoteCommit,
+        lastSyncVersion: 10,
+      })
+    expect(m.move).toHaveBeenCalledTimes(1)
+    expect(m.apply).not.toHaveBeenCalled()
+    expect(m.delete).not.toHaveBeenCalled()
+  }
+)
+
+it('refuses editable retirement publication before its exact durable admission', async () => {
+  const spec = fixture('old.tex', 'retire me', 'delete')
+  live.files = []
+  live.docs.push({ path: '/old.tex', doc: { _id: removedId } })
+  m.delete.mockImplementation(async (_, __, path, ____, guard) => {
+    await guard.authorizeStructureWrite(10000, {
+      action: 'delete-doc',
+      phase: 'publication',
+      path,
+      entityType: 'doc',
+      entityId: removedId,
+      parentFolderId: spec.parentId,
+      version: 12,
+      operationId: guard.operationId,
+    })
+    throw new Error('should not reach unadmitted publication')
+  })
+  await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+  expect(pending?.structural.dispatches).toEqual([])
+  expect(m.advance).not.toHaveBeenCalled()
+  expect(live.docs.some(doc => doc.doc._id === removedId)).toBe(true)
 })

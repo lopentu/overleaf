@@ -1,4 +1,5 @@
 import logger from '@overleaf/logger'
+import path from 'node:path'
 import OError from '@overleaf/o-error'
 import Metrics from '@overleaf/metrics'
 import ProjectEntityUpdateHandler from '../Project/ProjectEntityUpdateHandler.mjs'
@@ -517,8 +518,13 @@ const EditorController = {
     newName,
     userId,
     source,
+    expected,
     callback
   ) {
+    if (typeof expected === 'function') {
+      callback = expected
+      expected = undefined
+    }
     Metrics.inc('editor.rename-entity')
     ProjectEntityUpdateHandler.renameEntity(
       projectId,
@@ -527,6 +533,7 @@ const EditorController = {
       newName,
       userId,
       source,
+      ...(expected === undefined ? [] : [expected]),
       function (err) {
         if (err) {
           OError.tag(err, 'error renaming entity', {
@@ -557,8 +564,13 @@ const EditorController = {
     entityType,
     userId,
     source,
+    expected,
     callback
   ) {
+    if (typeof expected === 'function') {
+      callback = expected
+      expected = undefined
+    }
     Metrics.inc('editor.move-entity')
     ProjectEntityUpdateHandler.moveEntity(
       projectId,
@@ -567,6 +579,7 @@ const EditorController = {
       entityType,
       userId,
       source,
+      ...(expected === undefined ? [] : [expected]),
       function (err) {
         if (err) {
           OError.tag(err, 'error moving entity', {
@@ -582,6 +595,17 @@ const EditorController = {
           entityId,
           folderId
         )
+        if (
+          expected !== undefined &&
+          path.basename(expected.sourcePath) !== path.basename(expected.path)
+        ) {
+          EditorRealTimeController.emitToRoom(
+            projectId,
+            'reciveEntityRename',
+            entityId,
+            path.basename(expected.path)
+          )
+        }
         callback()
       }
     )

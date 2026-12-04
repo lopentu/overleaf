@@ -4,7 +4,9 @@ import OError from '@overleaf/o-error'
 /** @typedef {Readonly<{action: 'add', path: string, entityType: 'doc' | 'file', entityId: string, parentFolderId: string, contentHash: string}>} AdditionDispatch */
 /** @typedef {Readonly<{action: 'delete-file', path: string, entityType: 'file', entityId: string, parentFolderId: string, rev: number | null, contentHash: string}>} FileDeletionDispatch */
 /** @typedef {Readonly<{action: 'delete-doc', phase: 'admission' | 'publication', path: string, entityType: 'doc', entityId: string, parentFolderId: string, version: number, operationId: string}>} DocumentDeletionDispatch */
-/** @typedef {AdditionDispatch | FileDeletionDispatch | DocumentDeletionDispatch} StructureDispatch */
+/** @typedef {Readonly<{action: 'move', sourcePath: string, path: string, entityType: 'doc' | 'file', entityId: string, sourceParentFolderId: string, parentFolderId: string, versionOrRev: number, contentHash: string}>} MoveDispatch */
+/** @typedef {AdditionDispatch | FileDeletionDispatch | DocumentDeletionDispatch | MoveDispatch} StructureDispatch */
+/** @typedef {Omit<MoveDispatch, 'action'> & {authorizeStructureWrite: AuthorizeStructureWrite}} GuardedMove */
 /** @typedef {(minimumMs: number, dispatch: StructureDispatch) => Promise<void>} AuthorizeStructureWrite */
 /** @typedef {{vacant: true, path: string, folderId: string, authorizeStructureWrite: AuthorizeStructureWrite}} GuardedAddition */
 /** @typedef {{path: string, fileId: string, rev: number | undefined, contentHash: string, authorizeStructureWrite: AuthorizeStructureWrite}} GuardedFileDeletion */
@@ -112,4 +114,28 @@ export function guardedDeletion(expected, path, source) {
   )
     throw guardedStructureChanged()
   return /** @type {GuardedDocumentDeletion} */ (candidate)
+}
+
+/** @param {unknown} expected @param {string} source @returns {GuardedMove | null} */
+export function guardedMove(expected, source) {
+  if (expected === undefined) return null
+  const candidate = record(expected)
+  if (
+    !candidate ||
+    !validAuthority(candidate, undefined, source) ||
+    typeof candidate.sourcePath !== 'string' ||
+    !candidate.sourcePath.startsWith('/') ||
+    candidate.sourcePath === candidate.path ||
+    (candidate.entityType !== 'doc' && candidate.entityType !== 'file') ||
+    !isId(candidate.entityId) ||
+    !isId(candidate.sourceParentFolderId) ||
+    !isId(candidate.parentFolderId) ||
+    typeof candidate.versionOrRev !== 'number' ||
+    !Number.isSafeInteger(candidate.versionOrRev) ||
+    candidate.versionOrRev < 0 ||
+    typeof candidate.contentHash !== 'string' ||
+    !/^[a-f0-9]{40}$/.test(candidate.contentHash)
+  )
+    throw guardedStructureChanged()
+  return /** @type {GuardedMove} */ (candidate)
 }

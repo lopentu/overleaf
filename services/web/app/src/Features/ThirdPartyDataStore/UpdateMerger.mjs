@@ -1,4 +1,5 @@
 import { callbackify } from 'node:util'
+import path from 'node:path'
 import _ from 'lodash'
 import fsPromises from 'node:fs/promises'
 import fs from 'node:fs'
@@ -11,6 +12,8 @@ import ProjectEntityHandler from '../Project/ProjectEntityHandler.mjs'
 import {
   guardedAddition,
   guardedDeletion,
+  guardedMove,
+  guardedStructureChanged,
 } from '../Project/GuardedStructureWrite.mjs'
 import crypto from 'node:crypto'
 import Settings from '@overleaf/settings'
@@ -315,6 +318,34 @@ async function createFolder(projectId, path, userId) {
   return folder
 }
 
+// This entry point is server-internal and requires a guarded existing leaf.
+// Keep the ordinary editor notification and project history path.
+/** @param {string} userId @param {string} projectId @param {string} source @param {import('../Project/GuardedStructureWrite.mjs').GuardedMove} expected */
+async function moveUpdate(userId, projectId, source, expected) {
+  const guard = guardedMove(expected, source)
+  if (!guard) throw guardedStructureChanged()
+  if (guard.sourceParentFolderId === guard.parentFolderId) {
+    return EditorController.promises.renameEntity(
+      projectId,
+      guard.entityId,
+      guard.entityType,
+      path.basename(guard.path),
+      userId,
+      source,
+      guard
+    )
+  }
+  return EditorController.promises.moveEntity(
+    projectId,
+    guard.entityId,
+    guard.parentFolderId,
+    guard.entityType,
+    userId,
+    source,
+    guard
+  )
+}
+
 export default {
   mergeUpdate: callbackify(mergeUpdate),
   _mergeUpdate: callbackify(_mergeUpdate),
@@ -325,6 +356,7 @@ export default {
     _mergeUpdate, // applies a previously staged update
     writeUpdateToDisk,
     deleteUpdate,
+    moveUpdate,
     createFolder,
   },
 }

@@ -525,6 +525,243 @@ describe('ProjectEntityMongoUpdateHandler', function () {
     })
   })
 
+  describe('guarded leaf move publication', function () {
+    beforeEach(function (ctx) {
+      ctx.project.version = 12
+      ctx.file.name = 'something.png'
+      ctx.file.rev = 4
+      ctx.file.hash = 'a'.repeat(40)
+      delete ctx.file.linkedFileData
+      ctx.guard = {
+        sourcePath: ctx.filePath.fileSystem,
+        path: '/test-folder/new.png',
+        entityType: 'file',
+        entityId: String(ctx.file._id),
+        sourceParentFolderId: String(ctx.rootFolder._id),
+        parentFolderId: String(ctx.folder._id),
+        versionOrRev: ctx.file.rev,
+        contentHash: ctx.file.hash,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.userId = new ObjectId()
+      ctx.runGuardedMove = () =>
+        ctx.subject.promises.moveEntity(
+          ctx.project._id,
+          ctx.file._id,
+          ctx.folder._id,
+          'file',
+          ctx.userId,
+          ctx.guard
+        )
+    })
+
+    it('publishes a cross-parent move and rename in one conditional write', async function (ctx) {
+      const moved = { ...ctx.file, name: 'new.png' }
+      const destination = { ...ctx.folder, fileRefs: [moved] }
+      const newProject = {
+        ...ctx.project,
+        version: 13,
+        rootFolder: [
+          { ...ctx.rootFolder, fileRefs: [], folders: [destination] },
+        ],
+      }
+      ctx.ProjectEntityHandler.getAllEntitiesFromProject
+        .withArgs(ctx.project)
+        .returns({ docs: [ctx.doc], files: [ctx.file] })
+      ctx.ProjectEntityHandler.getAllEntitiesFromProject
+        .withArgs(newProject)
+        .returns({ docs: [ctx.doc], files: [moved] })
+      ctx.ProjectLocator.promises.findElement
+        .withArgs({
+          project: newProject,
+          element_id: ctx.file._id,
+          type: 'file',
+        })
+        .resolves({
+          element: moved,
+          folder: destination,
+          path: { fileSystem: ctx.guard.path },
+        })
+      ctx.ProjectLocator.promises.findElementByPath
+        .withArgs({
+          project: newProject,
+          path: ctx.guard.sourcePath,
+          exactCaseMatch: true,
+        })
+        .rejects(new Errors.NotFoundError('entity not found'))
+      ctx.ProjectMock.expects('findOneAndUpdate')
+        .once()
+        .withArgs(
+          sinon.match({
+            _id: ctx.project._id,
+            version: 12,
+            'rootFolder.0._id': ctx.rootFolder._id,
+            'rootFolder.0.fileRefs.0._id': ctx.file._id,
+            'rootFolder.0.fileRefs.0.name': ctx.file.name,
+            'rootFolder.0.fileRefs.0.rev': 4,
+            'rootFolder.0.fileRefs.0.hash': ctx.file.hash,
+            'rootFolder.0.fileRefs.0.linkedFileData': null,
+            'rootFolder.0.folders.0._id': ctx.folder._id,
+            'rootFolder.0.folders.0.docs.name': { $ne: 'new.png' },
+            'rootFolder.0.folders.0.fileRefs.name': { $ne: 'new.png' },
+            'rootFolder.0.folders.0.folders.name': { $ne: 'new.png' },
+          }),
+          sinon.match({
+            $pull: { 'rootFolder.0.fileRefs': { _id: ctx.file._id } },
+            $push: { 'rootFolder.0.folders.0.fileRefs': moved },
+            $inc: { version: 1 },
+          }),
+          { new: true, maxTimeMS: 3000, writeConcern: { w: 'majority' } }
+        )
+        .chain('exec')
+        .callsFake(async () => {
+          const { authorizeStructureWrite, ...intent } = ctx.guard
+          expect(authorizeStructureWrite).to.have.been.calledWithExactly(
+            10_000,
+            { action: 'move', ...intent }
+          )
+          return newProject
+        })
+      const result = await ctx.runGuardedMove()
+      expect(result.startPath).to.equal(ctx.guard.sourcePath)
+      expect(result.endPath).to.equal(ctx.guard.path)
+      expect(result.changes.newFiles).to.deep.equal([moved])
+      ctx.ProjectMock.verify()
+    })
+
+    it('refuses a case-equivalent live destination alias before authorization', async function (ctx) {
+      ctx.folder.folders.push({ _id: new ObjectId(), name: 'NEW.PNG' })
+      ctx.ProjectMock.expects('findOneAndUpdate').never()
+      await assert.rejects(ctx.runGuardedMove(), /guarded structural/i)
+      expect(ctx.guard.authorizeStructureWrite).not.to.have.been.called
+      ctx.ProjectMock.verify()
+    })
+
+    it('refuses stale content before authorizing', async function (ctx) {
+      ctx.guard.contentHash = 'b'.repeat(40)
+      ctx.ProjectMock.expects('findOneAndUpdate').never()
+      await assert.rejects(ctx.runGuardedMove(), /guarded structural/i)
+      expect(ctx.guard.authorizeStructureWrite).not.to.have.been.called
+      ctx.ProjectMock.verify()
+    })
+
+    it('rejects source parent, source path or binary revision drift before authorization', async function (ctx) {
+      const original = ctx.guard
+      ctx.ProjectMock.expects('findOneAndUpdate').never()
+      for (const changed of [
+        { sourceParentFolderId: String(new ObjectId()) },
+        { sourcePath: '/different.png' },
+        { versionOrRev: 5 },
+        { path: '/wrong/new.png' },
+      ]) {
+        ctx.guard = { ...original, ...changed }
+        await assert.rejects(ctx.runGuardedMove(), /guarded structural/i)
+      }
+      expect(original.authorizeStructureWrite).not.to.have.been.called
+      ctx.ProjectMock.verify()
+    })
+
+    it('does not retry when the guarded majority write has no confirmed result', async function (ctx) {
+      ctx.ProjectEntityHandler.getAllEntitiesFromProject.returns({
+        docs: [ctx.doc],
+        files: [ctx.file],
+      })
+      ctx.ProjectMock.expects('findOneAndUpdate')
+        .once()
+        .chain('exec')
+        .resolves(null)
+      await assert.rejects(ctx.runGuardedMove(), /guarded structural/i)
+      expect(ctx.guard.authorizeStructureWrite.calledOnce).to.equal(true)
+      ctx.ProjectMock.verify()
+    })
+
+    it('refuses denied publication without writing', async function (ctx) {
+      ctx.guard.authorizeStructureWrite.rejects(new Error('authority denied'))
+      ctx.ProjectEntityHandler.getAllEntitiesFromProject.returns({
+        docs: [ctx.doc],
+        files: [ctx.file],
+      })
+      ctx.ProjectMock.expects('findOneAndUpdate').never()
+      await assert.rejects(ctx.runGuardedMove(), /authority denied/)
+      ctx.ProjectMock.verify()
+    })
+
+    it('renames a document in-place with its original identity', async function (ctx) {
+      const renamed = { ...ctx.doc, name: 'renamed.tex' }
+      ctx.guard = {
+        ...ctx.guard,
+        sourcePath: ctx.docPath.fileSystem,
+        path: '/renamed.tex',
+        entityId: String(ctx.doc._id),
+        entityType: 'doc',
+        parentFolderId: String(ctx.rootFolder._id),
+      }
+      const newProject = {
+        ...ctx.project,
+        version: 13,
+        rootFolder: [{ ...ctx.rootFolder, docs: [renamed] }],
+      }
+      ctx.ProjectEntityHandler.getAllEntitiesFromProject
+        .withArgs(ctx.project)
+        .returns({ docs: [ctx.doc], files: [ctx.file] })
+      ctx.ProjectEntityHandler.getAllEntitiesFromProject
+        .withArgs(newProject)
+        .returns({ docs: [renamed], files: [ctx.file] })
+      ctx.ProjectLocator.promises.findElement
+        .withArgs({
+          project: newProject,
+          element_id: ctx.doc._id,
+          type: 'doc',
+        })
+        .resolves({
+          element: renamed,
+          folder: newProject.rootFolder[0],
+          path: { fileSystem: ctx.guard.path },
+        })
+      ctx.ProjectLocator.promises.findElementByPath
+        .withArgs({
+          project: newProject,
+          path: ctx.guard.sourcePath,
+          exactCaseMatch: true,
+        })
+        .rejects(new Errors.NotFoundError('entity not found'))
+      ctx.ProjectMock.expects('findOneAndUpdate')
+        .once()
+        .withArgs(
+          sinon.match({
+            version: 12,
+            'rootFolder.0._id': ctx.rootFolder._id,
+            'rootFolder.0.docs.0._id': ctx.doc._id,
+            'rootFolder.0.docs.0.name': ctx.doc.name,
+          }),
+          {
+            $set: {
+              'rootFolder.0.docs.0.name': renamed.name,
+              lastUpdated: new Date(),
+              lastUpdatedBy: ctx.userId,
+            },
+            $inc: { version: 1 },
+          },
+          { new: true, maxTimeMS: 3000, writeConcern: { w: 'majority' } }
+        )
+        .chain('exec')
+        .callsFake(async () => {
+          expect(ctx.guard.authorizeStructureWrite.calledOnce).to.equal(true)
+          return newProject
+        })
+      const result = await ctx.subject.promises.renameEntity(
+        ctx.project._id,
+        ctx.doc._id,
+        'doc',
+        renamed.name,
+        ctx.userId,
+        ctx.guard
+      )
+      expect(result.changes.newDocs).to.deep.equal([renamed])
+      ctx.ProjectMock.verify()
+    })
+  })
+
   describe('addDoc', function () {
     beforeEach(async function (ctx) {
       const doc = { _id: new ObjectId(), name: 'other.txt' }

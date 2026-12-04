@@ -12,6 +12,7 @@ import { z } from 'zod'
 
 import DocumentUpdaterHandler from '../../../../app/src/Features/DocumentUpdater/DocumentUpdaterHandler.mjs'
 import ProjectEntityHandler from '../../../../app/src/Features/Project/ProjectEntityHandler.mjs'
+import { readDocumentRetirement } from '../../../../app/src/Features/Project/ProjectDocumentRetirement.mjs'
 import UpdateMerger from '../../../../app/src/Features/ThirdPartyDataStore/UpdateMerger.mjs'
 import FileTypeManager from '../../../../app/src/Features/Uploads/FileTypeManager.mjs'
 import {
@@ -24,6 +25,7 @@ import {
   verifyStructuralPullBlobs,
 } from './GitHubDelegatedStructuralPullPlan.mjs'
 import { captureImportTargets } from './GitMerge.mjs'
+import { gitHubDocumentOperationId } from './GitHubDocumentOperationId.mjs'
 import {
   createStructuralPullJournal,
   readStructuralPullJournal,
@@ -161,20 +163,57 @@ function vacant(tree, path) {
   )
 }
 
-/** @param {Tree} tree @param {import('./GitHubDelegatedStructuralPullPlan.mjs').StructuralStep} step @param {string} parentId */
-function matchesPlannedTarget(tree, step, parentId) {
-  const path = '/' + step.path
-  if (tree.folders.get(dirname(path)) !== parentId) return false
-  if (step.kind === 'add') return vacant(tree, path)
-  const old = tree.leaves.get(path)
+/** @typedef {{parentId:string,sourceParentId?:string}} ParentBinding */
+/** @typedef {import('./GitHubDelegatedStructuralPullPlan.mjs').StructuralStep} Step */
+
+/** @param {string} projectId @param {string} path @param {string} docId */
+async function liveDocument(projectId, path, docId) {
+  const target = (
+    await captureImportTargets(projectId, [path], { includeContentHash: true })
+  ).get('/' + path)
+  if (
+    !target ||
+    !('docId' in target) ||
+    target.docId !== docId ||
+    !version.safeParse(target.version).success ||
+    typeof target.contentHash !== 'string'
+  )
+    return null
+  return {
+    docId: target.docId,
+    version: target.version,
+    contentHash: target.contentHash,
+  }
+}
+
+/** @param {string} projectId @param {Tree} tree @param {Step} step @param {ParentBinding} parent */
+async function matchesPlannedTarget(projectId, tree, step, parent) {
+  const source = '/' + step.path
+  const destination = step.kind === 'move' ? '/' + step.after.path : source
+  if (tree.folders.get(dirname(destination)) !== parent.parentId) return false
+  if (step.kind === 'add') return vacant(tree, destination)
+  if (step.kind !== 'delete' && step.kind !== 'move') return false
+  if (
+    step.kind === 'move' &&
+    (tree.folders.get(dirname(source)) !== parent.sourceParentId ||
+      !vacant(tree, destination))
+  )
+    return false
+  const old = tree.leaves.get(source)
+  if (step.target.kind === 'file')
+    return (
+      old?.kind === 'file' &&
+      old.id === step.target.fileId &&
+      old.rev === step.target.rev &&
+      old.hash === step.before.sha &&
+      !old.linked
+    )
+  if (old?.kind !== 'document' || old.id !== step.target.docId) return false
+  const doc = await liveDocument(projectId, step.path, old.id)
   return (
-    step.kind === 'delete' &&
-    step.target.kind === 'file' &&
-    old?.kind === 'file' &&
-    old.id === step.target.fileId &&
-    old.rev === step.target.rev &&
-    old.hash === step.before.sha &&
-    !old.linked
+    !!doc &&
+    doc.version === step.target.version &&
+    doc.contentHash === step.before.sha
   )
 }
 
@@ -235,17 +274,38 @@ async function observeEffect(projectId, journal, authorize) {
   /** @type {Effect} */
   let effect
   if (candidate.action === 'delete') {
-    if (actual || tree.folders.has(path) || tree.ids.has(candidate.entityId))
-      throw pending()
+    if (!vacant(tree, path) || tree.ids.has(candidate.entityId)) throw pending()
     effect = {
       kind: 'absent',
       path: candidate.path,
       retiredId: candidate.entityId,
       parentId: candidate.parentId,
     }
+    if (candidate.entityKind === 'document') {
+      const step = journal.intent.plan.steps[0]
+      if (step.kind !== 'delete' || step.target.kind !== 'document')
+        throw pending()
+      const retirement = await readDocumentRetirement({
+        projectId,
+        docId: candidate.entityId,
+        operationId: dispatch.ticketId,
+        version: step.target.version,
+      })
+      if (
+        retirement.status !== 'committed' ||
+        !retirement.retirement.completedAt ||
+        retirement.retirement.path !== path ||
+        retirement.retirement.folderId !== candidate.parentId ||
+        retirement.retirement.userId !== journal.intent.editorId ||
+        retirement.retirement.requiresDelegatedAuthority !== true ||
+        retirement.retirement.replacement
+      )
+        throw pending()
+      effect.retirementId = dispatch.ticketId
+    }
   } else {
     if (
-      candidate.action !== 'add' ||
+      (candidate.action !== 'add' && candidate.action !== 'move') ||
       actual?.id !== candidate.entityId ||
       actual.kind !== candidate.entityKind
     )
@@ -267,18 +327,8 @@ async function observeEffect(projectId, journal, authorize) {
         contentHash: candidate.contentHash,
       }
     } else {
-      const target = (
-        await captureImportTargets(projectId, [candidate.path], {
-          includeContentHash: true,
-        })
-      ).get(path)
-      if (
-        !target ||
-        !('docId' in target) ||
-        target.docId !== actual.id ||
-        target.contentHash !== candidate.contentHash ||
-        !version.safeParse(target.version).success
-      )
+      const target = await liveDocument(projectId, candidate.path, actual.id)
+      if (!target || target.contentHash !== candidate.contentHash)
         throw pending()
       effect = {
         kind: 'document',
@@ -288,6 +338,20 @@ async function observeEffect(projectId, journal, authorize) {
         parentId: candidate.parentId,
         contentHash: candidate.contentHash,
       }
+    }
+    if (candidate.action === 'move') {
+      if (
+        !candidate.sourcePath ||
+        !candidate.sourceParentId ||
+        !vacant(tree, '/' + candidate.sourcePath) ||
+        tree.folders.get(dirname('/' + candidate.sourcePath)) !==
+          candidate.sourceParentId ||
+        (effect.kind === 'document' ? effect.version : effect.rev) !==
+          candidate.priorVersionOrRev
+      )
+        throw pending()
+      effect.sourceAbsent = candidate.sourcePath
+      effect.sourceParentId = candidate.sourceParentId
     }
   }
   if ((await HistoryManager.latestVersion(projectId)) !== historyVersion)
@@ -308,8 +372,8 @@ function terminalObservation(journal, observation) {
 }
 
 /**
- * First structural slice: one add or nonlinked binary delete, no mkdir or
- * retirement. The planner remains inert; the guard is the actual write seam.
+ * Single-step structural slice: add, guarded delete or existing-parent move,
+ * no mkdir or replacement. The planner remains inert; the guard is the actual write seam.
  * @param {{projectId:string,editorId:string,scope:Scope,leases:Authority,baseline:Link,snapshot:Snapshot,treeHeads:unknown,readBlob:ReadBlob,readHead:()=>Promise<string>}} input
  */
 export async function applyStructuralPullUnderLease(input) {
@@ -391,26 +455,30 @@ export async function applyStructuralPullUnderLease(input) {
     const paths = [...new Set([...before, ...after])].filter(
       path => before.has(path) !== after.has(path)
     )
-    if (paths.length !== 1) throw unsupported()
-    const path = paths[0],
-      absolute = '/' + path
-    const parentId = tree.folders.get(dirname(absolute))
-    if (!parentId) throw unsupported()
-    const old = tree.leaves.get(absolute)
+    if (paths.length < 1 || paths.length > 2) throw unsupported()
     /** @type {Map<string,unknown>} */
     const targets = new Map()
-    if (before.has(path)) {
-      if (
-        old?.kind !== 'file' ||
-        old.linked ||
-        !version.safeParse(old.rev).success ||
-        !sha.safeParse(old.hash).success
-      )
-        throw unsupported()
-      targets.set(absolute, { fileId: old.id, rev: old.rev })
-    } else {
-      if (!vacant(tree, absolute)) throw unsupported()
-      targets.set(absolute, null)
+    for (const changed of paths) {
+      const absolute = '/' + changed
+      if (!tree.folders.has(dirname(absolute))) throw unsupported()
+      const old = tree.leaves.get(absolute)
+      if (before.has(changed)) {
+        if (
+          old?.kind === 'file' &&
+          !old.linked &&
+          version.safeParse(old.rev).success &&
+          sha.safeParse(old.hash).success
+        )
+          targets.set(absolute, { fileId: old.id, rev: old.rev })
+        else if (old?.kind === 'document') {
+          const doc = await liveDocument(projectId, changed, old.id)
+          if (!doc) throw unsupported()
+          targets.set(absolute, doc)
+        } else throw unsupported()
+      } else {
+        if (!vacant(tree, absolute)) throw unsupported()
+        targets.set(absolute, null)
+      }
     }
     const result = planDelegatedStructuralPull({
       checkpoint: {
@@ -428,10 +496,42 @@ export async function applyStructuralPullUnderLease(input) {
       throw unsupported()
     const plan = result.plan
     const step = plan.steps[0]
-    if (!matchesPlannedTarget(tree, step, parentId)) throw unsupported()
-
+    if (step.kind === 'replace') throw unsupported()
+    const path = step.kind === 'move' ? step.after.path : step.path
+    const absolute = '/' + path
+    const parentId = tree.folders.get(dirname(absolute))
+    const sourceParentId =
+      step.kind === 'move'
+        ? tree.folders.get(dirname('/' + step.path))
+        : undefined
+    if (!parentId || (step.kind === 'move' && !sourceParentId))
+      throw unsupported()
+    const parent = { parentId, ...(sourceParentId ? { sourceParentId } : {}) }
+    if (!(await matchesPlannedTarget(projectId, tree, step, parent)))
+      throw unsupported()
+    const isDocDelete =
+      step.kind === 'delete' && step.target.kind === 'document'
+    if (
+      isDocDelete &&
+      (Settings.documentupdater?.enableRetirementQueue !== true ||
+        Settings.documentupdater?.enableRetirementWriterSeal !== true)
+    )
+      throw unsupported()
+    const operationId =
+      step.kind === 'delete' && step.target.kind === 'document'
+        ? gitHubDocumentOperationId(
+            {
+              projectId,
+              repoFullName: scope.repoFullName,
+              commit: snapshot.remoteCommit,
+            },
+            'retirement',
+            absolute,
+            step.target
+          )
+        : undefined
     /** @type {'absent'|'document'|'file'} */
-    let resultKind = 'absent'
+    let resultKind = step.kind === 'move' ? step.target.kind : 'absent'
     if (step.kind === 'add') {
       /** @type {Buffer|undefined} */
       let stagedBlob
@@ -484,7 +584,13 @@ export async function applyStructuralPullUnderLease(input) {
     )
     if (
       verifiedBase.historyVersion !== baseVersion ||
-      !matchesPlannedTarget(verifiedBase.tree, step, parentId)
+      !(await matchesPlannedTarget(
+        projectId,
+        verifiedBase.tree,
+        step,
+        parent
+      )) ||
+      (await HistoryManager.latestVersion(projectId)) !== baseVersion
     )
       throw unsupported()
     const grant = baseline.delegation
@@ -501,7 +607,7 @@ export async function applyStructuralPullUnderLease(input) {
       scope,
       plan,
       resultKinds: [resultKind],
-      parentBindings: [{ parentId }],
+      parentBindings: [parent],
     })
     if (!journal) throw unsupported()
     await freshRef(authorize, readHead, snapshot.remoteCommit, 10_000)
@@ -526,7 +632,6 @@ export async function applyStructuralPullUnderLease(input) {
       await authorize(minimumMs + 3_250)
       if (
         !journal ||
-        journal.dispatches.length ||
         performance.now() >= expires ||
         dispatch.path !== absolute ||
         dispatch.parentFolderId !== parentId
@@ -534,6 +639,8 @@ export async function applyStructuralPullUnderLease(input) {
         throw pending()
       /** @type {Candidate} */
       let candidate
+      /** @type {string} */
+      let ticketId = randomUUID()
       if (step.kind === 'add') {
         if (
           dispatch.action !== 'add' ||
@@ -552,9 +659,68 @@ export async function applyStructuralPullUnderLease(input) {
           parentId,
           contentHash: step.after.sha,
         }
+      } else if (step.kind === 'move') {
+        const old = step.target
+        const entityId = old.kind === 'document' ? old.docId : old.fileId
+        const priorVersionOrRev =
+          old.kind === 'document' ? old.version : old.rev
+        if (
+          dispatch.action !== 'move' ||
+          dispatch.sourcePath !== '/' + step.path ||
+          dispatch.sourceParentFolderId !== sourceParentId ||
+          dispatch.entityType !== (old.kind === 'document' ? 'doc' : 'file') ||
+          dispatch.entityId !== entityId ||
+          dispatch.versionOrRev !== priorVersionOrRev ||
+          dispatch.contentHash !== step.before.sha ||
+          !sourceParentId
+        )
+          throw pending()
+        candidate = {
+          action: 'move',
+          path,
+          entityId,
+          entityKind: old.kind,
+          parentId,
+          sourceParentId,
+          sourcePath: step.path,
+          contentHash: step.after.sha,
+          priorVersionOrRev,
+        }
+      } else if (step.target.kind === 'document') {
+        if (
+          dispatch.action !== 'delete-doc' ||
+          dispatch.entityId !== step.target.docId ||
+          dispatch.version !== step.target.version ||
+          !operationId ||
+          dispatch.operationId !== operationId
+        )
+          throw pending()
+        candidate = {
+          action: 'delete',
+          path,
+          entityId: step.target.docId,
+          entityKind: 'document',
+          parentId,
+          contentHash: step.before.sha,
+          priorVersionOrRev: step.target.version,
+        }
+        ticketId = operationId
+        if (dispatch.phase === 'publication') {
+          const admitted = journal.dispatches[0]
+          if (
+            !admitted ||
+            admitted.ticketId !== operationId ||
+            admitted.verified ||
+            !isDeepStrictEqual(admitted.candidate, candidate)
+          )
+            throw pending()
+          await authorize(minimumMs)
+          if (performance.now() >= expires) throw pending()
+          return
+        }
+        if (dispatch.phase !== 'admission') throw pending()
       } else {
         if (
-          step.target.kind !== 'file' ||
           dispatch.action !== 'delete-file' ||
           dispatch.entityId !== step.target.fileId ||
           dispatch.rev !== step.target.rev ||
@@ -564,15 +730,16 @@ export async function applyStructuralPullUnderLease(input) {
         candidate = {
           action: 'delete',
           path,
-          entityId: dispatch.entityId,
+          entityId: step.target.fileId,
           entityKind: 'file',
           parentId,
           contentHash: step.before.sha,
           priorVersionOrRev: step.target.rev,
         }
       }
+      if (journal.dispatches.length) throw pending()
       await advance(
-        dispatchStructuralPullStep(journal, randomUUID(), new Date(), candidate)
+        dispatchStructuralPullStep(journal, ticketId, new Date(), candidate)
       )
       await authorize(minimumMs)
       if (performance.now() >= expires) throw pending()
@@ -601,22 +768,49 @@ export async function applyStructuralPullUnderLease(input) {
         String(added.folderId) !== parentId
       )
         throw pending()
-    } else if (step.kind === 'delete' && step.target.kind === 'file') {
+    } else if (step.kind === 'delete') {
+      const target = step.target
+      const entityId = target.kind === 'document' ? target.docId : target.fileId
+      if (target.kind === 'document' && !operationId) throw pending()
       const deleted = await UpdateMerger.promises.deleteUpdate(
         editorId,
         projectId,
         absolute,
         'github',
-        {
-          path: absolute,
-          fileId: step.target.fileId,
-          rev: step.target.rev,
-          contentHash: step.before.sha,
-          authorizeStructureWrite,
-        }
+        target.kind === 'document' && operationId
+          ? {
+              path: absolute,
+              docId: target.docId,
+              version: target.version,
+              operationId,
+              authorizeStructureWrite,
+            }
+          : target.kind === 'file'
+            ? {
+                path: absolute,
+                fileId: target.fileId,
+                rev: target.rev,
+                contentHash: step.before.sha,
+                authorizeStructureWrite,
+              }
+            : undefined
       )
-      if (String(deleted) !== step.target.fileId || !journal.dispatches[0])
+      if (String(deleted) !== entityId || !journal.dispatches[0])
         throw pending()
+    } else if (step.kind === 'move' && sourceParentId) {
+      const target = step.target
+      await UpdateMerger.promises.moveUpdate(editorId, projectId, 'github', {
+        path: absolute,
+        sourcePath: '/' + step.path,
+        entityType: target.kind === 'document' ? 'doc' : 'file',
+        entityId: target.kind === 'document' ? target.docId : target.fileId,
+        parentFolderId: parentId,
+        sourceParentFolderId: sourceParentId,
+        versionOrRev: target.kind === 'document' ? target.version : target.rev,
+        contentHash: step.before.sha,
+        authorizeStructureWrite,
+      })
+      if (!journal.dispatches[0]) throw pending()
     } else throw pending()
     const observation = await observeEffect(projectId, journal, authorize)
     await advance(confirmStructuralPullStep(journal, observation))
@@ -728,8 +922,7 @@ export async function recoverStructuralPullUnderLease(input) {
       link.unmergedBranchHead != null ||
       link.conflictVersion != null ||
       plan.steps.length !== 1 ||
-      (step.kind !== 'add' &&
-        (step.kind !== 'delete' || step.target.kind !== 'file'))
+      step.kind === 'replace'
     )
       return unresolved
     const scope = { ...intent.scope, revision: currentRevision.data }
@@ -792,10 +985,12 @@ export async function recoverStructuralPullUnderLease(input) {
         authorize,
         plan.baseContentDigest
       )
-      const parentId = intent.parentBindings[0].parentId
+      const parent = intent.parentBindings[0]
       if (
         observed.historyVersion !== plan.checkpoint.baseVersion ||
-        !matchesPlannedTarget(observed.tree, step, parentId)
+        !(await matchesPlannedTarget(projectId, observed.tree, step, parent)) ||
+        (await HistoryManager.latestVersion(projectId)) !==
+          plan.checkpoint.baseVersion
       )
         return unresolved
       await authorize(10_000)

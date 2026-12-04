@@ -17,6 +17,7 @@
     "modules/github-sync/app/src/GitHubDelegatedPull.mjs",
     "modules/github-sync/app/src/GitHubDelegatedStructuralPullPlan.mjs",
     "modules/github-sync/app/src/GitHubDelegatedStructuralPull.mjs",
+    "modules/github-sync/app/src/GitHubDocumentOperationId.mjs",
     "modules/github-sync/app/src/GitHubDelegatedPullRecovery.mjs",
     "modules/github-sync/app/src/GitHubPullEvidence.mjs",
     "modules/github-sync/app/src/GitHubDelegatedOutgoing.mjs",

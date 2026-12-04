@@ -2,7 +2,6 @@ import fsPromises from 'node:fs/promises'
 import { normalize } from 'node:path/posix'
 import pLimit from 'p-limit'
 import { randomUUID } from 'node:crypto'
-import { v5 as uuidv5 } from 'uuid'
 import { blobHashFromString } from 'overleaf-editor-core/lib/blob_utils.js'
 import logger from '@overleaf/logger'
 import Settings from '@overleaf/settings'
@@ -14,6 +13,7 @@ import {
   requireDelegatedPaths,
 } from './GitHubExportPlan.mjs'
 import HistoryManager from './HistoryManager.mjs'
+import { gitHubDocumentOperationId } from './GitHubDocumentOperationId.mjs'
 import { runPersonalAppend } from './GitHubPersonalAppendSync.mjs'
 import GitHubProjectDelegation from './GitHubProjectDelegation.mjs'
 import {
@@ -1099,29 +1099,6 @@ async function applyGitSnapshotToProject({
     }
   }
   return resultVersion
-}
-
-/**
- * @param {{projectId: string, repoFullName: string, commit: string}} source
- * @param {'retirement' | 'replacement'} action
- * @param {string} path
- * @param {{docId: string, version: number}} target
- * @param {string} [blobHash]
- */
-function gitHubDocumentOperationId(source, action, path, target, blobHash) {
-  return uuidv5(
-    JSON.stringify([
-      `overleaf/github/document-${action}/v1`,
-      source.projectId,
-      source.repoFullName,
-      source.commit,
-      path,
-      target.docId,
-      target.version,
-      ...(blobHash === undefined ? [] : [blobHash]),
-    ]),
-    uuidv5.URL
-  )
 }
 
 /**

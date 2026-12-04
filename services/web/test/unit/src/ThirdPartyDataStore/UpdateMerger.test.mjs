@@ -67,6 +67,8 @@ describe('UpdateMerger :', function () {
     ctx.EditorController = {
       promises: {
         deleteEntityWithPath: sinon.stub().resolves(new ObjectId()),
+        moveEntity: sinon.stub().resolves(),
+        renameEntity: sinon.stub().resolves(),
         upsertDocWithPath: sinon
           .stub()
           .resolves({ doc: ctx.doc, folder: ctx.folder }),
@@ -138,6 +140,69 @@ describe('UpdateMerger :', function () {
   })
 
   describe('guarded GitHub writes', function () {
+    it('uses ordinary rename or move with an exact guarded leaf without authorizing prematurely', async function (ctx) {
+      const guard = {
+        sourcePath: '/folder/a.tex',
+        path: '/folder/b.tex',
+        entityType: 'doc',
+        entityId: String(ctx.doc._id),
+        sourceParentFolderId: String(ctx.folder._id),
+        parentFolderId: String(ctx.folder._id),
+        versionOrRev: 1,
+        contentHash: 'a'.repeat(40),
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      await ctx.UpdateMerger.promises.moveUpdate(
+        ctx.userId,
+        ctx.projectId,
+        'github',
+        guard
+      )
+      expect(
+        ctx.EditorController.promises.renameEntity
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        guard.entityId,
+        'doc',
+        'b.tex',
+        ctx.userId,
+        'github',
+        guard
+      )
+      const crossParent = {
+        ...guard,
+        path: '/other/b.tex',
+        parentFolderId: String(new ObjectId()),
+      }
+      await ctx.UpdateMerger.promises.moveUpdate(
+        ctx.userId,
+        ctx.projectId,
+        'github',
+        crossParent
+      )
+      expect(
+        ctx.EditorController.promises.moveEntity
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        guard.entityId,
+        crossParent.parentFolderId,
+        'doc',
+        ctx.userId,
+        'github',
+        crossParent
+      )
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
+      await assert.rejects(
+        ctx.UpdateMerger.promises.moveUpdate(
+          ctx.userId,
+          ctx.projectId,
+          'editor',
+          guard
+        ),
+        /guarded structural/i
+      )
+    })
+
     it('forwards the exact guarded vacancy without authorizing before publication', async function (ctx) {
       const authorizeStructureWrite = sinon.stub().resolves()
       const expected = {

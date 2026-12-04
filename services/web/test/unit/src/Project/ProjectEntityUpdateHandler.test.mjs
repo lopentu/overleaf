@@ -2908,6 +2908,83 @@ describe('ProjectEntityUpdateHandler', function () {
     })
   })
 
+  describe('guarded leaf move forwarding', function () {
+    beforeEach(function (ctx) {
+      ctx.guard = {
+        sourcePath: '/a.tex',
+        path: '/folder/b.tex',
+        entityId: docId,
+        entityType: 'doc',
+        sourceParentFolderId: '4eecaffcbffa66588e000001',
+        parentFolderId: folderId,
+        versionOrRev: 3,
+        // Git empty blob
+        contentHash: 'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.DocumentUpdaterHandler.promises.getDocument.resolves({
+        lines: [''],
+        version: 3,
+      })
+      ctx.changes = { newDocs: [], newFiles: [] }
+      ctx.ProjectEntityMongoUpdateHandler.promises.moveEntity.resolves({
+        project: ctx.project,
+        startPath: ctx.guard.sourcePath,
+        endPath: ctx.guard.path,
+        rev: 2,
+        changes: ctx.changes,
+      })
+      ctx.runGuardedMove = () =>
+        ctx.ProjectEntityUpdateHandler.promises.moveEntity(
+          projectId,
+          docId,
+          folderId,
+          'doc',
+          userId,
+          'github',
+          ctx.guard
+        )
+    })
+
+    it('checks the actual document version and content before forwarding the guard to the normal mutation', async function (ctx) {
+      await ctx.runGuardedMove()
+      expect(
+        ctx.DocumentUpdaterHandler.promises.getDocument
+      ).to.have.been.calledWithExactly(projectId, docId, -1)
+      expect(
+        ctx.ProjectEntityMongoUpdateHandler.promises.moveEntity
+      ).to.have.been.calledWithExactly(
+        projectId,
+        docId,
+        folderId,
+        'doc',
+        userId,
+        ctx.guard
+      )
+      expect(
+        ctx.DocumentUpdaterHandler.promises.updateProjectStructure
+      ).to.have.been.calledWithExactly(
+        projectId,
+        projectHistoryId,
+        userId,
+        ctx.changes,
+        'github'
+      )
+    })
+
+    it('rejects document version or hash drift before Mongo mutation', async function (ctx) {
+      for (const document of [
+        { lines: [''], version: 4 },
+        { lines: ['changed'], version: 3 },
+      ]) {
+        ctx.DocumentUpdaterHandler.promises.getDocument.resolves(document)
+        await assert.rejects(ctx.runGuardedMove(), /guarded structural/i)
+      }
+      expect(ctx.ProjectEntityMongoUpdateHandler.promises.moveEntity).not.to
+        .have.been.called
+    })
+  })
+
   describe('moveEntity', function () {
     beforeEach(async function (ctx) {
       ctx.project_name = 'project name'

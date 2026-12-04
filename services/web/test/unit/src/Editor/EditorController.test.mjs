@@ -806,6 +806,55 @@ describe('EditorController', function () {
     })
   })
 
+  describe('guarded leaf move notification', function () {
+    it('forwards internal authority and emits both move and rename for the atomic combined change', async function (ctx) {
+      const guard = {
+        sourcePath: '/a.tex',
+        path: '/folder/b.tex',
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.ProjectEntityUpdateHandler.moveEntity = sinon.stub().yields()
+      await ctx.EditorController.promises.moveEntity(
+        ctx.project_id,
+        ctx.doc_id,
+        ctx.folder_id,
+        'doc',
+        ctx.user_id,
+        'github',
+        guard
+      )
+      expect(
+        ctx.ProjectEntityUpdateHandler.moveEntity
+      ).to.have.been.calledWithExactly(
+        ctx.project_id,
+        ctx.doc_id,
+        ctx.folder_id,
+        'doc',
+        ctx.user_id,
+        'github',
+        guard,
+        sinon.match.func
+      )
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
+      expect(
+        ctx.EditorRealTimeController.emitToRoom
+      ).to.have.been.calledWithExactly(
+        ctx.project_id,
+        'reciveEntityMove',
+        ctx.doc_id,
+        ctx.folder_id
+      )
+      expect(
+        ctx.EditorRealTimeController.emitToRoom
+      ).to.have.been.calledWithExactly(
+        ctx.project_id,
+        'reciveEntityRename',
+        ctx.doc_id,
+        'b.tex'
+      )
+    })
+  })
+
   describe('renameEntity', function () {
     beforeEach(async function (ctx) {
       await new Promise(resolve => {

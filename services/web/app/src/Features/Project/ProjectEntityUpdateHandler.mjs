@@ -24,6 +24,7 @@ import {
   guardedAddition,
   guardedFileDeletion,
   guardedDeletion,
+  guardedMove,
   guardedStructureChanged,
 } from './GuardedStructureWrite.mjs'
 import TpdsUpdateSender from '../ThirdPartyDataStore/TpdsUpdateSender.mjs'
@@ -1448,6 +1449,27 @@ const addFolder = wrapWithLock(
   }
 )
 
+/** @param {string} projectId @param {import('./GuardedStructureWrite.mjs').GuardedMove | null} guard */
+async function verifyGuardedDocumentMove(projectId, guard) {
+  if (!guard || guard.entityType !== 'doc') return
+  // The document updater owns live content/version. Check under the outer
+  // structure lock before the Mongo lock. A simultaneous edit is not lost:
+  // the move preserves the document ID, and the journal must verify the
+  // final version and content before advancing its checkpoint.
+  const { lines, version } = await DocumentUpdaterHandler.promises.getDocument(
+    projectId,
+    guard.entityId,
+    -1
+  )
+  if (
+    version !== guard.versionOrRev ||
+    !Array.isArray(lines) ||
+    lines.some(line => typeof line !== 'string') ||
+    blobHashFromString(lines.join('\n')) !== guard.contentHash
+  )
+    throw guardedStructureChanged()
+}
+
 const moveEntity = wrapWithLock(
   async function (
     projectId,
@@ -1455,7 +1477,8 @@ const moveEntity = wrapWithLock(
     destFolderId,
     entityType,
     userId,
-    source
+    source,
+    expected
   ) {
     logger.debug(
       { entityType, entityId, projectId, destFolderId },
@@ -1466,14 +1489,17 @@ const moveEntity = wrapWithLock(
       throw new Error('No entityType set')
     }
     entityType = entityType.toLowerCase()
+    const guard = guardedMove(expected, source)
     await DocumentUpdaterHandler.promises.flushProjectToMongo(projectId)
+    await verifyGuardedDocumentMove(projectId, guard)
     const { project, startPath, endPath, rev, changes } =
       await ProjectEntityMongoUpdateHandler.promises.moveEntity(
         projectId,
         entityId,
         destFolderId,
         entityType,
-        userId
+        userId,
+        ...(guard ? [guard] : [])
       )
 
     const projectHistoryId = project.overleaf?.history?.id
@@ -1503,7 +1529,15 @@ const moveEntity = wrapWithLock(
 )
 
 const renameEntity = wrapWithLock(
-  async function (projectId, entityId, entityType, newName, userId, source) {
+  async function (
+    projectId,
+    entityId,
+    entityType,
+    newName,
+    userId,
+    source,
+    expected
+  ) {
     if (!newName || typeof newName !== 'string') {
       const err = new OError('invalid newName value', {
         value: newName,
@@ -1526,14 +1560,17 @@ const renameEntity = wrapWithLock(
       throw new Error('No entityType set')
     }
     entityType = entityType.toLowerCase()
+    const guard = guardedMove(expected, source)
     await DocumentUpdaterHandler.promises.flushProjectToMongo(projectId)
+    await verifyGuardedDocumentMove(projectId, guard)
     const { project, startPath, endPath, rev, changes } =
       await ProjectEntityMongoUpdateHandler.promises.renameEntity(
         projectId,
         entityId,
         entityType,
         newName,
-        userId
+        userId,
+        ...(guard ? [guard] : [])
       )
 
     const projectHistoryId = project.overleaf?.history?.id
