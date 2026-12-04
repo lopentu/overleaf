@@ -96,7 +96,7 @@ async function _determineFileType(path, fsPath, existingFileType) {
 }
 
 /** @typedef {import('../DocumentUpdater/DocumentUpdaterHandler.mjs').AuthorizeDocumentWrite} AuthorizeDocumentWrite */
-/** @typedef {{docId: string, version: number, authorizeWrite?: AuthorizeDocumentWrite}} ExpectedDocument */
+/** @typedef {{docId: string, version: number, authorizeWrite?: AuthorizeDocumentWrite, expectedContentHash?: string}} ExpectedDocument */
 /** @typedef {ExpectedDocument & {operationId: string, sourceCommit: string, blobHash: string}} ExpectedDocumentReplacement */
 /** @typedef {{fileId: string, rev: number | undefined}} ExpectedFile */
 /** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedAddition} GuardedAddition */
@@ -162,6 +162,19 @@ async function _mergeUpdate(
   const authorizeWrite = expectedDocument
     ? expectedEntity.authorizeWrite
     : undefined
+  const expectedContentHash = expectedDocument
+    ? expectedEntity.expectedContentHash
+    : undefined
+  if (
+    expectedContentHash !== undefined &&
+    (source !== 'github' ||
+      typeof authorizeWrite !== 'function' ||
+      fileType !== 'doc')
+  ) {
+    throw new OError('Guarded GitHub editable canonical content changed', {
+      status: 409,
+    })
+  }
   if (authorizeWrite !== undefined && fileType !== 'doc') {
     throw new OError(
       'Authorized GitHub updates require existing editable documents',
@@ -232,6 +245,9 @@ async function _mergeUpdate(
             docId: expectedEntity.docId,
             version: expectedEntity.version,
             ...(authorizeWrite === undefined ? {} : { authorizeWrite }),
+            ...(expectedContentHash === undefined
+              ? {}
+              : { expectedContentHash }),
           }
         : expectedEntity
     )
@@ -283,6 +299,24 @@ async function _processDoc(
   expectedDocument
 ) {
   const docLines = await _readFileIntoTextArray(fsPath)
+  const contentHash =
+    expectedDocument === undefined
+      ? undefined
+      : blobHashFromString(docLines.join('\n'))
+  let conditional = expectedDocument
+  if (expectedDocument && 'expectedContentHash' in expectedDocument) {
+    const { expectedContentHash, ...documentGuard } = expectedDocument
+    if (
+      source !== 'github' ||
+      typeof documentGuard.authorizeWrite !== 'function' ||
+      expectedContentHash !== contentHash
+    ) {
+      throw new OError('Guarded GitHub editable canonical content changed', {
+        status: 409,
+      })
+    }
+    conditional = documentGuard
+  }
   logger.debug({ docLines }, 'processing doc update from tpds')
   const result = await EditorController.promises.upsertDocWithPath(
     projectId,
@@ -290,10 +324,10 @@ async function _processDoc(
     docLines,
     source,
     userId,
-    ...(expectedDocument !== undefined ? [expectedDocument] : [])
+    ...(conditional !== undefined ? [conditional] : [])
   )
   if (expectedDocument === undefined) return result
-  return { ...result, contentHash: blobHashFromString(docLines.join('\n')) }
+  return { ...result, contentHash }
 }
 
 async function _processFile(

@@ -16,6 +16,8 @@ import { maxPullDocuments } from './GitHubPullEvidence.mjs'
 import { PermissionDeniedError } from './GitSyncErrors.mjs'
 
 const maxBatchBytes = 2 * 1024 * 1024
+export const maxStructuralScheduleSteps = 64
+const maxLiveFolderEntries = 10_000
 const sha = z.string().regex(/^[0-9a-f]{40}$/)
 const objectId = z.string().regex(/^[0-9a-f]{24}$/)
 const version = z.number().int().min(0).max(Number.MAX_SAFE_INTEGER)
@@ -31,6 +33,12 @@ const documentSchema = z.strictObject({
   contentHash: sha,
 })
 const fileSchema = z.strictObject({ fileId: objectId, rev: version })
+const folderTreeSchema = z
+  .array(z.strictObject({ path: z.string().max(1024), folderId: objectId }))
+  .max(maxLiveFolderEntries)
+const baseLeavesSchema = z
+  .array(z.strictObject({ path: z.string().min(1).max(1024), sha }))
+  .max(maxLiveFolderEntries)
 
 /** @typedef {import('./GitHubAppSnapshotReader.mjs').SnapshotTreeEntry} TreeEntry */
 /** @typedef {TreeEntry & {type: 'blob', mode: '100644'}} Leaf */
@@ -38,7 +46,12 @@ const fileSchema = z.strictObject({ fileId: objectId, rev: version })
 /** @typedef {{kind: 'vacant'}} VacantTarget */
 /** @typedef {{kind: 'delete', path: string, before: Leaf, target: ExistingTarget} | {kind: 'replace', path: string, before: Leaf, after: Leaf, target: ExistingTarget} | {kind: 'add', path: string, after: Leaf, target: VacantTarget} | {kind: 'move', path: string, before: Leaf, after: Leaf, target: ExistingTarget, destination: VacantTarget}} StructuralStep */
 /** @typedef {{format: 1, checkpoint: {baseCommit: string, remoteCommit: string, baseVersion: number}, baseTreeSha: string, remoteTreeSha: string, baseContentDigest: string, remoteContentDigest: string, steps: StructuralStep[]}} StructuralPlan */
-/** @typedef {'invalid-checkpoint' | 'unsupported-snapshot' | 'base-unproven' | 'local-changed' | 'tree-unproven' | 'unsafe-path' | 'case-collision' | 'ancestor-transition' | 'unsupported-mode' | 'protected-path' | 'target-unproven' | 'path-limit' | 'blob-unproven'} RefusalReason */
+/** @typedef {{kind: 'existing', path: string, folderId: string}} ExistingParentBinding */
+/** @typedef {{kind: 'created', path: string, ordinal: number}} CreatedParentBinding */
+/** @typedef {ExistingParentBinding | CreatedParentBinding} ParentBinding */
+/** @typedef {{kind: 'add-folder', path: string, parent: ParentBinding} | (Extract<StructuralStep,{kind:'add'}> & {parent: ParentBinding}) | (Extract<StructuralStep,{kind:'delete'|'replace'}> & {parent: ExistingParentBinding}) | (Extract<StructuralStep,{kind:'move'}> & {parent: ExistingParentBinding, destinationParent: ParentBinding})} ExpandedStructuralStep */
+/** @typedef {Omit<StructuralPlan, 'format' | 'steps'> & {format: 2, steps: ExpandedStructuralStep[]}} ExpandedStructuralPlan */
+/** @typedef {'invalid-checkpoint' | 'unsupported-snapshot' | 'base-unproven' | 'local-changed' | 'tree-unproven' | 'unsafe-path' | 'case-collision' | 'ancestor-transition' | 'unsupported-mode' | 'protected-path' | 'target-unproven' | 'path-limit' | 'blob-unproven' | 'folder-unproven'} RefusalReason */
 
 /** @param {RefusalReason} reason */
 function refused(reason) {
@@ -279,11 +292,188 @@ export function planDelegatedStructuralPull(input) {
   }
 }
 
+/** @param {string} path */
+function parentPath(path) {
+  const slash = path.lastIndexOf('/')
+  return slash < 0 ? '' : path.slice(0, slash)
+}
+
+/**
+ * Expand a verified format-1 leaf plan using the COMPLETE authoritative
+ * live folder tree (including empty folders and explicit root ID) and the
+ * COMPLETE live base leaf paths/content hashes from the same observation.
+ * All paths are repository-relative; only the root folder has path ''.
+ * Existing parents have exact IDs; a new parent can only reference the
+ * zero-based ordinal of a previously scheduled explicit folder addition.
+ *
+ * This remains inert: it cannot establish that the caller captured a complete
+ * live tree, reserve a folder ID, grant authority, or dispatch any mutation.
+ * The executor must reobserve and authorize each bound step; the journal
+ * confirms a newly created parent before a dependent step can use its ID.
+ * @param {StructuralPlan} plan
+ * @param {unknown} liveFolders
+ * @param {unknown} baseLeaves
+ * @returns {{kind:'planned', plan: ExpandedStructuralPlan} | ReturnType<typeof refused>}
+ */
+export function expandStructuralPullFolders(plan, liveFolders, baseLeaves) {
+  const folders = folderTreeSchema.safeParse(liveFolders)
+  const leaves = baseLeavesSchema.safeParse(baseLeaves)
+  if (!folders.success) return refused('folder-unproven')
+  if (!leaves.success) return refused('base-unproven')
+  if (plan.format !== 1) return refused('tree-unproven')
+  if (plan.steps.length > maxPullDocuments) return refused('path-limit')
+
+  /** @type {Map<string, ParentBinding>} */
+  const bindings = new Map()
+  const ids = new Set()
+  for (const { path, folderId } of folders.data) {
+    if (bindings.has(path) || ids.has(folderId))
+      return refused('folder-unproven')
+    bindings.set(path, { kind: 'existing', path, folderId })
+    ids.add(folderId)
+  }
+  if (!bindings.has('')) return refused('folder-unproven')
+  const base = new Map(leaves.data.map(({ path, sha }) => [path, sha]))
+  if (
+    base.size !== leaves.data.length ||
+    snapshotContentDigest(base) !== plan.baseContentDigest
+  )
+    return refused('base-unproven')
+
+  const paths = new Set([...base.keys(), ...bindings.keys()].filter(Boolean))
+  /** @type {Set<string>} */
+  const touched = new Set()
+  for (const step of plan.steps) {
+    if (touched.has(step.path)) return refused('tree-unproven')
+    touched.add(step.path)
+    paths.add(step.path)
+    if (step.kind === 'move') {
+      if (touched.has(step.after.path)) return refused('tree-unproven')
+      touched.add(step.after.path)
+      paths.add(step.after.path)
+    }
+  }
+  if (touched.size > maxPullDocuments) return refused('path-limit')
+  const pathFailure = checkPaths(paths)
+  if (pathFailure) return refused(pathFailure)
+  for (const path of bindings.keys()) {
+    if (path && !bindings.has(parentPath(path)))
+      return refused('folder-unproven')
+    if (base.has(path)) return refused('ancestor-transition')
+  }
+  for (const path of base.keys()) {
+    if (!bindings.has(parentPath(path))) return refused('folder-unproven')
+  }
+  try {
+    requireDelegatedPaths([...touched])
+  } catch (error) {
+    if (!(error instanceof PermissionDeniedError)) throw error
+    return refused('protected-path')
+  }
+
+  const current = new Map(base)
+  /** @type {ExpandedStructuralStep[]} */
+  const steps = []
+
+  /** @param {string} target @returns {{kind:'bound',parent:ParentBinding}|ReturnType<typeof refused>} */
+  function ensureDestinationParent(target) {
+    if (bindings.has(target) || base.has(target) || current.has(target))
+      return refused('ancestor-transition')
+    const root = bindings.get('')
+    if (!root) return refused('folder-unproven')
+    let parent = root
+    for (const path of prefixes(target).slice(0, -1)) {
+      if (base.has(path) || current.has(path))
+        return refused('ancestor-transition')
+      const existing = bindings.get(path)
+      if (existing) {
+        parent = existing
+        continue
+      }
+      try {
+        requireDelegatedPaths([path])
+      } catch (error) {
+        if (!(error instanceof PermissionDeniedError)) throw error
+        return refused('protected-path')
+      }
+      if (steps.length >= maxStructuralScheduleSteps)
+        return refused('path-limit')
+      const ordinal = steps.length
+      steps.push({ kind: 'add-folder', path, parent })
+      parent = { kind: 'created', path, ordinal }
+      bindings.set(path, parent)
+    }
+    return { kind: 'bound', parent }
+  }
+
+  for (const step of plan.steps) {
+    if (step.kind === 'add') {
+      if (
+        !ordinaryLeaf(step.after) ||
+        step.after.path !== step.path ||
+        step.target.kind !== 'vacant'
+      )
+        return refused('tree-unproven')
+      const destination = ensureDestinationParent(step.path)
+      if (destination.kind === 'refused') return destination
+      steps.push({ ...step, parent: destination.parent })
+      current.set(step.path, step.after.sha)
+    } else {
+      const parent = bindings.get(parentPath(step.path))
+      if (
+        !ordinaryLeaf(step.before) ||
+        step.before.path !== step.path ||
+        base.get(step.path) !== step.before.sha ||
+        current.get(step.path) !== step.before.sha
+      )
+        return refused('tree-unproven')
+      if (parent?.kind !== 'existing') return refused('folder-unproven')
+      const { kind, ...observation } = step.target
+      const provenTarget = expectedTarget(observation, step.before)
+      if (!provenTarget || provenTarget.kind !== kind)
+        return refused('target-unproven')
+      const id =
+        provenTarget.kind === 'document'
+          ? provenTarget.docId
+          : provenTarget.fileId
+      if (ids.has(id)) return refused('target-unproven')
+      ids.add(id)
+      if (step.kind === 'move') {
+        if (
+          !ordinaryLeaf(step.after) ||
+          step.after.sha !== step.before.sha ||
+          step.destination.kind !== 'vacant'
+        )
+          return refused('tree-unproven')
+        const destination = ensureDestinationParent(step.after.path)
+        if (destination.kind === 'refused') return destination
+        steps.push({ ...step, parent, destinationParent: destination.parent })
+        current.delete(step.path)
+        current.set(step.after.path, step.after.sha)
+      } else if (step.kind === 'replace') {
+        if (!ordinaryLeaf(step.after) || step.after.path !== step.path)
+          return refused('tree-unproven')
+        steps.push({ ...step, parent })
+        current.set(step.path, step.after.sha)
+      } else if (step.kind === 'delete') {
+        steps.push({ ...step, parent })
+        current.delete(step.path)
+      } else {
+        return refused('tree-unproven')
+      }
+    }
+    if (steps.length > maxStructuralScheduleSteps) return refused('path-limit')
+  }
+  if (snapshotContentDigest(current) !== plan.remoteContentDigest)
+    return refused('tree-unproven')
+  return { kind: 'planned', plan: { ...plan, format: 2, steps } }
+}
+
 /**
  * Bounded immutable blob observation for additions/replacements only. The
  * worker can implement this reader by retaining staged, verified bytes for
  * classification; this result stores no content and is not a mutation proof.
- * @param {StructuralPlan} plan
+ * @param {StructuralPlan | ExpandedStructuralPlan} plan
  * @param {import('./GitHubAppSnapshotReader.mjs').ReadSnapshotBlob} read
  */
 export async function verifyStructuralPullBlobs(plan, read) {

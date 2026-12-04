@@ -151,6 +151,7 @@ describe('Web project document retirement persistence', function () {
       expect(authorize).toHaveBeenCalledExactlyOnceWith(10_000, {
         action: 'delete-doc',
         phase: 'admission',
+        structureVersionBefore: 7,
         path: intent.path,
         entityType: 'doc',
         entityId: owner.docId,
@@ -295,6 +296,7 @@ describe('Web project document retirement persistence', function () {
       expect(authorize).toHaveBeenCalledExactlyOnceWith(10_000, {
         action: 'delete-doc',
         phase: 'publication',
+        structureVersionBefore: 7,
         path: intent.path,
         entityType: 'doc',
         entityId: owner.docId,
@@ -684,6 +686,35 @@ describe('Web project document retirement persistence', function () {
     expect(
       await prepareDocumentRetirement({ ...intent, baseStructureVersion: null })
     ).toEqual({ status: 'conflict' })
+    expect(write).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports a truly absent legacy structure version as null during guarded retirement admission', async function () {
+    const { read, write } = stubCollection()
+    const project = projectFixture()
+    delete project.version
+    const guarded = {
+      ...intent,
+      baseStructureVersion: null,
+      requiresDelegatedAuthority: /** @type {const} */ (true),
+    }
+    const record = { ...preparedRecord(null), requiresDelegatedAuthority: true }
+    const authorize = vi.fn(async () => {})
+    read.mockResolvedValueOnce(project)
+    write.mockImplementationOnce(async filter => {
+      expect(filter).toMatchObject({ version: { $exists: false } })
+      expect(authorize).toHaveBeenCalledWith(
+        10_000,
+        expect.objectContaining({
+          phase: 'admission',
+          structureVersionBefore: null,
+        })
+      )
+      return withPrepared(project, record)
+    })
+    expect(await prepareDocumentRetirement(guarded, authorize)).toMatchObject({
+      status: 'prepared',
+    })
     expect(write).toHaveBeenCalledTimes(1)
   })
 

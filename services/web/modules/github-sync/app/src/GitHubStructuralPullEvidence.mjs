@@ -40,29 +40,38 @@ const fileTarget = z.strictObject({
 })
 const existing = z.discriminatedUnion('kind', [documentTarget, fileTarget])
 const vacant = z.strictObject({ kind: z.literal('vacant') })
+const deleteStep = z.strictObject({
+  kind: z.literal('delete'),
+  path,
+  before: leaf,
+  target: existing,
+})
+const replaceStep = z.strictObject({
+  kind: z.literal('replace'),
+  path,
+  before: leaf,
+  after: leaf,
+  target: existing,
+})
+const addStep = z.strictObject({
+  kind: z.literal('add'),
+  path,
+  after: leaf,
+  target: vacant,
+})
+const moveStep = z.strictObject({
+  kind: z.literal('move'),
+  path,
+  before: leaf,
+  after: leaf,
+  target: existing,
+  destination: vacant,
+})
 const step = z.discriminatedUnion('kind', [
-  z.strictObject({
-    kind: z.literal('delete'),
-    path,
-    before: leaf,
-    target: existing,
-  }),
-  z.strictObject({
-    kind: z.literal('replace'),
-    path,
-    before: leaf,
-    after: leaf,
-    target: existing,
-  }),
-  z.strictObject({ kind: z.literal('add'), path, after: leaf, target: vacant }),
-  z.strictObject({
-    kind: z.literal('move'),
-    path,
-    before: leaf,
-    after: leaf,
-    target: existing,
-    destination: vacant,
-  }),
+  deleteStep,
+  replaceStep,
+  addStep,
+  moveStep,
 ])
 const plan = z.strictObject({
   format: z.literal(1),
@@ -177,6 +186,30 @@ const journal = z.strictObject({
   verified: terminal.optional(),
 })
 
+// Shared checked schemas for the versioned schedule implementation. Existing
+// v1 parsing and digest key order remain unchanged.
+export const structuralLeafSchemas = {
+  id,
+  version,
+  path,
+  sha,
+  digest,
+  deleteStep,
+  replaceStep,
+  addStep,
+  moveStep,
+  plan,
+  intent,
+  candidate,
+  effect,
+  proof,
+  terminal,
+  dispatch,
+  absence,
+  presentDoc,
+  presentFile,
+}
+
 /** @typedef {z.infer<typeof intent>} StructuralPullIntent */
 /** @typedef {z.infer<typeof journal>} StructuralPullJournal */
 /** @typedef {z.infer<typeof step>} StructuralPullStep */
@@ -185,14 +218,14 @@ const journal = z.strictObject({
 /** @typedef {z.infer<typeof candidate>} StructuralPullCandidate */
 
 /** @param {string} purpose @param {unknown} payload */
-function hash(purpose, payload) {
+export function structuralPullDigest(purpose, payload) {
   return createHash('sha256')
     .update(JSON.stringify([purpose, payload]))
     .digest('hex')
 }
 
 /** @param {z.infer<typeof existing>} target */
-function targetId(target) {
+export function targetId(target) {
   return target.kind === 'document' ? target.docId : target.fileId
 }
 /** @param {z.infer<typeof presentDoc> | z.infer<typeof presentFile>} target */
@@ -200,15 +233,19 @@ function presentId(target) {
   return target.kind === 'document' ? target.docId : target.fileId
 }
 
-/** @param {StructuralPullIntent} value */
-function validIntent(value) {
-  const { plan: p, resultKinds, parentBindings } = value
+/**
+ * Shared leaf-plan validation; the schedule variant additionally validates
+ * ordered explicit folder dependencies before it may dispatch anything.
+ * @param {Omit<z.infer<typeof plan>, 'format'>} p
+ * @param {string[]} resultKinds
+ */
+export function validLeafPlan(p, resultKinds) {
   if (
     p.checkpoint.baseCommit === p.checkpoint.remoteCommit ||
     p.baseTreeSha === p.remoteTreeSha ||
     p.baseContentDigest === p.remoteContentDigest ||
     resultKinds.length !== p.steps.length ||
-    parentBindings.length !== p.steps.length
+    p.steps.length === 0
   )
     return false
   const order = { delete: 0, move: 1, replace: 2, add: 3 }
@@ -216,11 +253,6 @@ function validIntent(value) {
   const targets = new Set()
   const spellings = new Map()
   for (const [i, item] of p.steps.entries()) {
-    if (
-      (parentBindings[i].sourceParentId !== undefined) !==
-      (item.kind === 'move')
-    )
-      return false
     const previous = p.steps[i - 1]
     if (
       previous &&
@@ -281,22 +313,35 @@ function validIntent(value) {
 }
 
 /** @param {StructuralPullIntent} value */
+function validIntent(value) {
+  const { plan, resultKinds, parentBindings } = value
+  return (
+    parentBindings.length === plan.steps.length &&
+    parentBindings.every(
+      (binding, i) =>
+        (binding.sourceParentId !== undefined) ===
+        (plan.steps[i].kind === 'move')
+    ) &&
+    validLeafPlan(plan, resultKinds)
+  )
+}
+
+/** @param {StructuralPullIntent} value */
 function intentHash(value) {
   // Zod reconstructs each strict object with the explicit schema key order.
-  return hash('github-structural-pull-intent-v1', value)
+  return structuralPullDigest('github-structural-pull-intent-v1', value)
 }
 
 /**
  * Validate an exact destination identity against its frozen plan step.
  * Parent identity must be drawn from authoritative project structure by the
  * dispatcher. The journal never invents destination or parent IDs on recovery.
- * @param {StructuralPullIntent} value
- * @param {number} ordinal
+ * @param {StructuralPullStep} item
+ * @param {string} resultKind
+ * @param {{parentId:string,sourceParentId?:string}} binding
  * @param {StructuralPullCandidate} candidate
  */
-function matchesCandidate(value, ordinal, candidate) {
-  const item = value.plan.steps[ordinal]
-  const binding = value.parentBindings[ordinal]
+export function matchesLeafCandidate(item, resultKind, binding, candidate) {
   const expectedVersion =
     item.kind === 'add'
       ? undefined
@@ -312,7 +357,7 @@ function matchesCandidate(value, ordinal, candidate) {
     candidate.contentHash !==
       ('after' in item ? item.after.sha : item.before.sha) ||
     candidate.entityKind !==
-      (item.kind === 'delete' ? item.target.kind : value.resultKinds[ordinal])
+      (item.kind === 'delete' ? item.target.kind : resultKind)
   )
     return false
   const expectedSource = item.kind === 'move' ? item.path : undefined
@@ -337,18 +382,14 @@ function matchesCandidate(value, ordinal, candidate) {
 /**
  * Check only a proof for the frozen step. An authoritative caller still must
  * prove the normal mutation, history and current grant/ref before confirming.
- * @param {StructuralPullIntent} value
- * @param {number} ordinal
+ * @param {StructuralPullStep} step
+ * @param {string} resultKind
  * @param {StructuralPullProof} receipt
  * @param {StructuralPullCandidate} candidate
  */
-function matchesEffect(value, ordinal, receipt, candidate) {
-  const step = value.plan.steps[ordinal]
+export function matchesLeafEffect(step, resultKind, receipt, candidate) {
   const result = receipt.effect
-  if (
-    result.kind !== value.resultKinds[ordinal] ||
-    result.parentId !== candidate.parentId
-  )
+  if (result.kind !== resultKind || result.parentId !== candidate.parentId)
     return false
   if (step.kind === 'delete') {
     return (
@@ -409,7 +450,7 @@ function matchesEffect(value, ordinal, receipt, candidate) {
 
 /** @param {StructuralPullJournal} value */
 function terminalDigest(value) {
-  return hash('github-structural-pull-proof-v1', [
+  return structuralPullDigest('github-structural-pull-proof-v1', [
     value.intentDigest,
     value.dispatches,
   ])
@@ -439,7 +480,12 @@ export function readStructuralPullJournal(input) {
     if (
       incomplete ||
       tickets.has(item.ticketId) ||
-      !matchesCandidate(value.intent, index, item.candidate)
+      !matchesLeafCandidate(
+        value.intent.plan.steps[index],
+        value.intent.resultKinds[index],
+        value.intent.parentBindings[index],
+        item.candidate
+      )
     )
       return null
     const planned = value.intent.plan.steps[index]
@@ -460,7 +506,12 @@ export function readStructuralPullJournal(input) {
     if (
       item.verified.ticketId !== item.ticketId ||
       item.verified.historyVersion <= previousVersion ||
-      !matchesEffect(value.intent, index, item.verified, item.candidate)
+      !matchesLeafEffect(
+        value.intent.plan.steps[index],
+        value.intent.resultKinds[index],
+        item.verified,
+        item.candidate
+      )
     )
       return null
     previousVersion = item.verified.historyVersion
@@ -549,14 +600,19 @@ export function sealStructuralPullJournal(input, observation) {
 }
 
 /**
- * Compare exact single journal transitions; never replace a confirmed prefix
- * or allow a caller to jump directly to a sealed terminal state.
- * @param {StructuralPullJournal} current
- * @param {StructuralPullJournal} next
+ * Both persisted variants admit only the exact next dispatch, confirmation,
+ * or seal; reconstruct it from the already validated prior state.
+ * @template {{intentDigest:string,dispatches:Array<{ticketId:string,claimedAt:Date,candidate:unknown,verified?:unknown}>,verified?:unknown}} T
+ * @param {T|null} prior
+ * @param {T|null} target
+ * @param {{
+ *   dispatch:(prior:T,ticketId:string,claimedAt:Date,candidate:unknown)=>T|null,
+ *   confirm:(prior:T,proof:unknown)=>T|null,
+ *   seal:(prior:T,proof:unknown)=>T|null,
+ *   terminalObservation:(target:T)=>unknown,
+ * }} operations
  */
-export function isStructuralPullTransition(current, next) {
-  const prior = readStructuralPullJournal(current)
-  const target = readStructuralPullJournal(next)
+export function exactStructuralJournalTransition(prior, target, operations) {
   if (
     !prior ||
     !target ||
@@ -565,23 +621,37 @@ export function isStructuralPullTransition(current, next) {
   )
     return false
   const last = target.dispatches.at(-1)
-  const terminalObservation = target.verified && {
-    historyVersion: target.verified.historyVersion,
-    historyDigest: target.verified.historyDigest,
-    remoteCommit: target.verified.remoteCommit,
-    remoteTreeSha: target.verified.remoteTreeSha,
-    effects: target.dispatches.map(d => d.verified?.effect),
-  }
-  const expected = terminalObservation
-    ? sealStructuralPullJournal(prior, terminalObservation)
+  const expected = target.verified
+    ? operations.seal(prior, operations.terminalObservation(target))
     : last &&
       (target.dispatches.length > prior.dispatches.length
-        ? dispatchStructuralPullStep(
+        ? operations.dispatch(
             prior,
             last.ticketId,
             last.claimedAt,
             last.candidate
           )
-        : confirmStructuralPullStep(prior, last.verified))
+        : operations.confirm(prior, last.verified))
   return expected != null && JSON.stringify(expected) === JSON.stringify(target)
+}
+
+/** @param {StructuralPullJournal} current @param {StructuralPullJournal} next */
+export function isStructuralPullTransition(current, next) {
+  return exactStructuralJournalTransition(
+    readStructuralPullJournal(current),
+    readStructuralPullJournal(next),
+    {
+      dispatch: dispatchStructuralPullStep,
+      confirm: confirmStructuralPullStep,
+      seal: sealStructuralPullJournal,
+      terminalObservation: target =>
+        target.verified && {
+          historyVersion: target.verified.historyVersion,
+          historyDigest: target.verified.historyDigest,
+          remoteCommit: target.verified.remoteCommit,
+          remoteTreeSha: target.verified.remoteTreeSha,
+          effects: target.dispatches.map(d => d.verified?.effect),
+        },
+    }
+  )
 }

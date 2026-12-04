@@ -9,6 +9,8 @@ import {
 } from '../../app/src/GitHubAppSnapshotReader.mjs'
 import {
   planDelegatedStructuralPull,
+  expandStructuralPullFolders,
+  maxStructuralScheduleSteps,
   verifyStructuralPullBlobs,
 } from '../../app/src/GitHubDelegatedStructuralPullPlan.mjs'
 
@@ -481,5 +483,278 @@ describe('delegated structural pull plan (not a mutation authorization)', () => 
         Buffer.alloc(maxSnapshotBlobBytes + 1)
       )
     ).toEqual({ kind: 'refused', reason: 'blob-unproven' })
+  })
+})
+
+describe('structural pull folder schedule', () => {
+  const rootId = '1'.repeat(24)
+  const outerId = '2'.repeat(24)
+
+  /** @param {ReturnType<typeof fixture>} input */
+  function plan(input) {
+    const result = planDelegatedStructuralPull(input)
+    if (result.kind !== 'planned') throw new Error('Expected leaf plan')
+    return result.plan
+  }
+
+  /** @param {ReturnType<typeof fixture>} input */
+  function baseLeaves(input) {
+    return input.git.base
+      .filter(entry => entry.type === 'blob')
+      .map(({ path, sha }) => ({ path, sha }))
+  }
+
+  it('inserts an exact missing parent before the move, then shares its confirmed ordinal with the add', () => {
+    const input = mainFixture()
+    const leafPlan = plan(input)
+    const result = expandStructuralPullFolders(
+      leafPlan,
+      [{ path: '', folderId: rootId }],
+      baseLeaves(input)
+    )
+    expect(result).toEqual({
+      kind: 'planned',
+      plan: {
+        ...leafPlan,
+        format: 2,
+        steps: [
+          {
+            ...leafPlan.steps[0],
+            parent: { kind: 'existing', path: '', folderId: rootId },
+          },
+          {
+            kind: 'add-folder',
+            path: 'nested',
+            parent: { kind: 'existing', path: '', folderId: rootId },
+          },
+          {
+            ...leafPlan.steps[1],
+            parent: { kind: 'existing', path: '', folderId: rootId },
+            destinationParent: { kind: 'created', path: 'nested', ordinal: 1 },
+          },
+          {
+            ...leafPlan.steps[2],
+            parent: { kind: 'existing', path: '', folderId: rootId },
+          },
+          {
+            ...leafPlan.steps[3],
+            parent: { kind: 'created', path: 'nested', ordinal: 1 },
+          },
+        ],
+      },
+    })
+    expect(
+      expandStructuralPullFolders(
+        leafPlan,
+        [{ path: '', folderId: rootId }],
+        baseLeaves(input).reverse()
+      )
+    ).toEqual(result)
+  })
+
+  it('binds a deep parent chain to the explicitly existing empty ancestor by earlier ordinals', () => {
+    const input = fixture(
+      [blob('main.tex', 'base')],
+      [
+        blob('main.tex', 'base'),
+        blob('outer/inner/deep/a.tex', 'a'),
+        blob('outer/inner/deep/b.tex', 'b'),
+      ],
+      new Map([
+        ['/outer/inner/deep/a.tex', null],
+        ['/outer/inner/deep/b.tex', null],
+      ])
+    )
+    const leafPlan = plan(input)
+    const folders = [
+      { path: 'outer', folderId: outerId },
+      { path: '', folderId: rootId },
+    ]
+    const result = expandStructuralPullFolders(
+      leafPlan,
+      folders,
+      baseLeaves(input)
+    )
+    expect(result).toEqual({
+      kind: 'planned',
+      plan: {
+        ...leafPlan,
+        format: 2,
+        steps: [
+          {
+            kind: 'add-folder',
+            path: 'outer/inner',
+            parent: { kind: 'existing', path: 'outer', folderId: outerId },
+          },
+          {
+            kind: 'add-folder',
+            path: 'outer/inner/deep',
+            parent: { kind: 'created', path: 'outer/inner', ordinal: 0 },
+          },
+          {
+            ...leafPlan.steps[0],
+            parent: { kind: 'created', path: 'outer/inner/deep', ordinal: 1 },
+          },
+          {
+            ...leafPlan.steps[1],
+            parent: { kind: 'created', path: 'outer/inner/deep', ordinal: 1 },
+          },
+        ],
+      },
+    })
+    expect(
+      expandStructuralPullFolders(
+        leafPlan,
+        folders.reverse(),
+        baseLeaves(input)
+      )
+    ).toEqual(result)
+  })
+
+  it('refuses incomplete live topology even for an unchanged base leaf', () => {
+    const input = fixture(
+      [blob('known/deep/file.tex', 'base')],
+      [blob('known/deep/file.tex', 'base'), blob('new.tex', 'new')],
+      new Map([['/new.tex', null]])
+    )
+    const leafPlan = plan(input)
+    expect(
+      expandStructuralPullFolders(
+        leafPlan,
+        [
+          { path: '', folderId: rootId },
+          { path: 'known', folderId: outerId },
+        ],
+        baseLeaves(input)
+      )
+    ).toEqual({ kind: 'refused', reason: 'folder-unproven' })
+    expect(
+      expandStructuralPullFolders(
+        leafPlan,
+        [
+          { path: '', folderId: rootId },
+          { path: 'known/deep', folderId: outerId },
+        ],
+        baseLeaves(input)
+      )
+    ).toEqual({ kind: 'refused', reason: 'folder-unproven' })
+    expect(
+      expandStructuralPullFolders(
+        leafPlan,
+        [{ path: '', folderId: rootId }],
+        []
+      )
+    ).toEqual({ kind: 'refused', reason: 'base-unproven' })
+  })
+
+  it('rejects exact cross-kind vacancy or folded aliases in untracked live folders', () => {
+    const input = mainFixture()
+    const leafPlan = plan(input)
+    const root = { path: '', folderId: rootId }
+    expect(
+      expandStructuralPullFolders(
+        leafPlan,
+        [root, { path: 'NESTED', folderId: outerId }],
+        baseLeaves(input)
+      )
+    ).toEqual({ kind: 'refused', reason: 'case-collision' })
+    expect(
+      expandStructuralPullFolders(
+        leafPlan,
+        [
+          root,
+          { path: 'nested', folderId: outerId },
+          { path: 'nested/new.png', folderId: '3'.repeat(24) },
+        ],
+        baseLeaves(input)
+      )
+    ).toEqual({ kind: 'refused', reason: 'ancestor-transition' })
+    expect(
+      expandStructuralPullFolders(
+        leafPlan,
+        [root, { path: 'main.tex', folderId: outerId }],
+        baseLeaves(input)
+      )
+    ).toEqual({ kind: 'refused', reason: 'ancestor-transition' })
+  })
+
+  it('rejects duplicate folder identities, duplicate paths, or absent root instead of inventing parents', () => {
+    const input = mainFixture()
+    const leafPlan = plan(input)
+    const root = { path: '', folderId: rootId }
+    for (const folders of [
+      [{ path: 'nested', folderId: outerId }],
+      [root, { path: 'nested', folderId: rootId }],
+      [
+        root,
+        { path: 'nested', folderId: outerId },
+        { path: 'nested', folderId: '3'.repeat(24) },
+      ],
+    ])
+      expect(
+        expandStructuralPullFolders(leafPlan, folders, baseLeaves(input))
+      ).toEqual({ kind: 'refused', reason: 'folder-unproven' })
+  })
+
+  it('caps the expanded schedule and never creates a protected missing ancestor', () => {
+    const root = [{ path: '', folderId: rootId }]
+    const tooDeep =
+      Array.from(
+        { length: maxStructuralScheduleSteps },
+        (_, i) => 'd' + i
+      ).join('/') + '/file.tex'
+    const deep = fixture(
+      [blob('main.tex', 'base')],
+      [blob('main.tex', 'base'), blob(tooDeep, 'new')],
+      new Map([['/' + tooDeep, null]])
+    )
+    expect(
+      expandStructuralPullFolders(plan(deep), root, baseLeaves(deep))
+    ).toEqual({ kind: 'refused', reason: 'path-limit' })
+    const protectedAncestor = fixture(
+      [blob('main.tex', 'base')],
+      [blob('main.tex', 'base'), blob('.github/readme.md', 'new')],
+      new Map([['/.github/readme.md', null]])
+    )
+    expect(
+      expandStructuralPullFolders(
+        plan(protectedAncestor),
+        root,
+        baseLeaves(protectedAncestor)
+      )
+    ).toEqual({ kind: 'refused', reason: 'protected-path' })
+  })
+
+  it('reuses immutable blob verification and never requests content for a folder step', async () => {
+    const input = fixture(
+      [blob('main.tex', 'base')],
+      [blob('main.tex', 'base'), blob('new-dir/new.tex', 'new')],
+      new Map([['/new-dir/new.tex', null]])
+    )
+    const expanded = expandStructuralPullFolders(
+      plan(input),
+      [{ path: '', folderId: rootId }],
+      baseLeaves(input)
+    )
+    if (expanded.kind !== 'planned') throw new Error('Expected expanded plan')
+    const read = vi.fn(async () => Buffer.from('new'))
+    expect(await verifyStructuralPullBlobs(expanded.plan, read)).toEqual({
+      kind: 'verified',
+      totalBytes: 3,
+      blobs: [{ path: 'new-dir/new.tex', sha: hashText('new'), bytes: 3 }],
+    })
+    expect(read).toHaveBeenCalledTimes(1)
+  })
+
+  it('rejects a stale or edited leaf plan rather than expanding a different remote digest', () => {
+    const input = mainFixture()
+    const leafPlan = plan(input)
+    expect(
+      expandStructuralPullFolders(
+        { ...leafPlan, steps: leafPlan.steps.slice(0, -1) },
+        [{ path: '', folderId: rootId }],
+        baseLeaves(input)
+      )
+    ).toEqual({ kind: 'refused', reason: 'tree-unproven' })
   })
 })

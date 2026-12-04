@@ -1,15 +1,16 @@
 // @ts-check
 import OError from '@overleaf/o-error'
 
-/** @typedef {Readonly<{action: 'add', path: string, entityType: 'doc' | 'file', entityId: string, parentFolderId: string, contentHash: string}>} AdditionDispatch */
-/** @typedef {Readonly<{action: 'delete-file', path: string, entityType: 'file', entityId: string, parentFolderId: string, rev: number | null, contentHash: string}>} FileDeletionDispatch */
-/** @typedef {Readonly<{action: 'delete-doc', phase: 'admission' | 'publication', path: string, entityType: 'doc', entityId: string, parentFolderId: string, version: number, operationId: string}>} DocumentDeletionDispatch */
-/** @typedef {Readonly<{action: 'move', sourcePath: string, path: string, entityType: 'doc' | 'file', entityId: string, sourceParentFolderId: string, parentFolderId: string, versionOrRev: number, contentHash: string}>} MoveDispatch */
-/** @typedef {Readonly<{action: 'add-folder', path: string, entityType: 'folder', entityId: string, parentFolderId: string}>} FolderAdditionDispatch */
-/** @typedef {Readonly<{action: 'replace-file', path: string, entityType: 'file', entityId: string, replacedId: string, parentFolderId: string, rev: number, oldContentHash: string, newContentHash: string}>} FileReplacementDispatch */
+/** @typedef {Readonly<{structureVersionBefore: number | null}>} StructureVersionEvidence */
+/** @typedef {Readonly<{action: 'add', path: string, entityType: 'doc' | 'file', entityId: string, parentFolderId: string, contentHash: string}> & StructureVersionEvidence} AdditionDispatch */
+/** @typedef {Readonly<{action: 'delete-file', path: string, entityType: 'file', entityId: string, parentFolderId: string, rev: number | null, contentHash: string}> & StructureVersionEvidence} FileDeletionDispatch */
+/** @typedef {Readonly<{action: 'delete-doc', phase: 'admission' | 'publication', path: string, entityType: 'doc', entityId: string, parentFolderId: string, version: number, operationId: string}> & StructureVersionEvidence} DocumentDeletionDispatch */
+/** @typedef {Readonly<{action: 'move', sourcePath: string, path: string, entityType: 'doc' | 'file', entityId: string, sourceParentFolderId: string, parentFolderId: string, versionOrRev: number, contentHash: string}> & StructureVersionEvidence} MoveDispatch */
+/** @typedef {Readonly<{action: 'add-folder', path: string, entityType: 'folder', entityId: string, parentFolderId: string}> & StructureVersionEvidence} FolderAdditionDispatch */
+/** @typedef {Readonly<{action: 'replace-file', path: string, entityType: 'file', entityId: string, replacedId: string, parentFolderId: string, rev: number, oldContentHash: string, newContentHash: string}> & StructureVersionEvidence} FileReplacementDispatch */
 /** @typedef {AdditionDispatch | FileDeletionDispatch | DocumentDeletionDispatch | MoveDispatch | FolderAdditionDispatch | FileReplacementDispatch} StructureDispatch */
 /** @typedef {{replace: true, path: string, fileId: string, parentFolderId: string, rev: number, oldContentHash: string, newContentHash: string, authorizeStructureWrite: AuthorizeStructureWrite}} GuardedFileReplacement */
-/** @typedef {Omit<MoveDispatch, 'action'> & {authorizeStructureWrite: AuthorizeStructureWrite}} GuardedMove */
+/** @typedef {Omit<MoveDispatch, 'action' | 'structureVersionBefore'> & {authorizeStructureWrite: AuthorizeStructureWrite}} GuardedMove */
 /** @typedef {(minimumMs: number, dispatch: StructureDispatch) => Promise<void>} AuthorizeStructureWrite */
 /** @typedef {{vacant: true, path: string, folderId: string, authorizeStructureWrite: AuthorizeStructureWrite}} GuardedAddition */
 /** @typedef {{path: string, fileId: string, rev: number | undefined, contentHash: string, authorizeStructureWrite: AuthorizeStructureWrite}} GuardedFileDeletion */
@@ -21,6 +22,23 @@ export function guardedStructureChanged() {
   return new OError('The guarded structural GitHub target changed', {
     status: 409,
   })
+}
+
+// Bind exact majority/locked structure reads to their conditional Mongo
+// writes and durable dispatch metadata. Null denotes an absent legacy field;
+// it is deliberately not the numeric revision zero.
+/** @param {{version?: unknown}} project @returns {number | null} */
+export function observedStructureVersion(project) {
+  if (!Object.hasOwn(project, 'version')) return null
+  const version = project.version
+  if (
+    typeof version !== 'number' ||
+    !Number.isSafeInteger(version) ||
+    version < 0 ||
+    version >= Number.MAX_SAFE_INTEGER
+  )
+    throw guardedStructureChanged()
+  return version
 }
 
 /** @param {unknown} expected */

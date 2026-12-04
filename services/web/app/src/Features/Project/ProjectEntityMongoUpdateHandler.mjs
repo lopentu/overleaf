@@ -12,6 +12,7 @@ import {
   guardedFileReplacement,
   guardedMove,
   guardedStructureChanged,
+  observedStructureVersion,
   structureWriteBudgetMs,
 } from './GuardedStructureWrite.mjs'
 import Errors from '../Errors/Errors.js'
@@ -279,8 +280,9 @@ async function replaceFileWithNew(
       candidateId === guard.fileId
     )
       throw guardedStructureChanged()
+    const structureVersionBefore = observedStructureVersion(project)
     Object.assign(query, {
-      version: guardedStructureVersion(project),
+      version: guardedStructureVersionPredicate(structureVersionBefore),
       [`${_getParentMongoPath(path.mongo)}._id`]: folder._id,
       [`${path.mongo}._id`]: fileRef._id,
       [`${path.mongo}.name`]: fileRef.name,
@@ -294,6 +296,7 @@ async function replaceFileWithNew(
       structureWriteBudgetMs,
       Object.freeze({
         action: 'replace-file',
+        structureVersionBefore,
         entityType: 'file',
         path: path.fileSystem,
         replacedId: String(fileRef._id),
@@ -596,9 +599,12 @@ async function deleteEntity(projectId, entityId, entityType, userId, expected) {
       !folder?._id)
   )
     throw guardedStructureChanged()
+  const structureVersionBefore = guard
+    ? observedStructureVersion(project)
+    : null
   const guardedDispatch = guard && {
     filter: {
-      version: guardedStructureVersion(project),
+      version: guardedStructureVersionPredicate(structureVersionBefore),
       [`${_getParentMongoPath(path.mongo)}._id`]: folder._id,
       [`${path.mongo}._id`]: entity._id,
       [`${path.mongo}.rev`]: guard.rev ?? { $exists: false },
@@ -608,6 +614,7 @@ async function deleteEntity(projectId, entityId, entityType, userId, expected) {
     authorizeStructureWrite: guard.authorizeStructureWrite,
     dispatch: Object.freeze({
       action: 'delete-file',
+      structureVersionBefore,
       path: guard.path,
       entityType: 'file',
       entityId: String(entity._id),
@@ -790,9 +797,10 @@ async function publishGuardedLeafMove(
     ProjectEntityHandler.getAllEntitiesFromProject(project)
   const segment = _getMongoPathSegmentFromType(entityType)
   const sourceParent = _getParentMongoPath(source.mongo)
+  const structureVersionBefore = observedStructureVersion(project)
   const query = {
     _id: projectId,
-    version: guardedStructureVersion(project),
+    version: guardedStructureVersionPredicate(structureVersionBefore),
     [`${sourceParent}._id`]: sourceFolder._id,
     [`${source.mongo}._id`]: element._id,
     [`${source.mongo}.name`]: element.name,
@@ -823,6 +831,7 @@ async function publishGuardedLeafMove(
     structureWriteBudgetMs,
     Object.freeze({
       action: 'move',
+      structureVersionBefore,
       sourcePath,
       path: endPath,
       entityType,
@@ -937,11 +946,8 @@ const guardedStructureOptions = {
   writeConcern: { w: 'majority' },
 }
 
-function guardedStructureVersion(project) {
-  if (!Object.hasOwn(project, 'version')) return { $exists: false }
-  if (!Number.isSafeInteger(project.version) || project.version < 0)
-    throw guardedStructureChanged()
-  return project.version
+function guardedStructureVersionPredicate(version) {
+  return version === null ? { $exists: false } : version
 }
 
 async function _putElement(
@@ -1029,14 +1035,16 @@ async function _putElement(
       )
     )
       throw guardedStructureChanged()
+    const structureVersionBefore = observedStructureVersion(project)
     Object.assign(query, {
-      version: guardedStructureVersion(project),
+      version: guardedStructureVersionPredicate(structureVersionBefore),
       [`${path.mongo}._id`]: folder._id,
       [`${path.mongo}.docs.name`]: { $ne: element.name },
       [`${path.mongo}.fileRefs.name`]: { $ne: element.name },
       [`${path.mongo}.folders.name`]: { $ne: element.name },
     })
     const dispatchIdentity = {
+      structureVersionBefore,
       path: guard.path,
       entityId: String(element._id),
       parentFolderId: String(folder._id),

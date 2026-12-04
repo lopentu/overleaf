@@ -18,9 +18,9 @@ import {
 } from './GitHubAppInstallationClient.mjs'
 import { outgoingRefAuthority } from './GitHubOutgoingRefAuthority.mjs'
 import {
-  readStructuralPullJournal,
-  isStructuralPullTransition,
-} from './GitHubStructuralPullEvidence.mjs'
+  readStoredStructuralPullJournal,
+  isStoredStructuralPullTransition,
+} from './GitHubStructuralPullJournal.mjs'
 const { normalizeQuery } = Mongo
 
 /** @typedef {string | import('mongoose').Types.ObjectId | import('mongodb-legacy').ObjectId} ProjectId */
@@ -245,7 +245,7 @@ async function finishDelegatedPull(projectId, base, pull, lastSyncVersion) {
   return result.acknowledged && result.modifiedCount === 1
 }
 
-/** @typedef {import('./GitHubStructuralPullEvidence.mjs').StructuralPullJournal} StructuralJournal */
+/** @typedef {import('./GitHubStructuralPullJournal.mjs').StoredStructuralPullJournal} StructuralJournal */
 
 /**
  * The actual caller must hold the existing project and owner leases and
@@ -264,7 +264,7 @@ function structuralPullRecord(
   startedAt,
   mode = 'live'
 ) {
-  const structural = readStructuralPullJournal(input)
+  const structural = readStoredStructuralPullJournal(input)
   if (!structural || !z.date().safeParse(startedAt).success) return null
   const { intent } = structural
   const { scope, plan } = intent
@@ -347,7 +347,7 @@ async function transitionStructuralPull(
     (mode === 'owner-recovery' &&
       after.structural.dispatches.length !==
         pull.structural.dispatches.length) ||
-    !isStructuralPullTransition(pull.structural, after.structural)
+    !isStoredStructuralPullTransition(pull.structural, after.structural)
   )
     return false
   const result = await GitHubSyncProjectStates.updateOne(

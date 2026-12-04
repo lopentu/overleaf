@@ -1,6 +1,6 @@
 // @ts-check
 import mongoose from '../../../../app/src/infrastructure/Mongoose.mjs'
-import { readStructuralPullJournal } from '../src/GitHubStructuralPullEvidence.mjs'
+import { readStoredStructuralPullJournal } from '../src/GitHubStructuralPullJournal.mjs'
 
 const { Schema } = mongoose
 const { ObjectId } = Schema
@@ -86,7 +86,7 @@ const pendingPullSchema = new Schema(
       type: Schema.Types.Mixed,
       validate: {
         validator: (/** @type {unknown} */ value) =>
-          readStructuralPullJournal(value) !== null,
+          readStoredStructuralPullJournal(value) !== null,
         message: 'Invalid structural pull journal',
       },
     },

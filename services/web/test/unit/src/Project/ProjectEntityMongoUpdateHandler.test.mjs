@@ -304,6 +304,7 @@ describe('ProjectEntityMongoUpdateHandler', function () {
             10_000,
             {
               action: 'add',
+              structureVersionBefore: 12,
               path: expected.path,
               entityType: 'doc',
               entityId: doc._id.toString(),
@@ -351,6 +352,7 @@ describe('ProjectEntityMongoUpdateHandler', function () {
               entityId: file._id.toString(),
               parentFolderId: ctx.folder._id.toString(),
               contentHash: file.hash,
+              structureVersionBefore: 12,
             }
           )
           return ctx.project
@@ -362,6 +364,86 @@ describe('ProjectEntityMongoUpdateHandler', function () {
         new ObjectId(),
         guard
       )
+      ctx.ProjectMock.verify()
+    })
+
+    it('reports exact absent and zero CAS versions, never a supplied preflight value', async function (ctx) {
+      const file = {
+        _id: new ObjectId(),
+        name: 'new.png',
+        hash: 'a'.repeat(40),
+      }
+      const guard = {
+        vacant: true,
+        path: '/test-folder/new.png',
+        folderId: String(ctx.folder._id),
+        structureVersionBefore: 999,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      for (const [actual, predicate] of [
+        [undefined, { $exists: false }],
+        [0, 0],
+      ]) {
+        if (actual === undefined) delete ctx.project.version
+        else ctx.project.version = actual
+        ctx.ProjectMock.expects('findOneAndUpdate')
+          .once()
+          .withArgs(
+            sinon.match({ version: predicate }),
+            sinon.match.any,
+            sinon.match.any
+          )
+          .chain('exec')
+          .callsFake(async () => {
+            expect(guard.authorizeStructureWrite.lastCall.args[1]).to.include({
+              structureVersionBefore: actual ?? null,
+            })
+            return ctx.project
+          })
+        await ctx.subject.promises.addFile(
+          ctx.project._id,
+          ctx.folder._id,
+          file,
+          new ObjectId(),
+          guard
+        )
+      }
+      ctx.ProjectMock.verify()
+    })
+
+    it('rejects malformed or exhausted actual structure versions before authorization', async function (ctx) {
+      const guard = {
+        vacant: true,
+        path: '/test-folder/new.png',
+        folderId: String(ctx.folder._id),
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      const file = {
+        _id: new ObjectId(),
+        name: 'new.png',
+        hash: 'a'.repeat(40),
+      }
+      ctx.ProjectMock.expects('findOneAndUpdate').never()
+      for (const malformed of [
+        null,
+        undefined,
+        -1,
+        1.5,
+        Number.MAX_SAFE_INTEGER,
+      ]) {
+        ctx.project.version = malformed
+        await assert.rejects(
+          ctx.subject.promises.addFile(
+            ctx.project._id,
+            ctx.folder._id,
+            file,
+            new ObjectId(),
+            guard
+          ),
+          /guarded structural/i
+        )
+      }
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
       ctx.ProjectMock.verify()
     })
 
@@ -457,6 +539,7 @@ describe('ProjectEntityMongoUpdateHandler', function () {
             10_000,
             {
               action: 'delete-file',
+              structureVersionBefore: 13,
               path: expected.path,
               entityType: 'file',
               entityId: ctx.file._id.toString(),
@@ -618,7 +701,7 @@ describe('ProjectEntityMongoUpdateHandler', function () {
           const { authorizeStructureWrite, ...intent } = ctx.guard
           expect(authorizeStructureWrite).to.have.been.calledWithExactly(
             10_000,
-            { action: 'move', ...intent }
+            { action: 'move', ...intent, structureVersionBefore: 12 }
           )
           return newProject
         })
@@ -945,6 +1028,7 @@ describe('ProjectEntityMongoUpdateHandler', function () {
             ctx.guard.authorizeStructureWrite
           ).to.have.been.calledWithExactly(10_000, {
             action: 'add-folder',
+            structureVersionBefore: 12,
             entityType: 'folder',
             entityId: String(ctx.candidate._id),
             parentFolderId: String(ctx.folder._id),
@@ -998,6 +1082,7 @@ describe('ProjectEntityMongoUpdateHandler', function () {
         10_000,
         {
           action: 'add-folder',
+          structureVersionBefore: 12,
           entityType: 'folder',
           entityId: String(ctx.candidate._id),
           parentFolderId: ctx.guard.folderId,
@@ -1157,6 +1242,7 @@ describe('ProjectEntityMongoUpdateHandler', function () {
             ctx.guard.authorizeStructureWrite
           ).to.have.been.calledWithExactly(10_000, {
             action: 'replace-file',
+            structureVersionBefore: 12,
             entityType: 'file',
             path: ctx.guard.path,
             replacedId: ctx.guard.fileId,

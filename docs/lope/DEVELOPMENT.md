@@ -121,21 +121,27 @@ Do not substitute that result for a successful production image build.
   additions, replacements, deletions and unique unchanged-content moves.
   Ambiguous rename pairs become deletion/addition; prefix/file-folder exchanges,
   case collisions, special Git objects and modified executable modes refuse.
-  The guarded dispatcher is default-off and supports one new editable or
-  binary file, one guarded document/nonlinked binary deletion, one ordinary
-  binary replacement, or one identity-preserving leaf rename/move between
-  existing parents. Editable deletion requires the normal durable retirement receipt and deterministic
-  operation ID. It requires exact live parents/target, immutable blob,
-  authority and pending journal proof; noncanonical editable encodings/line
-  endings, new folders, document conversion and broader structural plans
-  remain unsupported. Binary replacement preserves ordinary new-ID and
-  incremented-revision history semantics, with exact old ID absence proof.
-  The existing edit-only flow remains unchanged.
-  Owner recovery only settles a dispatched, exact live and full History
-  outcome or aborts a prepared, never-dispatched attempt with unchanged
-  synchronized leaves and exact target/parent. An abort does not assert that
-  unpublished docstore/blob staging never occurred. Ordinary storage cleanup
-  remains separate; no uncertain referenced entity is deleted by recovery.
+  The default-off guarded dispatcher executes a bounded ordered schedule of
+  editable/binary additions, canonical editable updates, guarded document and
+  nonlinked binary deletions, ordinary binary replacements, identity-preserving
+  leaf moves and explicit parent-folder additions. Each step requires exact
+  live parent/target identities, immutable Git content, authority, a durable
+  dispatch ticket, and verified History and project structure checkpoints.
+  Folder-only steps preserve History and advance structure; existing-document
+  edits preserve structure. Editable deletion requires the normal durable
+  retirement receipt and deterministic operation ID. Binary replacement retains
+  ordinary new-ID and incremented-revision semantics with exact old ID absence.
+  Noncanonical editable encodings/line endings, document conversion, and
+  file-folder exchanges remain unsupported. The existing edit-only flow is
+  unchanged. V1 stored recovery journals remain readable.
+  Owner recovery confirms an already-dispatched exact effect or aborts a
+  never-dispatched unchanged attempt. It never replays an uncertain operation.
+  An interruption with a confirmed prefix and undispatched suffix remains
+  unresolved; explicit owner resume is not implemented. Larger schedules may
+  exceed the owner's finite credential lease and leave this partial state.
+  Aborting does not assert that unpublished docstore/blob staging never
+  occurred; ordinary storage cleanup remains separate and no uncertain
+  referenced entity is deleted by recovery.
   The structural gate also requires the existing delegated writes gate, and
   no deployment configuration enables it. Isolated browser and actual scoped
   provider acceptance are required before enabling it.

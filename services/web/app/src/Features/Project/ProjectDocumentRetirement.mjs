@@ -2,7 +2,10 @@
 
 import mongoose from 'mongoose'
 import { Project } from '../../models/Project.mjs'
-import { structureWriteBudgetMs } from './GuardedStructureWrite.mjs'
+import {
+  observedStructureVersion,
+  structureWriteBudgetMs,
+} from './GuardedStructureWrite.mjs'
 
 /** @typedef {import('./GuardedStructureWrite.mjs').AuthorizeStructureWrite} AuthorizeStructureWrite */
 
@@ -326,14 +329,20 @@ export async function readActiveDocumentRetirement(projectId) {
   return state
 }
 
-/** @param {RetirementIntent} intent @param {'admission' | 'publication'} phase @param {AuthorizeStructureWrite} authorize */
-async function authorizeRetirement(intent, phase, authorize) {
+/** @param {RetirementIntent} intent @param {'admission' | 'publication'} phase @param {AuthorizeStructureWrite} authorize @param {number | null} structureVersionBefore */
+async function authorizeRetirement(
+  intent,
+  phase,
+  authorize,
+  structureVersionBefore
+) {
   // The candidate operation ID is the caller's already planned durable ticket.
   // Reauthorization at publication must check the same dispatched ticket.
   await authorize(
     structureWriteBudgetMs,
     Object.freeze({
       action: 'delete-doc',
+      structureVersionBefore,
       phase,
       path: intent.path,
       entityType: 'doc',
@@ -404,12 +413,21 @@ export async function prepareDocumentRetirement(intent, authorize) {
       : {}),
   }
   // The callback must durably admit the exact candidate before this write.
-  if (authorize) await authorizeRetirement(intent, 'admission', authorize)
+  const structureVersionBefore = authorize
+    ? observedStructureVersion(project)
+    : intent.baseStructureVersion
+  if (authorize)
+    await authorizeRetirement(
+      intent,
+      'admission',
+      authorize,
+      structureVersionBefore
+    )
   const result = await persistRetirement(
     intent,
     {
       _id: project._id,
-      version: versionPredicate(intent.baseStructureVersion),
+      version: versionPredicate(structureVersionBefore),
       activeDocumentRetirement: { $exists: false },
       historyResyncReservation: { $exists: false },
       [marker]: { $exists: false },
@@ -508,10 +526,13 @@ async function commitRetirement(owner, verifiedFence, now, action, authorize) {
     return { status: 'conflict' }
   const marker = `documentRetirements.${owner.operationId}`
   const actor = new ObjectId(intent.userId)
+  const structureVersionBefore = authorize
+    ? observedStructureVersion(project)
+    : intent.baseStructureVersion
   /** @type {ProjectFilter} */
   const filter = {
     _id: project._id,
-    version: versionPredicate(intent.baseStructureVersion),
+    version: versionPredicate(structureVersionBefore),
     activeDocumentRetirement: owner.operationId,
     [`${marker}.phase`]: 'prepared',
     [`${marker}.requiresDelegatedAuthority`]: guarded
@@ -566,7 +587,13 @@ async function commitRetirement(owner, verifiedFence, now, action, authorize) {
   // A stored guarded prepare is insufficient authority to delete. The
   // publication callback must verify the same durable dispatch and current
   // authorization immediately before the conditional structure update.
-  if (authorize) await authorizeRetirement(intent, 'publication', authorize)
+  if (authorize)
+    await authorizeRetirement(
+      intent,
+      'publication',
+      authorize,
+      structureVersionBefore
+    )
   const published = await persistRetirement(
     owner,
     filter,

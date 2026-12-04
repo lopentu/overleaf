@@ -1906,6 +1906,7 @@ describe('ProjectEntityUpdateHandler', function () {
         async (_projectId, _folderId, doc, _userId, guard, contentHash) => {
           await guard.authorizeStructureWrite(10000, {
             action: 'add',
+            structureVersionBefore: 1,
             path: expected.path,
             entityType: 'doc',
             entityId: String(doc._id),
@@ -1950,6 +1951,7 @@ describe('ProjectEntityUpdateHandler', function () {
         async (_projectId, _folderId, doc, _userId, guard, contentHash) => {
           await guard.authorizeStructureWrite(10000, {
             action: 'add',
+            structureVersionBefore: 1,
             path: expected.path,
             entityType: 'doc',
             entityId: String(doc._id),

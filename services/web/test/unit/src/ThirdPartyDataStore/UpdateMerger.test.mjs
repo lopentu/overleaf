@@ -461,6 +461,50 @@ describe('UpdateMerger :', function () {
         .called
     })
 
+    it('refuses a mismatched V2 editable canonical hash before conditional publication', async function (ctx) {
+      const authorizeWrite = sinon.stub().resolves()
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: false,
+        encoding: 'utf-8',
+      })
+      const expected = {
+        docId: ctx.doc._id.toString(),
+        version: 0,
+        authorizeWrite,
+        expectedContentHash: 'a'.repeat(40),
+      }
+      const args = [
+        ctx.userId,
+        ctx.projectId,
+        ctx.docPath,
+        ctx.fsPath,
+        'github',
+      ]
+      await assert.rejects(
+        ctx.UpdateMerger.promises._mergeUpdate(...args, expected),
+        /canonical content/i
+      )
+      expect(ctx.EditorController.promises.upsertDocWithPath).not.to.have.been
+        .called
+      expect(authorizeWrite).not.to.have.been.called
+      const actual = blobHashFromString(ctx.docLines.join('\n'))
+      const result = await ctx.UpdateMerger.promises._mergeUpdate(...args, {
+        ...expected,
+        expectedContentHash: actual,
+      })
+      expect(result.contentHash).to.equal(actual)
+      expect(
+        ctx.EditorController.promises.upsertDocWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        ctx.docPath,
+        ctx.docLines,
+        'github',
+        ctx.userId,
+        { docId: expected.docId, version: 0, authorizeWrite }
+      )
+    })
+
     it('returns the hash of normalized editable bytes for the GitHub comparison', async function (ctx) {
       ctx.fsPromises.readFile.withArgs(ctx.fsPath).resolves('café\r\nnext\r')
       ctx.FileTypeManager.promises.getType.resolves({

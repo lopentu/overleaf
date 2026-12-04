@@ -43,6 +43,8 @@ const m = vi.hoisted(() => ({
   apply: vi.fn(),
   delete: vi.fn(),
   move: vi.fn(),
+  createFolder: vi.fn(),
+  project: vi.fn(),
   retirement: vi.fn(),
   remove: vi.fn(),
 }))
@@ -90,9 +92,13 @@ vi.mock(
   () => ({
     default: {
       promises: { getAllEntities: m.entities },
+      getAllEntitiesFromProject: () => structuredClone(live),
     },
   })
 )
+vi.mock('../../../../app/src/Features/Project/ProjectGetter.mjs', () => ({
+  default: { promises: { getProject: m.project } },
+}))
 vi.mock(
   '../../../../app/src/Features/DocumentUpdater/DocumentUpdaterHandler.mjs',
   () => ({
@@ -110,6 +116,7 @@ vi.mock(
         _mergeUpdate: m.apply,
         deleteUpdate: m.delete,
         moveUpdate: m.move,
+        createGuardedFolder: m.createFolder,
       },
     },
   })
@@ -180,24 +187,43 @@ function leaf(path, contents) {
 }
 /** @param {Entry[]} leaves */
 function tree(leaves) {
-  const entries = [...leaves]
-  if (leaves.some(entry => entry.path.startsWith('figures/'))) {
+  const dirs = new Set()
+  for (const entry of leaves) {
+    for (
+      let slash = entry.path.lastIndexOf('/');
+      slash > 0;
+      slash = entry.path.lastIndexOf('/', slash - 1)
+    )
+      dirs.add(entry.path.slice(0, slash))
+  }
+  const entries = [
+    ...leaves,
+    ...[...dirs].map(path => ({
+      path,
+      type: /** @type {const} */ ('tree'),
+      mode: '040000',
+      sha: '0'.repeat(40),
+    })),
+  ]
+  for (const entry of entries) {
+    if (entry.type !== 'tree') continue
+    const prefix = entry.path + '/'
     const sha = gitTreeSha(
-      leaves
-        .filter(entry => entry.path.startsWith('figures/'))
-        .map(entry => ({ ...entry, path: entry.path.slice(8) })),
+      entries
+        .filter(child => child.path.startsWith(prefix))
+        .map(child => ({ ...child, path: child.path.slice(prefix.length) })),
       false
     )
     if (!sha) throw new Error('fixture tree')
-    entries.push({ path: 'figures', type: 'tree', mode: '040000', sha })
+    entry.sha = sha
   }
   return entries
 }
-/** @typedef {{path:string,doc:{_id:string}}} LiveDoc */
+/** @typedef {{path:string,doc:{_id:string,version?:number}}} LiveDoc */
 /** @typedef {{path:string,file:{_id:string,rev:number,hash:string,linkedFileData?:unknown}}} LiveFile */
 /** @typedef {{path:string,folder:{_id:string}}} LiveFolder */
 /** @typedef {{docs:LiveDoc[],files:LiveFile[],folders:LiveFolder[]}} Entities */
-/** @typedef {import('../../app/src/GitHubStructuralPullEvidence.mjs').StructuralPullJournal} Journal */
+/** @typedef {import('../../app/src/GitHubStructuralPullJournal.mjs').StoredStructuralPullJournal} Journal */
 /** @typedef {{attemptId:string,editorId:string,remoteCommit:string,startedAt:Date,structural:Journal}} Pending */
 /** @type {Pending|undefined} */
 let pending
@@ -206,6 +232,7 @@ let live
 /** @type {Record<string,{data:{hash:string}}>} */
 let history
 let version = baseVersion
+let structureVersion = 20
 const head = vi.fn(),
   read = vi.fn(),
   readBlob = vi.fn(),
@@ -245,6 +272,7 @@ beforeEach(() => {
   m.settings.githubSync.projectDelegationStructuralPullEnabled = true
   pending = undefined
   version = baseVersion
+  structureVersion = 20
   live = {
     docs: [{ path: '/main.tex', doc: { _id: stableDocId } }],
     files: [],
@@ -284,6 +312,10 @@ beforeEach(() => {
   m.latest.mockImplementation(async () => version)
   m.checkpoint.mockImplementation(async () => structuredClone(history))
   m.entities.mockImplementation(async () => structuredClone(live))
+  m.project.mockImplementation(async () => ({
+    version: structureVersion,
+    rootFolder: [],
+  }))
   m.targets.mockImplementation(
     async (_project, paths) =>
       new Map(
@@ -296,7 +328,7 @@ beforeEach(() => {
                 '/' + path,
                 {
                   docId: doc.doc._id,
-                  version: 12,
+                  version: doc.doc.version ?? 12,
                   contentHash: history[path]?.data.hash,
                 },
               ],
@@ -358,6 +390,7 @@ function addEffect(spec, entityType, lostReply = false) {
     expect(guard).toMatchObject({ vacant: true, path, folderId: spec.parentId })
     await guard.authorizeStructureWrite(10_000, {
       action: 'add',
+      structureVersionBefore: structureVersion,
       path,
       entityType,
       entityId: candidateId,
@@ -375,6 +408,7 @@ function addEffect(spec, entityType, lostReply = false) {
     else live.docs.push({ path, doc: { _id: candidateId } })
     history[spec.path] = { data: { hash: spec.sha } }
     version = 8
+    structureVersion++
     if (lostReply) throw new Error('synthetic lost reply')
     return {
       projectId,
@@ -397,6 +431,7 @@ function deleteEffect(spec, lostReply = false) {
     })
     await guard.authorizeStructureWrite(10_000, {
       action: 'delete-file',
+      structureVersionBefore: structureVersion,
       path,
       entityType: 'file',
       entityId: removedId,
@@ -408,6 +443,7 @@ function deleteEffect(spec, lostReply = false) {
     live.files = live.files.filter(row => row.file._id !== removedId)
     delete history[spec.path]
     version = 9
+    structureVersion++
     if (lostReply) throw new Error('synthetic lost reply')
     return removedId
   })
@@ -514,11 +550,11 @@ it('owner aborts only an unchanged never-dispatched claim', async () => {
   expect(m.recoveryAbort).toHaveBeenCalledTimes(1)
   expect(m.recoveryFinish).not.toHaveBeenCalled()
 })
-it('refuses a missing existing parent, noncanonical text and gate-off without a claim', async () => {
+it('refuses an existing case-alias parent, noncanonical text and gate-off without a claim', async () => {
   fixture('figures/new.tex', 'text\n', 'add')
-  live.folders = live.folders.filter(row => row.path !== '/figures')
+  live.folders[1].path = '/Figures'
   await assert.rejects(applyDelegatedPull(authority, read))
-  live.folders.push({ path: '/figures', folder: { _id: folderId } })
+  live.folders[1].path = '/figures'
   fixture('figures/new.tex', 'text\r\n', 'add')
   m.classify.mockResolvedValue({ binary: false, encoding: 'utf-8' })
   await assert.rejects(applyDelegatedPull(authority, read))
@@ -557,6 +593,7 @@ it('does not dispatch after the ref changes or grant is lost before the guard', 
     reauthorize.mockRejectedValue(new Error('synthetic revoked grant'))
     await guard.authorizeStructureWrite(10_000, {
       action: 'add',
+      structureVersionBefore: structureVersion,
       path,
       entityType: 'file',
       entityId: candidateId,
@@ -574,6 +611,7 @@ it('requires the actual staged canonical content hash before acknowledging add d
   m.apply.mockImplementation(async (_, __, path, ____, _____, guard) => {
     await guard.authorizeStructureWrite(10_000, {
       action: 'add',
+      structureVersionBefore: structureVersion,
       path,
       entityType: 'file',
       entityId: candidateId,
@@ -592,7 +630,8 @@ it('reflushes and proves complete baseline after provider staging before any cla
   fixture('new.png', binary, 'add')
   m.stage.mockImplementation(async () => {
     history['main.tex'] = { data: { hash: hash('unrelated local change') } }
-    version = baseVersion + 1
+    version = baseVersion
+    structureVersion = 20 + 1
     return '/tmp/synthetic-structural-stage'
   })
   await assert.rejects(applyDelegatedPull(authority, read))
@@ -627,6 +666,7 @@ it('retires an exact editable document through one deterministic admitted and pu
     for (const phase of ['admission', 'publication']) {
       await guard.authorizeStructureWrite(10000, {
         action: 'delete-doc',
+        structureVersionBefore: structureVersion,
         phase,
         path,
         entityType: 'doc',
@@ -641,6 +681,7 @@ it('retires an exact editable document through one deterministic admitted and pu
     live.docs = live.docs.filter(row => row.doc._id !== removedId)
     delete history[spec.path]
     version = 9
+    structureVersion++
     m.retirement.mockResolvedValue({
       status: 'committed',
       retirement: {
@@ -726,6 +767,7 @@ it.each([
       })
       await guard.authorizeStructureWrite(10000, {
         action: 'move',
+        structureVersionBefore: structureVersion,
         sourcePath: guard.sourcePath,
         path: guard.path,
         entityType,
@@ -746,6 +788,7 @@ it.each([
       delete history[from]
       history[to] = { data: { hash: spec.sha } }
       version = 10
+      structureVersion++
       if (kind === 'document') throw new Error('synthetic move reply lost')
     })
     if (kind === 'document') {
@@ -781,6 +824,7 @@ it('refuses editable retirement publication before its exact durable admission',
   m.delete.mockImplementation(async (_, __, path, ____, guard) => {
     await guard.authorizeStructureWrite(10000, {
       action: 'delete-doc',
+      structureVersionBefore: structureVersion,
       phase: 'publication',
       path,
       entityType: 'doc',
@@ -832,6 +876,7 @@ it('replaces an existing binary via actual new ID/old rev/hash and settles only 
     })
     await guard.authorizeStructureWrite(10000, {
       action: 'replace-file',
+      structureVersionBefore: structureVersion,
       entityType: 'file',
       path: absolute,
       replacedId: removedId,
@@ -853,6 +898,7 @@ it('replaces an existing binary via actual new ID/old rev/hash and settles only 
     ]
     history[path] = { data: { hash: newSha } }
     version = 11
+    structureVersion++
     throw new Error('synthetic lost replacement reply')
   })
   await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
@@ -871,4 +917,220 @@ it('replaces an existing binary via actual new ID/old rev/hash and settles only 
   })
   expect(m.apply).toHaveBeenCalledTimes(1)
   expect(m.delete).not.toHaveBeenCalled()
+})
+
+it('schedules canonical existing-doc edit, explicit folder creation, then a dependent nested add with exact prefix proofs', async () => {
+  const path = 'newdir/deep/new.tex',
+    newBody = 'new doc\n',
+    updated = 'edited main\n'
+  const base = tree([leaf('main.tex', stable)])
+  const remote = tree([leaf('main.tex', updated), leaf(path, newBody)])
+  read.mockResolvedValue({
+    snapshot: { baseCommit, remoteCommit, fastForward: true, base, remote },
+    treeHeads: {
+      base: gitTreeSha(base, true),
+      remote: gitTreeSha(remote, true),
+    },
+    readBlob,
+    readHead: head,
+  })
+  readBlob.mockImplementation(async (/** @type {Entry} */ entry) =>
+    Buffer.from(entry.path === 'main.tex' ? updated : newBody)
+  )
+  m.classify.mockResolvedValue({ binary: false, encoding: 'utf-8' })
+  const newFolder = '5'.repeat(24),
+    deepFolder = '6'.repeat(24)
+  /** @type {string[]} */
+  const order = []
+  m.apply.mockImplementation(async (_, __, absolute, ___, ____, guard) => {
+    if (absolute === '/main.tex') {
+      order.push('edit')
+      expect(guard).toMatchObject({
+        docId: stableDocId,
+        version: 12,
+        expectedContentHash: hash(updated),
+      })
+      await guard.authorizeWrite(10000)
+      history['main.tex'] = { data: { hash: hash(updated) } }
+      live.docs[0].doc.version = 13
+      version++
+      return {
+        entityType: 'doc',
+        entityId: stableDocId,
+        rev: 0,
+        folderId: rootId,
+        contentHash: hash(updated),
+      }
+    }
+    order.push('leaf')
+    expect(guard).toMatchObject({
+      vacant: true,
+      path: absolute,
+      folderId: deepFolder,
+    })
+    await guard.authorizeStructureWrite(10000, {
+      action: 'add',
+      path: absolute,
+      entityType: 'doc',
+      entityId: candidateId,
+      parentFolderId: deepFolder,
+      contentHash: hash(newBody),
+      structureVersionBefore: structureVersion,
+    })
+    live.docs.push({ path: absolute, doc: { _id: candidateId } })
+    history[path] = { data: { hash: hash(newBody) } }
+    version++
+    structureVersion++
+    return {
+      entityType: 'doc',
+      entityId: candidateId,
+      rev: 0,
+      folderId: deepFolder,
+      contentHash: hash(newBody),
+    }
+  })
+  m.createFolder.mockImplementation(async (_, __, ___, guard) => {
+    order.push('folder')
+    const first = guard.path === '/newdir'
+    const expectedPath = first ? '/newdir' : '/newdir/deep',
+      parentId = first ? rootId : newFolder,
+      folderId = first ? newFolder : deepFolder
+    expect(guard).toMatchObject({ path: expectedPath, folderId: parentId })
+    await guard.authorizeStructureWrite(10000, {
+      action: 'add-folder',
+      path: expectedPath,
+      entityType: 'folder',
+      entityId: folderId,
+      parentFolderId: parentId,
+      structureVersionBefore: structureVersion,
+    })
+    live.folders.push({ path: expectedPath, folder: { _id: folderId } })
+    structureVersion++
+    return { _id: folderId }
+  })
+  expect(await applyDelegatedPull(authority, read)).toEqual({
+    lastSyncCommit: remoteCommit,
+    lastSyncVersion: baseVersion + 2,
+  })
+  expect(order).toEqual(['edit', 'folder', 'folder', 'leaf'])
+  expect(m.advance).toHaveBeenCalledTimes(9)
+  expect(m.finish).toHaveBeenCalledTimes(1)
+})
+
+it('owner confirms an exact lost folder reply but never dispatches the untouched suffix', async () => {
+  fixture('newdir/new.png', binary, 'add')
+  const newFolder = '5'.repeat(24)
+  m.createFolder.mockImplementation(async (_, __, ___, guard) => {
+    await guard.authorizeStructureWrite(10000, {
+      action: 'add-folder',
+      path: '/newdir',
+      entityType: 'folder',
+      entityId: newFolder,
+      parentFolderId: rootId,
+      structureVersionBefore: structureVersion,
+    })
+    live.folders.push({ path: '/newdir', folder: { _id: newFolder } })
+    structureVersion++
+    throw new Error('synthetic lost folder reply')
+  })
+  await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+  const attemptId = pending?.attemptId
+  expect(pending?.structural.dispatches).toHaveLength(1)
+  expect(pending?.structural.dispatches[0].verified).toBeUndefined()
+  expect(
+    await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+  ).toMatchObject({ outcome: 'unresolved' })
+  expect(pending?.structural.dispatches[0].verified?.effect).toMatchObject({
+    kind: 'folder',
+    folderId: newFolder,
+    empty: true,
+  })
+  expect(m.createFolder).toHaveBeenCalledTimes(1)
+  expect(m.apply).not.toHaveBeenCalled()
+  expect(m.recoveryFinish).not.toHaveBeenCalled()
+})
+
+it('refuses a final callback whose actual structure version changed before journal dispatch', async () => {
+  const spec = fixture('image.png', binary, 'add')
+  m.apply.mockImplementation(async (_, __, absolute, ___, ____, guard) => {
+    await guard.authorizeStructureWrite(10000, {
+      action: 'add',
+      path: absolute,
+      entityType: 'file',
+      entityId: candidateId,
+      parentFolderId: rootId,
+      contentHash: spec.sha,
+      structureVersionBefore: structureVersion + 1,
+    })
+  })
+  await assert.rejects(applyDelegatedPull(authority, read), /needs review/)
+  expect(pending?.structural.dispatches).toEqual([])
+  expect(m.advance).not.toHaveBeenCalled()
+})
+
+it('still settles a previously stored V1 lost-reply journal without a new dispatch', async () => {
+  const spec = fixture('legacy.png', binary, 'add')
+  const { snapshot, treeHeads } = await read()
+  const { planDelegatedStructuralPull } =
+    await import('../../app/src/GitHubDelegatedStructuralPullPlan.mjs')
+  const { createStructuralPullJournal, dispatchStructuralPullStep } =
+    await import('../../app/src/GitHubStructuralPullEvidence.mjs')
+  const result = planDelegatedStructuralPull({
+    checkpoint: { baseCommit, baseVersion, currentVersion: baseVersion },
+    git: snapshot,
+    treeHeads,
+    previousHistory: history,
+    currentHistory: history,
+    targets: new Map([['/legacy.png', null]]),
+  })
+  if (result.kind !== 'planned') throw new Error('V1 fixture plan')
+  const attemptId = 'c00a37e1-5938-4e34-afce-700b417c9dd1',
+    ticket = '97c63769-d26e-43d5-ab3f-b94bdfb2fb08',
+    startedAt = new Date()
+  const journal = createStructuralPullJournal({
+    attemptId,
+    projectId,
+    editorId,
+    linkId,
+    grant: {
+      ownerId,
+      connectionGeneration: generation,
+      ownershipRevision: null,
+    },
+    scope,
+    plan: result.plan,
+    resultKinds: ['file'],
+    parentBindings: [{ parentId: rootId }],
+  })
+  const dispatched = dispatchStructuralPullStep(journal, ticket, startedAt, {
+    action: 'add',
+    path: spec.path,
+    entityId: candidateId,
+    entityKind: 'file',
+    parentId: rootId,
+    contentHash: spec.sha,
+  })
+  if (!dispatched) throw new Error('V1 fixture dispatch')
+  pending = {
+    attemptId,
+    editorId,
+    remoteCommit,
+    startedAt,
+    structural: dispatched,
+  }
+  live.files.push({
+    path: '/legacy.png',
+    file: { _id: candidateId, rev: 2, hash: spec.sha },
+  })
+  history[spec.path] = { data: { hash: spec.sha } }
+  version = 8
+  expect(
+    await recoverDelegatedPull({ ...ownerRequest, attemptId }, head)
+  ).toEqual({
+    outcome: 'settled',
+    lastSyncCommit: remoteCommit,
+    lastSyncVersion: 8,
+  })
+  expect(m.apply).not.toHaveBeenCalled()
+  expect(m.createFolder).not.toHaveBeenCalled()
 })
