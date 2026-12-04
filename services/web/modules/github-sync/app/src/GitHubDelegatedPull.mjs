@@ -50,7 +50,7 @@ const inputSchema = z.strictObject({
 /** @typedef {import('./GitHubProjectDelegation.mjs').MutationAuthority} MutationAuthority */
 /** @typedef {import('./SyncStateManager.mjs').PendingPull} PendingPull */
 /** @typedef {import('./GitHubAppSnapshotReader.mjs').ReadSnapshotBlob} ReadSnapshotBlob */
-/** @typedef {(scope: Scope, baseCommit: string) => Promise<{snapshot: unknown, readBlob: ReadSnapshotBlob, readHead: () => Promise<string>}>} ReadVerifiedSnapshot */
+/** @typedef {(scope: Scope, baseCommit: string) => Promise<{snapshot: unknown, treeHeads?: unknown, readBlob: ReadSnapshotBlob, readHead: () => Promise<string>}>} ReadVerifiedSnapshot */
 /** @typedef {Awaited<ReturnType<typeof SyncStateManager.getProjectState>>} Link */
 /** @typedef {{lastSyncCommit: string, lastSyncVersion: number}} PullCheckpoint */
 /** @typedef {z.infer<typeof inputSchema>} PullRequest */
@@ -218,6 +218,42 @@ async function applyBoundPull(
   const proof = pullSnapshotSchema.safeParse(read.snapshot)
   if (!proof.success || proof.data.baseCommit !== lastSyncCommit)
     throw unsupported()
+  if (Settings.githubSync?.projectDelegationStructuralPullEnabled === true) {
+    const basePaths = new Set(
+      proof.data.base
+        .filter(entry => entry.type !== 'tree')
+        .map(entry => entry.path)
+    )
+    const remotePaths = new Set(
+      proof.data.remote
+        .filter(entry => entry.type !== 'tree')
+        .map(entry => entry.path)
+    )
+    if (
+      basePaths.size !== remotePaths.size ||
+      [...basePaths].some(path => !remotePaths.has(path))
+    ) {
+      const { applyStructuralPullUnderLease } =
+        await import('./GitHubDelegatedStructuralPull.mjs')
+      return withProjectAndOwnerMutationScope(
+        request,
+        async (scope, leases) => {
+          if (!sameScope(scope, initialScope)) throw unsupported()
+          return applyStructuralPullUnderLease({
+            projectId,
+            editorId,
+            scope,
+            leases,
+            baseline,
+            snapshot: proof.data,
+            treeHeads: read.treeHeads,
+            readBlob: read.readBlob,
+            readHead: read.readHead,
+          })
+        }
+      )
+    }
+  }
   const updates = changedDocuments(proof.data)
   const { remoteCommit } = proof.data
   const local = await HistoryManager.getProjectSnapshot(

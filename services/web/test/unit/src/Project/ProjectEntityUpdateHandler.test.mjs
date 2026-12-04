@@ -1,3 +1,4 @@
+import { blobHashFromString } from 'overleaf-editor-core/lib/blob_utils.js'
 import assert from 'node:assert/strict'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
@@ -1819,6 +1820,293 @@ describe('ProjectEntityUpdateHandler', function () {
           'convertDocToFile'
         )
       })
+    })
+  })
+
+  describe('guarded structural import forwarding', function () {
+    beforeEach(function (ctx) {
+      ctx.folder = { _id: folderId, docs: [], fileRefs: [], folders: [] }
+      ctx.ProjectGetter.promises.getProject.resolves(ctx.project)
+      ctx.ProjectLocator.promises.findElement.resolves({
+        element: ctx.folder,
+        path: { fileSystem: '/folder' },
+      })
+      ctx.ProjectLocator.promises.findElementByPath.callsFake(
+        async ({ path }) => {
+          if (path === '/folder') return { type: 'folder', element: ctx.folder }
+          throw new Errors.NotFoundError()
+        }
+      )
+      ctx.DocstoreManager.promises.updateDoc.resolves({ rev: 0 })
+      ctx.FileStoreHandler.promises.uploadFileFromDisk.resolves({
+        fileRef: ctx.file,
+        createdBlob: true,
+      })
+    })
+
+    it('passes an exact guarded vacant document through staging to Mongo publication', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        vacant: true,
+        path: '/folder/new.tex',
+        folderId,
+        authorizeStructureWrite,
+      }
+      const add = ctx.ProjectEntityMongoUpdateHandler.promises.addDoc
+      add.resolves({
+        result: { path: { fileSystem: expected.path } },
+        project: ctx.project,
+      })
+      const result =
+        await ctx.ProjectEntityUpdateHandler.promises.upsertDocWithPath(
+          projectId,
+          expected.path,
+          ctx.docLines,
+          'github',
+          userId,
+          expected
+        )
+      expect(result.isNew).to.equal(true)
+      expect(result.newFolders).to.deep.equal([])
+      expect(add).to.have.been.calledWithExactly(
+        projectId,
+        folderId,
+        sinon.match.has('name', 'new.tex'),
+        userId,
+        sinon.match({
+          vacant: true,
+          path: expected.path,
+          folderId,
+          authorizeStructureWrite: sinon.match.func,
+        }),
+        blobHashFromString(ctx.docLines.join('\n'))
+      )
+      expect(ctx.ProjectEntityMongoUpdateHandler.promises.mkdirp).not.to.have
+        .been.called
+      expect(authorizeStructureWrite).not.to.have.been.called // dispatched by Mongo layer
+      expect(ctx.DocumentUpdaterHandler.promises.updateProjectStructure).to.have
+        .been.calledOnce
+    })
+
+    it('conditionally retires only an unpublished staged document after a proven authorization denial', async function (ctx) {
+      const authorizeStructureWrite = sinon
+        .stub()
+        .rejects(new Error('denied publication'))
+      const expected = {
+        vacant: true,
+        path: '/folder/new.tex',
+        folderId,
+        authorizeStructureWrite,
+      }
+      ctx.ProjectLocator.promises.findElement
+        .withArgs({ project_id: projectId, element_id: docId, type: 'doc' })
+        .rejects(new Errors.NotFoundError())
+      ctx.DocstoreManager.promises.deleteDoc.resolves()
+      ctx.ProjectEntityMongoUpdateHandler.promises.addDoc.callsFake(
+        async (_projectId, _folderId, doc, _userId, guard, contentHash) => {
+          await guard.authorizeStructureWrite(10000, {
+            action: 'add',
+            path: expected.path,
+            entityType: 'doc',
+            entityId: String(doc._id),
+            parentFolderId: folderId,
+            contentHash,
+          })
+        }
+      )
+      await assert.rejects(
+        ctx.ProjectEntityUpdateHandler.promises.upsertDocWithPath(
+          projectId,
+          expected.path,
+          ctx.docLines,
+          'github',
+          userId,
+          expected
+        ),
+        /denied publication/
+      )
+      expect(
+        ctx.DocstoreManager.promises.deleteDoc
+      ).to.have.been.calledWithExactly(
+        projectId,
+        docId,
+        'new.tex',
+        sinon.match.instanceOf(Date),
+        { version: 0, rev: 0 }
+      )
+      expect(ctx.DocumentUpdaterHandler.promises.updateProjectStructure).not.to
+        .have.been.called
+    })
+
+    it('never retires a staging candidate after publication authority succeeded but the write reply was uncertain', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        vacant: true,
+        path: '/folder/new.tex',
+        folderId,
+        authorizeStructureWrite,
+      }
+      ctx.ProjectEntityMongoUpdateHandler.promises.addDoc.callsFake(
+        async (_projectId, _folderId, doc, _userId, guard, contentHash) => {
+          await guard.authorizeStructureWrite(10000, {
+            action: 'add',
+            path: expected.path,
+            entityType: 'doc',
+            entityId: String(doc._id),
+            parentFolderId: folderId,
+            contentHash,
+          })
+          throw new Error('uncertain publication')
+        }
+      )
+      await assert.rejects(
+        ctx.ProjectEntityUpdateHandler.promises.upsertDocWithPath(
+          projectId,
+          expected.path,
+          ctx.docLines,
+          'github',
+          userId,
+          expected
+        ),
+        /uncertain publication/
+      )
+      expect(ctx.DocstoreManager.promises.deleteDoc).not.to.have.been.called
+    })
+
+    it('passes an exact guarded vacant binary file to the normal publication and history path', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        vacant: true,
+        path: '/folder/new.png',
+        folderId,
+        authorizeStructureWrite,
+      }
+      const add = ctx.ProjectEntityMongoUpdateHandler.promises.addFile
+      add.resolves({
+        result: { path: { fileSystem: expected.path } },
+        project: ctx.project,
+      })
+      const result =
+        await ctx.ProjectEntityUpdateHandler.promises.upsertFileWithPath(
+          projectId,
+          expected.path,
+          ctx.fileSystemPath,
+          null,
+          userId,
+          'github',
+          expected
+        )
+      expect(result.isNew).to.equal(true)
+      expect(result.newFolders).to.deep.equal([])
+      expect(add).to.have.been.calledWithExactly(
+        projectId,
+        folderId,
+        ctx.file,
+        userId,
+        expected
+      )
+      expect(ctx.ProjectEntityMongoUpdateHandler.promises.mkdirp).not.to.have
+        .been.called
+      expect(authorizeStructureWrite).not.to.have.been.called
+      expect(ctx.DocumentUpdaterHandler.promises.updateProjectStructure).to.have
+        .been.calledOnce
+    })
+
+    it('refuses a changed or absent parent without creating one', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        vacant: true,
+        path: '/folder/new.tex',
+        folderId: '507f1f77bcf86cd799439014',
+        authorizeStructureWrite,
+      }
+      await assert.rejects(
+        ctx.ProjectEntityUpdateHandler.promises.upsertDocWithPath(
+          projectId,
+          expected.path,
+          ctx.docLines,
+          'github',
+          userId,
+          expected
+        ),
+        /guarded structural/i
+      )
+      expect(ctx.DocstoreManager.promises.updateDoc).not.to.have.been.called
+      expect(ctx.ProjectEntityMongoUpdateHandler.promises.mkdirp).not.to.have
+        .been.called
+      expect(ctx.ProjectEntityMongoUpdateHandler.promises.addDoc).not.to.have
+        .been.called
+      expect(authorizeStructureWrite).not.to.have.been.called
+    })
+
+    it('fails closed for guarded document retirement when retirement protocol is unavailable', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        path: '/folder/main.tex',
+        docId,
+        version: 0,
+        operationId: '92788a13-507e-4311-b3fd-2fe27a554cf6',
+        authorizeStructureWrite,
+      }
+      await assert.rejects(
+        ctx.ProjectEntityUpdateHandler.promises.deleteEntityWithPath(
+          projectId,
+          expected.path,
+          userId,
+          'github',
+          expected
+        ),
+        /guarded structural/i
+      )
+      expect(ctx.ProjectEntityMongoUpdateHandler.promises.deleteEntity).not.to
+        .have.been.called
+      expect(authorizeStructureWrite).not.to.have.been.called
+    })
+
+    it('forwards the exact file deletion guard after the flush and retains normal history cleanup', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        path: '/folder/file.png',
+        fileId,
+        rev: 0,
+        contentHash: 'a'.repeat(40),
+        authorizeStructureWrite,
+      }
+      const entity = { _id: fileId, rev: 0, hash: expected.contentHash }
+      ctx.ProjectLocator.promises.findElementByPath.resolves({
+        type: 'file',
+        element: entity,
+      })
+      const remove = ctx.ProjectEntityMongoUpdateHandler.promises.deleteEntity
+      remove.resolves({
+        entity,
+        path: { fileSystem: expected.path },
+        projectBeforeDeletion: ctx.project,
+        newProject: ctx.project,
+      })
+      ctx.ProjectEntityUpdateHandler._cleanUpEntity = sinon
+        .stub()
+        .resolves([{ type: 'file', entity, path: expected.path }])
+      await ctx.ProjectEntityUpdateHandler.promises.deleteEntityWithPath(
+        projectId,
+        expected.path,
+        userId,
+        'github',
+        expected
+      )
+      expect(remove).to.have.been.calledWithExactly(
+        projectId,
+        fileId,
+        'file',
+        userId,
+        expected
+      )
+      sinon.assert.callOrder(
+        ctx.DocumentUpdaterHandler.promises.flushProjectToMongo,
+        remove,
+        ctx.ProjectEntityUpdateHandler._cleanUpEntity
+      )
+      expect(authorizeStructureWrite).not.to.have.been.called
     })
   })
 

@@ -32,6 +32,9 @@ if (process.env.GITHUB_SYNC_ENABLED?.toLowerCase() === 'true') {
     callbackURL: `${siteUrl}/user/github-sync/oauth2/callback`,
     projectDelegationEnabled: installationClient !== undefined,
     projectDelegationWritesEnabled: delegatedWritesEnabled,
+    projectDelegationStructuralPullEnabled:
+      delegatedWritesEnabled &&
+      process.env.GITHUB_SYNC_DELEGATED_STRUCTURAL_PULL_ENABLED === 'true',
     projectDelegationMixedWritesEnabled:
       delegatedWritesEnabled &&
       process.env.GITHUB_SYNC_DELEGATED_MIXED_WRITES_ENABLED === 'true',

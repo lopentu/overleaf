@@ -1,5 +1,6 @@
 // @ts-check
 import mongoose from '../../../../app/src/infrastructure/Mongoose.mjs'
+import { readStructuralPullJournal } from '../src/GitHubStructuralPullEvidence.mjs'
 
 const { Schema } = mongoose
 const { ObjectId } = Schema
@@ -78,6 +79,17 @@ const pendingPullSchema = new Schema(
     recovery: pendingPullRecoverySchema,
     verified: verifiedPullSchema,
     mixed: mixedJournalSchema,
+    // Strictly validated immutable intent, bounded dispatch prefix and seal.
+    // Mixed preserves canonical key ordering and rejects unknown data through
+    // the same parser used on every structural state transition.
+    structural: {
+      type: Schema.Types.Mixed,
+      validate: {
+        validator: (/** @type {unknown} */ value) =>
+          readStructuralPullJournal(value) !== null,
+        message: 'Invalid structural pull journal',
+      },
+    },
   },
   { _id: false }
 )

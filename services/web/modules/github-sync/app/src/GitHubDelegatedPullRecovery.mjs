@@ -58,6 +58,19 @@ export async function recoverDelegatedPull(input, readHead) {
         record.attemptId !== attemptId
       )
         return unresolved('attempt-changed')
+      if (Object.hasOwn(record, 'structural')) {
+        const { recoverStructuralPullUnderLease } =
+          await import('./GitHubDelegatedStructuralPull.mjs')
+        return recoverStructuralPullUnderLease({
+          projectId,
+          ownerId: authority.ownerId,
+          expectedRevision: authority.expectedRevision,
+          attemptId,
+          link,
+          leases,
+          readHead,
+        })
+      }
       const prepared = pullRecoveryEvidence.safeParse(record.recovery)
       const verified = verifiedPullEvidence.safeParse(record.verified)
       if (!prepared.success || !verified.success)

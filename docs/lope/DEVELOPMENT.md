@@ -116,6 +116,25 @@ Do not substitute that result for a successful production image build.
   Changes to the guarded document write also run blocking Web and document
   updater suites. These cover stale versions, older updater responses, and
   the existing editor path.
+  The delegated structural pull planner checks complete immutable Git trees
+  against exact saved/current History leaves and emits ordered regular-file
+  additions, replacements, deletions and unique unchanged-content moves.
+  Ambiguous rename pairs become deletion/addition; prefix/file-folder exchanges,
+  case collisions, special Git objects and modified executable modes refuse.
+  The initial guarded dispatcher is default-off and supports one new editable
+  or binary file in an existing parent, or one nonlinked binary deletion.
+  It requires exact live parent/target, immutable blob, authority and pending
+  journal proof; noncanonical editable encodings/line endings, new folders,
+  renames, document retirement and broader structural plans remain unsupported
+  by this dispatcher. The existing edit-only flow remains unchanged.
+  Owner recovery only settles a dispatched, exact live and full History
+  outcome or aborts a prepared, never-dispatched attempt with unchanged
+  synchronized leaves and exact target/parent. An abort does not assert that
+  unpublished docstore/blob staging never occurred. Ordinary storage cleanup
+  remains separate; no uncertain referenced entity is deleted by recovery.
+  The structural gate also requires the existing delegated writes gate, and
+  no deployment configuration enables it. Isolated browser and actual scoped
+  provider acceptance are required before enabling it.
 - Behavioral regressions: comment deletion permissions, chat API contracts,
   linked-file controllers/creation, plan telemetry, GitHub state, admin actions
   and template settings, including the admin all-project recovery endpoint. Unit tests do not replace actual migration or sandbox

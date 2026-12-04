@@ -138,6 +138,109 @@ describe('UpdateMerger :', function () {
   })
 
   describe('guarded GitHub writes', function () {
+    it('forwards the exact guarded vacancy without authorizing before publication', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        vacant: true,
+        path: ctx.docPath,
+        folderId: ctx.folder._id.toString(),
+        authorizeStructureWrite,
+      }
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: false,
+        encoding: 'utf-8',
+      })
+      await ctx.UpdateMerger.promises._mergeUpdate(
+        ctx.userId,
+        ctx.projectId,
+        ctx.docPath,
+        ctx.fsPath,
+        'github',
+        expected
+      )
+      expect(
+        ctx.EditorController.promises.upsertDocWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        ctx.docPath,
+        ctx.docLines,
+        'github',
+        ctx.userId,
+        expected
+      )
+      expect(
+        ctx.FileTypeManager.promises.getType
+      ).to.have.been.calledWithExactly(ctx.docPath, ctx.fsPath, null)
+      expect(authorizeStructureWrite).not.to.have.been.called
+    })
+
+    it('refuses a guarded file deletion passed as an ordinary update', async function (ctx) {
+      const expected = {
+        fileId: ctx.file._id.toString(),
+        rev: ctx.file.rev,
+        contentHash: 'a'.repeat(40),
+        path: ctx.filePath,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: true,
+        encoding: null,
+      })
+      await assert.rejects(
+        ctx.UpdateMerger.promises._mergeUpdate(
+          ctx.userId,
+          ctx.projectId,
+          ctx.filePath,
+          ctx.fsPath,
+          'github',
+          expected
+        ),
+        /guarded structural/i
+      )
+      expect(ctx.EditorController.promises.upsertFileWithPath).not.to.have.been
+        .called
+    })
+
+    it('passes a guarded document retirement through the ordinary delete adapter without consuming authority', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        path: ctx.docPath,
+        docId: ctx.doc._id.toString(),
+        version: 0,
+        operationId: '92788a13-507e-4311-b3fd-2fe27a554cf6',
+        authorizeStructureWrite,
+      }
+      await ctx.UpdateMerger.promises.deleteUpdate(
+        ctx.userId,
+        ctx.projectId,
+        ctx.docPath,
+        'github',
+        expected
+      )
+      expect(
+        ctx.EditorController.promises.deleteEntityWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        ctx.docPath,
+        'github',
+        ctx.userId,
+        expected
+      )
+      expect(authorizeStructureWrite).not.to.have.been.called
+      await assert.rejects(
+        ctx.UpdateMerger.promises.deleteUpdate(
+          ctx.userId,
+          ctx.projectId,
+          ctx.docPath,
+          'github',
+          { ...expected, operationId: 'not-a-ticket' }
+        ),
+        /guarded structural/i
+      )
+      expect(ctx.EditorController.promises.deleteEntityWithPath).to.have.been
+        .calledOnce
+    })
+
     it('preserves the guard through the text-file adapter', async function (ctx) {
       const expected = { docId: ctx.doc._id.toString(), version: 0 }
       ctx.FileTypeManager.promises.getType.resolves({

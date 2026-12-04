@@ -1,3 +1,4 @@
+import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
 import tk from 'timekeeper'
@@ -240,6 +241,288 @@ describe('ProjectEntityMongoUpdateHandler', function () {
   afterEach(function (ctx) {
     ctx.ProjectMock.restore()
     tk.reset()
+  })
+
+  describe('guarded structural publication', function () {
+    it('denies document or binary insertion immediately before the Mongo write', async function (ctx) {
+      ctx.project.version = 12
+      const authorizeStructureWrite = sinon
+        .stub()
+        .rejects(new Error('authority denied'))
+      ctx.ProjectMock.expects('findOneAndUpdate').never()
+      const expected = {
+        vacant: true,
+        path: '/test-folder/new.txt',
+        folderId: ctx.folder._id.toString(),
+        authorizeStructureWrite,
+      }
+      for (const method of ['addDoc', 'addFile']) {
+        await assert.rejects(
+          ctx.subject.promises[method](
+            ctx.project._id,
+            ctx.folder._id,
+            { _id: new ObjectId(), name: 'new.txt', hash: 'a'.repeat(40) },
+            new ObjectId(),
+            expected,
+            ...(method === 'addDoc' ? ['a'.repeat(40)] : [])
+          ),
+          /authority denied/
+        )
+      }
+      expect(authorizeStructureWrite.callCount).to.equal(2)
+      ctx.ProjectMock.verify()
+    })
+
+    it('binds document publication to exact folder identity, vacancy and project version', async function (ctx) {
+      ctx.project.version = 12
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        vacant: true,
+        path: '/test-folder/new.txt',
+        folderId: ctx.folder._id.toString(),
+        authorizeStructureWrite,
+      }
+      const doc = { _id: new ObjectId(), name: 'new.txt' }
+      const userId = new ObjectId()
+      ctx.ProjectMock.expects('findOneAndUpdate')
+        .once()
+        .withArgs(
+          sinon.match({
+            _id: ctx.project._id,
+            version: 12,
+            'rootFolder.0.folders.0._id': ctx.folder._id,
+            'rootFolder.0.folders.0.docs.name': { $ne: doc.name },
+            'rootFolder.0.folders.0.fileRefs.name': { $ne: doc.name },
+            'rootFolder.0.folders.0.folders.name': { $ne: doc.name },
+          }),
+          sinon.match.any,
+          sinon.match.any
+        )
+        .chain('exec')
+        .callsFake(async () => {
+          expect(authorizeStructureWrite).to.have.been.calledWithExactly(
+            10_000,
+            {
+              action: 'add',
+              path: expected.path,
+              entityType: 'doc',
+              entityId: doc._id.toString(),
+              parentFolderId: ctx.folder._id.toString(),
+              contentHash: 'a'.repeat(40),
+            }
+          )
+          return ctx.project
+        })
+      await ctx.subject.promises.addDoc(
+        ctx.project._id,
+        ctx.folder._id,
+        doc,
+        userId,
+        expected,
+        'a'.repeat(40)
+      )
+      ctx.ProjectMock.verify()
+    })
+
+    it('provides the actual staged binary hash before authorized insertion', async function (ctx) {
+      ctx.project.version = 12
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const guard = {
+        vacant: true,
+        path: '/test-folder/new.png',
+        folderId: ctx.folder._id.toString(),
+        authorizeStructureWrite,
+      }
+      const file = {
+        _id: new ObjectId(),
+        name: 'new.png',
+        hash: 'a'.repeat(40),
+      }
+      ctx.ProjectMock.expects('findOneAndUpdate')
+        .once()
+        .chain('exec')
+        .callsFake(async () => {
+          expect(authorizeStructureWrite).to.have.been.calledWithExactly(
+            10_000,
+            {
+              action: 'add',
+              path: guard.path,
+              entityType: 'file',
+              entityId: file._id.toString(),
+              parentFolderId: ctx.folder._id.toString(),
+              contentHash: file.hash,
+            }
+          )
+          return ctx.project
+        })
+      await ctx.subject.promises.addFile(
+        ctx.project._id,
+        ctx.folder._id,
+        file,
+        new ObjectId(),
+        guard
+      )
+      ctx.ProjectMock.verify()
+    })
+
+    it('rejects a folded case alias to an empty live folder before authorization', async function (ctx) {
+      ctx.folder.folders.push({ _id: new ObjectId(), name: 'NÉW.TXT' })
+      ctx.project.version = 12
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        vacant: true,
+        path: '/test-folder/ne\u0301w.txt',
+        folderId: ctx.folder._id.toString(),
+        authorizeStructureWrite,
+      }
+      ctx.ProjectMock.expects('findOneAndUpdate').never()
+      await assert.rejects(
+        ctx.subject.promises.addDoc(
+          ctx.project._id,
+          ctx.folder._id,
+          { _id: new ObjectId(), name: 'ne\u0301w.txt' },
+          new ObjectId(),
+          expected
+        ),
+        /guarded structural/i
+      )
+      expect(authorizeStructureWrite).not.to.have.been.called
+      ctx.ProjectMock.verify()
+    })
+
+    it('denies a binary file delete immediately before the removal write', async function (ctx) {
+      ctx.project.version = 13
+      ctx.file.rev = 4
+      ctx.file.hash = 'a'.repeat(40)
+      delete ctx.file.linkedFileData
+      const authorizeStructureWrite = sinon
+        .stub()
+        .rejects(new Error('authority denied'))
+      const expected = {
+        path: ctx.filePath.fileSystem,
+        fileId: ctx.file._id.toString(),
+        rev: 4,
+        contentHash: ctx.file.hash,
+        authorizeStructureWrite,
+      }
+      ctx.ProjectMock.expects('findOneAndUpdate').never()
+      await assert.rejects(
+        ctx.subject.promises.deleteEntity(
+          ctx.project._id,
+          ctx.file._id,
+          'file',
+          new ObjectId(),
+          expected
+        ),
+        /authority denied/
+      )
+      expect(authorizeStructureWrite.calledOnce).to.equal(true)
+      ctx.ProjectMock.verify()
+    })
+
+    it('conditionally removes the exact binary revision and refuses an unconfirmed result', async function (ctx) {
+      ctx.project.version = 13
+      ctx.file.rev = 4
+      ctx.file.hash = 'a'.repeat(40)
+      delete ctx.file.linkedFileData
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        path: ctx.filePath.fileSystem,
+        fileId: ctx.file._id.toString(),
+        rev: 4,
+        contentHash: ctx.file.hash,
+        authorizeStructureWrite,
+      }
+      const userId = new ObjectId()
+      ctx.ProjectMock.expects('findOneAndUpdate')
+        .once()
+        .withArgs(
+          {
+            _id: ctx.project._id,
+            version: 13,
+            'rootFolder.0._id': ctx.rootFolder._id,
+            'rootFolder.0.fileRefs.0._id': ctx.file._id,
+            'rootFolder.0.fileRefs.0.rev': 4,
+            'rootFolder.0.fileRefs.0.hash': ctx.file.hash,
+            'rootFolder.0.fileRefs.0.linkedFileData': null,
+          },
+          sinon.match({
+            $pull: { 'rootFolder.0.fileRefs': { _id: ctx.file._id } },
+          }),
+          { new: true, maxTimeMS: 3000, writeConcern: { w: 'majority' } }
+        )
+        .chain('exec')
+        .callsFake(async () => {
+          expect(authorizeStructureWrite).to.have.been.calledWithExactly(
+            10_000,
+            {
+              action: 'delete-file',
+              path: expected.path,
+              entityType: 'file',
+              entityId: ctx.file._id.toString(),
+              parentFolderId: ctx.rootFolder._id.toString(),
+              rev: 4,
+              contentHash: ctx.file.hash,
+            }
+          )
+          return null
+        })
+      await assert.rejects(
+        ctx.subject.promises.deleteEntity(
+          ctx.project._id,
+          ctx.file._id,
+          'file',
+          userId,
+          expected
+        ),
+        /guarded structural/i
+      )
+      ctx.ProjectMock.verify()
+    })
+
+    it('checks exact captured path and binary revision before asking for authority', async function (ctx) {
+      ctx.file.rev = 4
+      ctx.file.hash = 'a'.repeat(40)
+      delete ctx.file.linkedFileData
+      const authorizeStructureWrite = sinon.stub().resolves()
+      ctx.ProjectMock.expects('findOneAndUpdate').never()
+      for (const expected of [
+        {
+          path: '/different/path.png',
+          fileId: ctx.file._id.toString(),
+          rev: 4,
+          contentHash: ctx.file.hash,
+          authorizeStructureWrite,
+        },
+        {
+          path: ctx.filePath.fileSystem,
+          fileId: ctx.file._id.toString(),
+          rev: 3,
+          contentHash: ctx.file.hash,
+          authorizeStructureWrite,
+        },
+        {
+          path: ctx.filePath.fileSystem,
+          fileId: ctx.file._id.toString(),
+          rev: 4,
+          contentHash: 'b'.repeat(40),
+          authorizeStructureWrite,
+        },
+      ]) {
+        await assert.rejects(
+          ctx.subject.promises.deleteEntity(
+            ctx.project._id,
+            ctx.file._id,
+            'file',
+            new ObjectId(),
+            expected
+          ),
+          /guarded structural/i
+        )
+      }
+      expect(authorizeStructureWrite.called).to.equal(false)
+      ctx.ProjectMock.verify()
+    })
   })
 
   describe('addDoc', function () {

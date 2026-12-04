@@ -22,6 +22,7 @@ import {
 } from './ProjectDocumentRetirement.mjs'
 
 /** @import { CommittedRetirement, RetirementOwner, RetirementIntent, RetirementReplacement, RetirementResult } from './ProjectDocumentRetirement.mjs' */
+/** @typedef {import('./GuardedStructureWrite.mjs').AuthorizeStructureWrite} AuthorizeStructureWrite */
 
 export function retirementEnabled() {
   return (
@@ -150,12 +151,27 @@ export async function settleActiveRetirement(projectId, options = {}) {
 }
 
 /** @param {RetirementIntent} retirement */
-async function decidePreparedRetirement(retirement) {
+function abortPreparedRetirement(retirement) {
+  const { projectId, docId, operationId, version } = retirement
+  const owner = { projectId, docId, operationId, version }
+  return retirement.requiresDelegatedAuthority
+    ? abortDocumentRetirement(owner, retirement)
+    : abortDocumentRetirement(owner)
+}
+
+/** @param {RetirementIntent} retirement @param {AuthorizeStructureWrite} [authorize] */
+async function decidePreparedRetirement(retirement, authorize) {
   const { projectId, docId, operationId, version, replacement } = retirement
   const owner = { projectId, docId, operationId, version }
+  // A new structural request cannot supply authority for an older delegated
+  // dispatch. Ordinary recovery must abort its still-prepared intent; an
+  // already committed intent is reconciled separately without a new delete.
+  if (retirement.requiresDelegatedAuthority && !authorize)
+    return abortPreparedRetirement(retirement)
   const reply =
     await DocumentUpdaterHandler.promises.reconcileDocumentRetirement(owner)
-  if (reply.status === 'conflict') return await abortDocumentRetirement(owner)
+  if (reply.status === 'conflict')
+    return await abortPreparedRetirement(retirement)
   if (reply.status !== 'prepared' || reply.persisted.version !== version) {
     throw retirementConflict()
   }
@@ -164,15 +180,14 @@ async function decidePreparedRetirement(retirement) {
     { signal: AbortSignal.timeout(5000) }
   )
   if (history?.ready !== true) throw retirementConflict()
-  const commit = replacement
-    ? commitDocumentReplacement
-    : commitDocumentRetirement
-  const state = await commit(owner, {
-    ...owner,
-    docstoreRev: reply.persisted.rev,
-  })
+  const fence = { ...owner, docstoreRev: reply.persisted.rev }
+  const state = replacement
+    ? await commitDocumentReplacement(owner, fence)
+    : authorize
+      ? await commitDocumentRetirement(owner, fence, new Date(), authorize)
+      : await commitDocumentRetirement(owner, fence)
   return state.status === 'conflict'
-    ? await abortDocumentRetirement(owner)
+    ? await abortPreparedRetirement(retirement)
     : state
 }
 
@@ -181,11 +196,24 @@ async function decidePreparedRetirement(retirement) {
  * @param {string} path
  * @param {string} userId
  * @param {RetirementReplacement} [replacement]
+ * @param {AuthorizeStructureWrite} [authorize]
  * @returns {Promise<CommittedRetirement>}
  */
-export async function retireGitHubDocument(owner, path, userId, replacement) {
+export async function retireGitHubDocument(
+  owner,
+  path,
+  userId,
+  replacement,
+  authorize
+) {
+  if (
+    authorize !== undefined &&
+    (typeof authorize !== 'function' || replacement)
+  )
+    throw retirementConflict()
   const { projectId, docId } = owner
   const canonicalPath = path.startsWith('/') ? path : `/${path}`
+  let admittedHere = false
   let state = await readDocumentRetirement(owner)
   if (state.status === 'missing') {
     const project = await ProjectGetter.promises.getProject(projectId, {
@@ -221,8 +249,13 @@ export async function retireGitHubDocument(owner, path, userId, replacement) {
       path: canonicalPath,
       userId,
       ...(replacement && { replacement }),
+      ...(authorize &&
+        /** @type {const} */ ({ requiresDelegatedAuthority: true })),
     }
-    state = await prepareDocumentRetirement(intent)
+    state = authorize
+      ? await prepareDocumentRetirement(intent, authorize)
+      : await prepareDocumentRetirement(intent)
+    admittedHere = state.status === 'prepared'
   }
   if ('retirement' in state) {
     const stored = state.retirement.replacement
@@ -230,14 +263,32 @@ export async function retireGitHubDocument(owner, path, userId, replacement) {
       state.retirement.path !== canonicalPath ||
       stored?.sourceCommit !== replacement?.sourceCommit ||
       stored?.hash !== replacement?.hash ||
-      stored?.name !== replacement?.name
+      stored?.name !== replacement?.name ||
+      (authorize &&
+        (!state.retirement.requiresDelegatedAuthority ||
+          state.retirement.userId !== userId))
     ) {
       throw retirementConflict()
     }
   }
 
-  if (state.status === 'prepared')
-    state = await decidePreparedRetirement(state.retirement)
+  if (state.status === 'prepared') {
+    const prepared = state.retirement
+    const currentAuthority = admittedHere ? authorize : undefined
+    try {
+      state = await decidePreparedRetirement(prepared, currentAuthority)
+    } catch (error) {
+      if (!currentAuthority) throw error
+      // The durable abort CAS cannot supersede an already committed removal.
+      // If its outcome is not known, leave the active receipt for the usual
+      // reconciliation path rather than repeat a publication.
+      const terminal = await abortPreparedRetirement(prepared)
+      if (terminal.status !== 'committed' && terminal.status !== 'aborted')
+        throw retirementConflict()
+      await finishRetirement(terminal)
+      throw error
+    }
+  }
 
   if (state.status === 'committed' || state.status === 'aborted') {
     await finishRetirement(state)

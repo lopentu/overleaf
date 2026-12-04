@@ -5,6 +5,12 @@ import path from 'node:path'
 import mongodb from 'mongodb-legacy'
 import Settings from '@overleaf/settings'
 import OError from '@overleaf/o-error'
+import {
+  guardedAddition,
+  guardedFileDeletion,
+  guardedStructureChanged,
+  structureWriteBudgetMs,
+} from './GuardedStructureWrite.mjs'
 import Errors from '../Errors/Errors.js'
 import { Folder } from '../../models/Folder.mjs'
 import LockManager from '../../infrastructure/LockManager.mjs'
@@ -115,13 +121,15 @@ function wrapWithLock(methodWithoutLock) {
   return methodWithLock
 }
 
-async function addDoc(projectId, folderId, doc, userId) {
+async function addDoc(projectId, folderId, doc, userId, expected, contentHash) {
+  const guard = guardedAddition(expected, undefined, 'github')
   const project = await ProjectGetter.promises.getProjectWithoutLock(
     projectId,
     {
       rootFolder: true,
       name: true,
       overleaf: true,
+      ...(guard ? { version: true } : {}),
     }
   )
   folderId = _confirmFolder(project, folderId)
@@ -130,15 +138,23 @@ async function addDoc(projectId, folderId, doc, userId) {
     folderId,
     doc,
     'doc',
-    userId
+    userId,
+    guard,
+    contentHash
   )
   return { result, project: newProject }
 }
 
-async function addFile(projectId, folderId, fileRef, userId) {
+async function addFile(projectId, folderId, fileRef, userId, expected) {
+  const guard = guardedAddition(expected, undefined, 'github')
   const project = await ProjectGetter.promises.getProjectWithoutLock(
     projectId,
-    { rootFolder: true, name: true, overleaf: true }
+    {
+      rootFolder: true,
+      name: true,
+      overleaf: true,
+      ...(guard ? { version: true } : {}),
+    }
   )
   folderId = _confirmFolder(project, folderId)
   const { result, project: newProject } = await _putElement(
@@ -146,7 +162,9 @@ async function addFile(projectId, folderId, fileRef, userId) {
     folderId,
     fileRef,
     'file',
-    userId
+    userId,
+    guard,
+    fileRef.hash
   )
   return { result, project: newProject }
 }
@@ -399,10 +417,19 @@ async function moveEntity(
   return { project, startPath, endPath, rev: entity.rev, changes }
 }
 
-async function deleteEntity(projectId, entityId, entityType, userId) {
+async function deleteEntity(projectId, entityId, entityType, userId, expected) {
+  const guard = guardedFileDeletion(expected, undefined, 'github')
+  if (guard && (entityType !== 'file' || String(entityId) !== guard.fileId))
+    throw guardedStructureChanged()
   const project = await ProjectGetter.promises.getProjectWithoutLock(
     projectId,
-    { name: true, rootFolder: true, overleaf: true, rootDoc_id: true }
+    {
+      name: true,
+      rootFolder: true,
+      overleaf: true,
+      rootDoc_id: true,
+      ...(guard ? { version: true } : {}),
+    }
   )
   if (
     entityType === 'folder' &&
@@ -417,17 +444,52 @@ async function deleteEntity(projectId, entityId, entityType, userId) {
     project.rootDoc_id &&
     entityId &&
     project.rootDoc_id.toString() === entityId.toString()
-  const { element: entity, path } = await ProjectLocator.promises.findElement({
+  const {
+    element: entity,
+    path,
+    folder,
+  } = await ProjectLocator.promises.findElement({
     project,
     element_id: entityId,
     type: entityType,
   })
+  if (
+    guard &&
+    (String(entity._id) !== guard.fileId ||
+      entity.rev !== guard.rev ||
+      entity.hash !== guard.contentHash ||
+      path.fileSystem !== guard.path ||
+      entity.linkedFileData != null ||
+      !folder?._id)
+  )
+    throw guardedStructureChanged()
+  const guardedDispatch = guard && {
+    filter: {
+      version: guardedStructureVersion(project),
+      [`${_getParentMongoPath(path.mongo)}._id`]: folder._id,
+      [`${path.mongo}._id`]: entity._id,
+      [`${path.mongo}.rev`]: guard.rev ?? { $exists: false },
+      [`${path.mongo}.hash`]: guard.contentHash,
+      [`${path.mongo}.linkedFileData`]: null,
+    },
+    authorizeStructureWrite: guard.authorizeStructureWrite,
+    dispatch: Object.freeze({
+      action: 'delete-file',
+      path: guard.path,
+      entityType: 'file',
+      entityId: String(entity._id),
+      parentFolderId: String(folder._id),
+      rev: guard.rev ?? null,
+      contentHash: entity.hash,
+    }),
+  }
   const newProject = await _removeElementFromMongoArray(
     projectId,
     path.mongo,
     entityId,
     userId,
-    deleteRootDoc
+    deleteRootDoc,
+    guardedDispatch
   )
   return { entity, path, projectBeforeDeletion: project, newProject }
 }
@@ -496,11 +558,12 @@ async function _removeElementFromMongoArray(
   path,
   elementId,
   userId,
-  deleteRootDoc = false
+  deleteRootDoc = false,
+  guardedDispatch = null
 ) {
   const nonArrayPath = path.slice(0, path.lastIndexOf('.'))
-  const options = { new: true }
-  const query = { _id: modelId }
+  const options = guardedDispatch ? guardedStructureOptions : { new: true }
+  const query = { _id: modelId, ...guardedDispatch?.filter }
   const update = {
     $pull: { [nonArrayPath]: { _id: elementId } },
     $inc: { version: 1 },
@@ -509,7 +572,14 @@ async function _removeElementFromMongoArray(
   if (deleteRootDoc) {
     update.$unset = { rootDoc_id: 1 }
   }
-  return Project.findOneAndUpdate(query, update, options).exec()
+  if (guardedDispatch)
+    await guardedDispatch.authorizeStructureWrite(
+      structureWriteBudgetMs,
+      guardedDispatch.dispatch
+    )
+  const result = await Project.findOneAndUpdate(query, update, options).exec()
+  if (guardedDispatch && result == null) throw guardedStructureChanged()
+  return result
 }
 
 function _countElements(project) {
@@ -537,7 +607,31 @@ function _countElements(project) {
   return countFolder(project.rootFolder[0])
 }
 
-async function _putElement(project, folderId, element, type, userId) {
+// The guarded path is used only by the delegated structural primitive. Bind the
+// exact read structure revision to Mongo publication, and leave ordinary callers
+// on their existing lock/query contract.
+const guardedStructureOptions = {
+  new: true,
+  maxTimeMS: 3_000,
+  writeConcern: { w: 'majority' },
+}
+
+function guardedStructureVersion(project) {
+  if (!Object.hasOwn(project, 'version')) return { $exists: false }
+  if (!Number.isSafeInteger(project.version) || project.version < 0)
+    throw guardedStructureChanged()
+  return project.version
+}
+
+async function _putElement(
+  project,
+  folderId,
+  element,
+  type,
+  userId,
+  guard = null,
+  contentHash
+) {
   if (element == null || element._id == null) {
     logger.warn(
       { projectId: project._id, folderId, element, type },
@@ -590,16 +684,62 @@ async function _putElement(project, folderId, element, type, userId) {
   _checkValidElementName(folder, element.name)
   element._id = new ObjectId(element._id.toString())
   const mongoPath = `${path.mongo}.${pathSegment}`
+  const query = { _id: project._id, [path.mongo]: { $exists: true } }
+  const update = {
+    $push: { [mongoPath]: element },
+    $inc: { version: 1 },
+    $set: { lastUpdated: new Date(), lastUpdatedBy: userId },
+  }
+  if (guard) {
+    if (
+      String(folder._id) !== guard.folderId ||
+      newPath.fileSystem !== guard.path
+    )
+      throw guardedStructureChanged()
+    const foldedName = element.name.normalize('NFC').toLowerCase()
+    const siblings = [
+      ...(folder.docs || []),
+      ...(folder.fileRefs || []),
+      ...(folder.folders || []),
+    ]
+    if (
+      siblings.some(
+        sibling => sibling.name.normalize('NFC').toLowerCase() === foldedName
+      )
+    )
+      throw guardedStructureChanged()
+    Object.assign(query, {
+      version: guardedStructureVersion(project),
+      [`${path.mongo}._id`]: folder._id,
+      [`${path.mongo}.docs.name`]: { $ne: element.name },
+      [`${path.mongo}.fileRefs.name`]: { $ne: element.name },
+      [`${path.mongo}.folders.name`]: { $ne: element.name },
+    })
+    if (
+      (type !== 'doc' && type !== 'file') ||
+      typeof contentHash !== 'string' ||
+      !/^[a-f0-9]{40}$/.test(contentHash)
+    )
+      throw guardedStructureChanged()
+    await guard.authorizeStructureWrite(
+      structureWriteBudgetMs,
+      Object.freeze({
+        action: 'add',
+        path: guard.path,
+        entityType: type,
+        entityId: String(element._id),
+        parentFolderId: String(folder._id),
+        contentHash,
+      })
+    )
+  }
   const newProject = await Project.findOneAndUpdate(
-    { _id: project._id, [path.mongo]: { $exists: true } },
-    {
-      $push: { [mongoPath]: element },
-      $inc: { version: 1 },
-      $set: { lastUpdated: new Date(), lastUpdatedBy: userId },
-    },
-    { new: true }
+    query,
+    update,
+    guard ? guardedStructureOptions : { new: true }
   ).exec()
   if (newProject == null) {
+    if (guard) throw guardedStructureChanged()
     throw new OError('Project not found or path not found in filetree', {
       projectId: project._id,
       path,

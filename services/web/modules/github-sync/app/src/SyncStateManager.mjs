@@ -17,6 +17,10 @@ import {
   repositoryRoute,
 } from './GitHubAppInstallationClient.mjs'
 import { outgoingRefAuthority } from './GitHubOutgoingRefAuthority.mjs'
+import {
+  readStructuralPullJournal,
+  isStructuralPullTransition,
+} from './GitHubStructuralPullEvidence.mjs'
 const { normalizeQuery } = Mongo
 
 /** @typedef {string | import('mongoose').Types.ObjectId | import('mongodb-legacy').ObjectId} ProjectId */
@@ -166,6 +170,7 @@ async function markPersonalPreviewDiverged(projectId, base) {
 function pendingPullFilter(pull) {
   return {
     'pendingPull.mixed': { $exists: false },
+    'pendingPull.structural': { $exists: false },
     'pendingPull.attemptId': pull.attemptId,
     'pendingPull.editorId': pull.editorId,
     'pendingPull.remoteCommit': pull.remoteCommit,
@@ -177,7 +182,8 @@ function pendingPullFilter(pull) {
 
 /** @param {ProjectId} projectId @param {CleanPullBaseline} base @param {PendingPull} pull */
 async function claimDelegatedPull(projectId, base, pull) {
-  if (!pull.recovery || pull.verified) return false
+  if (!pull.recovery || pull.verified || Object.hasOwn(pull, 'structural'))
+    return false
   const result = await GitHubSyncProjectStates.updateOne(
     { ...cleanPullFilter(projectId, base), pendingPull: { $exists: false } },
     { $set: { pendingPull: pull } },
@@ -237,6 +243,276 @@ async function finishDelegatedPull(projectId, base, pull, lastSyncVersion) {
     { runValidators: true, maxTimeMS: 3_000 }
   )
   return result.acknowledged && result.modifiedCount === 1
+}
+
+/** @typedef {import('./GitHubStructuralPullEvidence.mjs').StructuralPullJournal} StructuralJournal */
+
+/**
+ * The actual caller must hold the existing project and owner leases and
+ * reauthorize the exact effect. These helpers only compare journal state;
+ * they never authorize provider or project mutations.
+ * @param {ProjectId} projectId
+ * @param {CleanPullBaseline} base
+ * @param {unknown} input
+ * @param {Date} startedAt
+ * @param {'live'|'owner-recovery'} [mode]
+ */
+function structuralPullRecord(
+  projectId,
+  base,
+  input,
+  startedAt,
+  mode = 'live'
+) {
+  const structural = readStructuralPullJournal(input)
+  if (!structural || !z.date().safeParse(startedAt).success) return null
+  const { intent } = structural
+  const { scope, plan } = intent
+  if (
+    projectId.toString() !== intent.projectId ||
+    base._id.toString() !== intent.linkId ||
+    base.repoId !== scope.repoId ||
+    base.repoFullName !== scope.repoFullName ||
+    base.defaultBranchName !== scope.defaultBranchName ||
+    (mode === 'live' && base.delegationRevision !== scope.revision) ||
+    (mode === 'owner-recovery' &&
+      !z.uuid().nullable().optional().safeParse(base.delegationRevision)
+        .success) ||
+    base.lastSyncVersion !== plan.checkpoint.baseVersion ||
+    base.lastSyncCommit !== plan.checkpoint.baseCommit
+  )
+    return null
+  return {
+    attemptId: intent.attemptId,
+    editorId: intent.editorId,
+    remoteCommit: plan.checkpoint.remoteCommit,
+    startedAt,
+    structural,
+  }
+}
+
+const structuralWriteOptions = /** @type {const} */ ({
+  writeConcern: { w: 'majority' },
+  maxTimeMS: 3000,
+  runValidators: true,
+})
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {NonNullable<ReturnType<typeof structuralPullRecord>>} pull */
+function structuralPullFilter(projectId, base, pull) {
+  return {
+    ...cleanPullFilter(projectId, base),
+    delegationRevision: base.delegationRevision ?? { $exists: false },
+    'pendingPull.mixed': { $exists: false },
+    'pendingPull.recovery': { $exists: false },
+    'pendingPull.verified': { $exists: false },
+    'pendingPull.attemptId': pull.attemptId,
+    'pendingPull.editorId': pull.editorId,
+    'pendingPull.remoteCommit': pull.remoteCommit,
+    'pendingPull.startedAt': pull.startedAt,
+    'pendingPull.structural': pull.structural,
+  }
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} structural @param {Date} startedAt */
+async function claimStructuralPull(projectId, base, structural, startedAt) {
+  const pull = structuralPullRecord(projectId, base, structural, startedAt)
+  if (!pull || pull.structural.dispatches.length || pull.structural.verified)
+    return false
+  const result = await GitHubSyncProjectStates.updateOne(
+    { ...cleanPullFilter(projectId, base), pendingPull: { $exists: false } },
+    { $set: { pendingPull: pull } },
+    structuralWriteOptions
+  )
+  return result.acknowledged && result.modifiedCount === 1
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {StructuralJournal} next @param {Date} startedAt
+ * @param {'live'|'owner-recovery'} mode */
+async function transitionStructuralPull(
+  projectId,
+  base,
+  current,
+  next,
+  startedAt,
+  mode
+) {
+  const pull = structuralPullRecord(projectId, base, current, startedAt, mode)
+  const after = structuralPullRecord(projectId, base, next, startedAt, mode)
+  if (
+    !pull ||
+    !after ||
+    (mode === 'owner-recovery' &&
+      after.structural.dispatches.length !==
+        pull.structural.dispatches.length) ||
+    !isStructuralPullTransition(pull.structural, after.structural)
+  )
+    return false
+  const result = await GitHubSyncProjectStates.updateOne(
+    structuralPullFilter(projectId, base, pull),
+    { $set: { 'pendingPull.structural': after.structural } },
+    structuralWriteOptions
+  )
+  return result.acknowledged && result.modifiedCount === 1
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {StructuralJournal} next @param {Date} startedAt */
+function advanceStructuralPull(projectId, base, current, next, startedAt) {
+  return transitionStructuralPull(
+    projectId,
+    base,
+    current,
+    next,
+    startedAt,
+    'live'
+  )
+}
+
+/** Owner recovery can confirm an already dispatched ticket or seal, never dispatch.
+ * Caller independently reauthorizes current owner and compares live proofs.
+ * @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {StructuralJournal} next @param {Date} startedAt */
+function advanceStructuralPullRecovery(
+  projectId,
+  base,
+  current,
+  next,
+  startedAt
+) {
+  return transitionStructuralPull(
+    projectId,
+    base,
+    current,
+    next,
+    startedAt,
+    'owner-recovery'
+  )
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt
+ * @param {'live'|'owner-recovery'} mode */
+async function readStructuralPullState(
+  projectId,
+  base,
+  current,
+  startedAt,
+  mode
+) {
+  const pull = structuralPullRecord(projectId, base, current, startedAt, mode)
+  if (!pull) return false
+  return !!(await GitHubSyncProjectStates.exists(
+    structuralPullFilter(projectId, base, pull)
+  )
+    .read('primary')
+    .readConcern('majority')
+    .maxTimeMS(3000))
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt */
+function matchesStructuralPullState(projectId, base, current, startedAt) {
+  return readStructuralPullState(projectId, base, current, startedAt, 'live')
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt */
+function matchesStructuralPullRecoveryState(
+  projectId,
+  base,
+  current,
+  startedAt
+) {
+  return readStructuralPullState(
+    projectId,
+    base,
+    current,
+    startedAt,
+    'owner-recovery'
+  )
+}
+
+/**
+ * Release only a never-dispatched structural intent. The owner recovery
+ * caller must first attest the exact unchanged live baseline under current
+ * authority. Once a dispatch exists, even an ambiguous reply is not abortable.
+ * @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt
+ */
+async function abortPreparedStructuralPull(
+  projectId,
+  base,
+  current,
+  startedAt
+) {
+  const pull = structuralPullRecord(
+    projectId,
+    base,
+    current,
+    startedAt,
+    'owner-recovery'
+  )
+  if (!pull || pull.structural.dispatches.length || pull.structural.verified)
+    return false
+  const result = await GitHubSyncProjectStates.updateOne(
+    structuralPullFilter(projectId, base, pull),
+    { $unset: { pendingPull: '' } },
+    structuralWriteOptions
+  )
+  return result.acknowledged && result.modifiedCount === 1
+}
+
+/**
+ * An external caller may use this only after independent live full-history
+ * and entity observation, and a fresh exact branch read under current
+ * authority. The CAS admits only the previously sealed exact journal.
+ * @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt
+ * @param {'live'|'owner-recovery'} mode
+ */
+async function finalizeStructuralPull(
+  projectId,
+  base,
+  current,
+  startedAt,
+  mode
+) {
+  const pull = structuralPullRecord(projectId, base, current, startedAt, mode)
+  if (!pull?.structural.verified) return false
+  const result = await GitHubSyncProjectStates.updateOne(
+    structuralPullFilter(projectId, base, pull),
+    {
+      $set: {
+        lastSyncCommit: pull.remoteCommit,
+        lastSyncVersion: pull.structural.verified.historyVersion,
+      },
+      $unset: { pendingPull: '' },
+    },
+    structuralWriteOptions
+  )
+  return result.acknowledged && result.modifiedCount === 1
+}
+
+/** @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt */
+function finishStructuralPull(projectId, base, current, startedAt) {
+  return finalizeStructuralPull(projectId, base, current, startedAt, 'live')
+}
+
+/** Current owner must independently reauthorize and verify the sealed outcome.
+ * @param {ProjectId} projectId @param {CleanPullBaseline} base
+ * @param {StructuralJournal} current @param {Date} startedAt */
+function finishStructuralPullRecovery(projectId, base, current, startedAt) {
+  return finalizeStructuralPull(
+    projectId,
+    base,
+    current,
+    startedAt,
+    'owner-recovery'
+  )
 }
 
 /** @param {ProjectId} projectId */
@@ -1141,6 +1417,14 @@ export default {
   matchesDelegatedPullState,
   verifyDelegatedPull,
   finishDelegatedPull,
+  claimStructuralPull,
+  advanceStructuralPull,
+  matchesStructuralPullState,
+  finishStructuralPull,
+  abortPreparedStructuralPull,
+  advanceStructuralPullRecovery,
+  matchesStructuralPullRecoveryState,
+  finishStructuralPullRecovery,
   removeProjectState,
   claimPersonalMerge,
   updatePersonalMergeCheckpoint,

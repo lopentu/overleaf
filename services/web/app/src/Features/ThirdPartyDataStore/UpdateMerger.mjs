@@ -8,6 +8,10 @@ import { blobHashFromString } from 'overleaf-editor-core/lib/blob_utils.js'
 import EditorController from '../Editor/EditorController.mjs'
 import FileTypeManager from '../Uploads/FileTypeManager.mjs'
 import ProjectEntityHandler from '../Project/ProjectEntityHandler.mjs'
+import {
+  guardedAddition,
+  guardedDeletion,
+} from '../Project/GuardedStructureWrite.mjs'
 import crypto from 'node:crypto'
 import Settings from '@overleaf/settings'
 import { pipeline } from 'node:stream/promises'
@@ -90,8 +94,12 @@ async function _determineFileType(path, fsPath, existingFileType) {
 /** @typedef {{docId: string, version: number, authorizeWrite?: AuthorizeDocumentWrite}} ExpectedDocument */
 /** @typedef {ExpectedDocument & {operationId: string, sourceCommit: string, blobHash: string}} ExpectedDocumentReplacement */
 /** @typedef {{fileId: string, rev: number | undefined}} ExpectedFile */
+/** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedAddition} GuardedAddition */
+/** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedFileDeletion} GuardedFileDeletion */
+/** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedDocumentDeletion} GuardedDocumentDeletion */
 /** @typedef {ExpectedDocument | ExpectedDocumentReplacement | ExpectedFile | null} ExpectedEntity */
-/** @typedef {(ExpectedDocument & {operationId?: string}) | ExpectedFile} ExpectedDeletion */
+/** @typedef {ExpectedEntity | GuardedAddition} ExpectedUpdate */
+/** @typedef {(ExpectedDocument & {operationId?: string}) | ExpectedFile | GuardedFileDeletion | GuardedDocumentDeletion} ExpectedDeletion */
 
 /**
  * @param {ExpectedDocument | ExpectedDocumentReplacement} target
@@ -121,7 +129,7 @@ function hasGuardedBinaryReplacement(target) {
  * @param {string} path
  * @param {string} fsPath
  * @param {string} source
- * @param {ExpectedEntity} [expectedEntity] null requires an unused path
+ * @param {ExpectedUpdate} [expectedEntity] null requires an unused path
  */
 async function _mergeUpdate(
   userId,
@@ -131,11 +139,12 @@ async function _mergeUpdate(
   source,
   expectedEntity
 ) {
+  const vacancy = guardedAddition(expectedEntity, path, source)
   const expectedDocument = expectedEntity && 'docId' in expectedEntity
   let existingFileType
   if (expectedEntity === undefined) {
     existingFileType = await _findExistingFileType(projectId, path)
-  } else if (expectedEntity === null) {
+  } else if (expectedEntity === null || vacancy) {
     existingFileType = null
   } else {
     existingFileType = expectedDocument ? 'doc' : 'file'
@@ -190,7 +199,7 @@ async function _mergeUpdate(
       entityId: file._id,
       rev: file.rev,
       folderId: folder._id,
-      ...(replacement ? { contentHash: file.hash } : {}),
+      ...(replacement || vacancy ? { contentHash: file.hash } : {}),
     }
   } else if (fileType === 'doc') {
     const { doc, folder, contentHash } = await _processDoc(
@@ -228,6 +237,7 @@ async function _mergeUpdate(
  * @param {ExpectedDeletion} [expectedEntity]
  */
 async function deleteUpdate(userId, projectId, path, source, expectedEntity) {
+  guardedDeletion(expectedEntity, path, source)
   try {
     return await EditorController.promises.deleteEntityWithPath(
       projectId,

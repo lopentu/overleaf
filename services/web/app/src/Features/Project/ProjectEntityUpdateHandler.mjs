@@ -4,6 +4,7 @@ import logger from '@overleaf/logger'
 import Settings from '@overleaf/settings'
 import Path from 'node:path'
 import fs from 'node:fs'
+import { blobHashFromString } from 'overleaf-editor-core/lib/blob_utils.js'
 import { Doc } from '../../models/Doc.mjs'
 import DocstoreManager from '../../Features/Docstore/DocstoreManager.mjs'
 import DocumentUpdaterHandler from '../../Features/DocumentUpdater/DocumentUpdaterHandler.mjs'
@@ -19,6 +20,12 @@ import ProjectOptionsHandler from './ProjectOptionsHandler.mjs'
 import ProjectUpdateHandler from './ProjectUpdateHandler.mjs'
 import ProjectEntityMongoUpdateHandler from './ProjectEntityMongoUpdateHandler.mjs'
 import SafePath from './SafePath.mjs'
+import {
+  guardedAddition,
+  guardedFileDeletion,
+  guardedDeletion,
+  guardedStructureChanged,
+} from './GuardedStructureWrite.mjs'
 import TpdsUpdateSender from '../ThirdPartyDataStore/TpdsUpdateSender.mjs'
 import FileWriter from '../../infrastructure/FileWriter.mjs'
 import EditorRealTimeController from '../Editor/EditorRealTimeController.mjs'
@@ -305,8 +312,10 @@ const addDocWithRanges = wrapWithLock({
     docLines,
     ranges,
     userId,
-    source
+    source,
+    expected
   ) {
+    const structureGuard = guardedAddition(expected, undefined, source)
     if (!SafePath.isCleanFilename(docName)) {
       throw new Errors.InvalidNameError('invalid element name')
     }
@@ -331,6 +340,7 @@ const addDocWithRanges = wrapWithLock({
       ranges,
       userId,
       source,
+      structureGuard,
     }
   },
   async withLock({
@@ -342,14 +352,40 @@ const addDocWithRanges = wrapWithLock({
     ranges,
     userId,
     source,
+    structureGuard,
   }) {
-    const { result, project } =
-      await ProjectEntityUpdateHandler._addDocAndSendToTpds(
-        projectId,
-        folderId,
-        doc,
-        userId
-      )
+    let authorizationDenied = false
+    /** @type {import('./GuardedStructureWrite.mjs').GuardedAddition | null} */
+    const publicationGuard = structureGuard && {
+      ...structureGuard,
+      authorizeStructureWrite: async (minimumMs, dispatch) => {
+        try {
+          await structureGuard.authorizeStructureWrite(minimumMs, dispatch)
+        } catch (error) {
+          authorizationDenied = true
+          throw error
+        }
+      },
+    }
+    let result, project
+    try {
+      ;({ result, project } =
+        await ProjectEntityUpdateHandler._addDocAndSendToTpds(
+          projectId,
+          folderId,
+          doc,
+          userId,
+          ...(publicationGuard
+            ? [publicationGuard, blobHashFromString(docLines.join('\n'))]
+            : [])
+        ))
+    } catch (error) {
+      // The rejected callback occurs before the actual Mongo write. Never
+      // retire a staged candidate after a successful callback and an uncertain
+      // publication, or if its exact unpublished identity cannot be proven.
+      if (authorizationDenied) await retireDeniedDocCandidate(projectId, doc)
+      throw error
+    }
     const docPath = result?.path?.fileSystem
     const projectHistoryId = project?.overleaf?.history?.id
     const newDocs = [
@@ -370,6 +406,38 @@ const addDocWithRanges = wrapWithLock({
     return { doc, folderId: folderId || project.rootFolder[0]._id }
   },
 })
+
+/** Conditionally mark a newly staged, proven unpublished doc for normal retention.
+ * @param {string} projectId
+ * @param {{_id: string | import('mongodb').ObjectId, name: string, rev: number}} doc
+ */
+async function retireDeniedDocCandidate(projectId, doc) {
+  if (!Number.isSafeInteger(doc.rev) || doc.rev < 0) return
+  try {
+    try {
+      await ProjectLocator.promises.findElement({
+        project_id: projectId,
+        element_id: doc._id,
+        type: 'doc',
+      })
+      return // The candidate is visible or its absence cannot be established.
+    } catch (error) {
+      if (!(error instanceof Errors.NotFoundError)) throw error
+    }
+    await DocstoreManager.promises.deleteDoc(
+      projectId,
+      doc._id,
+      doc.name,
+      new Date(),
+      { version: 0, rev: doc.rev }
+    )
+  } catch {
+    logger.warn(
+      { projectId, docId: doc._id },
+      'Unpublished guarded document staging cleanup unresolved'
+    )
+  }
+}
 
 const addFile = wrapWithLock({
   async beforeLock(
@@ -409,13 +477,15 @@ const addFile = wrapWithLock({
     fileRef,
     createdBlob,
     source,
+    structureGuard,
   }) {
     const { result, project } =
       await ProjectEntityUpdateHandler._addFileAndSendToTpds(
         projectId,
         folderId,
         fileRef,
-        userId
+        userId,
+        ...(structureGuard ? [structureGuard] : [])
       )
     const projectHistoryId = project.overleaf?.history?.id
     const newFiles = [
@@ -579,6 +649,13 @@ const upsertDoc = wrapWithLock(
     userId,
     expectedDocument
   ) {
+    const structureGuard = guardedAddition(expectedDocument, undefined, source)
+    if (
+      structureGuard &&
+      (String(folderId) !== structureGuard.folderId ||
+        Path.basename(structureGuard.path) !== docName)
+    )
+      throw guardedStructureChanged()
     if (!SafePath.isCleanFilename(docName)) {
       throw new Errors.InvalidNameError('invalid element name')
     }
@@ -612,8 +689,12 @@ const upsertDoc = wrapWithLock(
     const existingDoc = element.docs.find(({ name }) => name === docName)
     const existingFile = element.fileRefs.find(({ name }) => name === docName)
     if (
-      (expectedDocument === null && (existingDoc || existingFile)) ||
+      ((expectedDocument === null || structureGuard) &&
+        (existingDoc || existingFile)) ||
+      (structureGuard &&
+        element.folders?.some(folder => folder.name === docName)) ||
       (expectedDocument &&
+        !structureGuard &&
         existingDoc?._id.toString() !== expectedDocument.docId)
     ) {
       throw githubDocumentChanged()
@@ -717,7 +798,8 @@ const upsertDoc = wrapWithLock(
           docLines,
           {},
           userId,
-          source
+          source,
+          ...(structureGuard ? [structureGuard] : [])
         )
 
       return { doc, isNew: existingDoc == null }
@@ -802,6 +884,7 @@ const upsertFile = wrapWithLock({
     createdBlob,
     source,
     expectVacant,
+    structureGuard,
   }) {
     let element
     try {
@@ -822,7 +905,14 @@ const upsertFile = wrapWithLock({
     }
     const existingFile = element.fileRefs.find(({ name }) => name === fileName)
     const existingDoc = element.docs.find(({ name }) => name === fileName)
-    if (expectVacant && (existingFile || existingDoc)) throw githubFileChanged()
+    if (
+      expectVacant &&
+      (existingFile ||
+        existingDoc ||
+        (structureGuard &&
+          element.folders?.some(folder => folder.name === fileName)))
+    )
+      throw githubFileChanged()
 
     if (existingDoc) {
       let path
@@ -899,6 +989,7 @@ const upsertFile = wrapWithLock({
         fileRef,
         createdBlob,
         source,
+        ...(structureGuard ? { structureGuard } : {}),
       })
 
       return {
@@ -919,12 +1010,20 @@ const upsertDocWithPath = wrapWithLock(
     userId,
     expectedDocument
   ) {
+    const structureGuard = guardedAddition(
+      expectedDocument,
+      elementPath,
+      source
+    )
     if (!SafePath.isCleanPath(elementPath)) {
       throw new Errors.InvalidNameError('invalid element name')
     }
     const docName = Path.basename(elementPath)
     let newFolders, folder
-    if (expectedDocument) {
+    if (structureGuard) {
+      folder = await requireGuardedVacantParent(projectId, structureGuard)
+      newFolders = []
+    } else if (expectedDocument) {
       // Resolve guarded paths without recreating folders removed by another edit.
       let located
       try {
@@ -990,6 +1089,22 @@ async function findGitHubImportTarget(projectId, elementPath) {
   }
 }
 
+/** @param {string} projectId @param {import('./GuardedStructureWrite.mjs').GuardedAddition} guard */
+async function requireGuardedVacantParent(projectId, guard) {
+  if (await findGitHubImportTarget(projectId, guard.path))
+    throw guardedStructureChanged()
+  const parent = await findGitHubImportTarget(
+    projectId,
+    Path.dirname(guard.path)
+  )
+  if (
+    parent?.type !== 'folder' ||
+    String(parent.element._id) !== guard.folderId
+  )
+    throw guardedStructureChanged()
+  return parent.element
+}
+
 async function locateCommittedReplacement(receipt) {
   const located = await findGitHubImportTarget(receipt.projectId, receipt.path)
   if (
@@ -1044,6 +1159,7 @@ const upsertFileWithPath = wrapWithLock({
     source,
     expectedFile
   ) {
+    guardedAddition(expectedFile, elementPath, source)
     if (!SafePath.isCleanPath(elementPath)) {
       throw new Errors.InvalidNameError('invalid element name')
     }
@@ -1088,6 +1204,7 @@ const upsertFileWithPath = wrapWithLock({
     source,
     expectedFile,
   }) {
+    const structureGuard = guardedAddition(expectedFile, elementPath, source)
     if (expectedFile && 'docId' in expectedFile) {
       const { docId, version, operationId, sourceCommit, blobHash } =
         expectedFile
@@ -1121,18 +1238,23 @@ const upsertFileWithPath = wrapWithLock({
       }
     }
     let located
-    if (expectedFile !== undefined) {
+    if (expectedFile !== undefined && !structureGuard) {
       located = await findGitHubImportTarget(projectId, elementPath)
       assertGitHubFileMatches(located, expectedFile)
     }
-    const { newFolders, folder } = located
-      ? { newFolders: [], folder: located.folder }
-      : await getImportFolder(
-          projectId,
-          folderPath,
-          userId,
-          expectedFile === null
-        )
+    const { newFolders, folder } = structureGuard
+      ? {
+          newFolders: [],
+          folder: await requireGuardedVacantParent(projectId, structureGuard),
+        }
+      : located
+        ? { newFolders: [], folder: located.folder }
+        : await getImportFolder(
+            projectId,
+            folderPath,
+            userId,
+            expectedFile === null
+          )
     // this calls directly into the upsertFile main task (without the beforeLock part)
     const {
       fileRef: newFileRef,
@@ -1148,7 +1270,10 @@ const upsertFileWithPath = wrapWithLock({
       fileRef,
       createdBlob,
       source,
-      ...(expectedFile === null ? { expectVacant: true } : {}),
+      ...(expectedFile === null || structureGuard
+        ? { expectVacant: true }
+        : {}),
+      ...(structureGuard ? { structureGuard } : {}),
     })
 
     return {
@@ -1162,7 +1287,13 @@ const upsertFileWithPath = wrapWithLock({
 })
 
 const deleteEntity = wrapWithLock(
-  async function (projectId, entityId, entityType, userId, source, callback) {
+  async function (projectId, entityId, entityType, userId, source, expected) {
+    const structureGuard = guardedFileDeletion(expected, undefined, source)
+    if (
+      structureGuard &&
+      (entityType !== 'file' || String(entityId) !== structureGuard.fileId)
+    )
+      throw guardedStructureChanged()
     logger.debug({ entityId, entityType, projectId }, 'deleting project entity')
     if (entityType == null) {
       logger.warn({ err: 'No entityType set', projectId, entityId })
@@ -1178,7 +1309,8 @@ const deleteEntity = wrapWithLock(
         projectId,
         entityId,
         entityType,
-        userId
+        userId,
+        ...(structureGuard ? [structureGuard] : [])
       )
     const subtreeListing = await ProjectEntityUpdateHandler._cleanUpEntity(
       projectBeforeDeletion,
@@ -1208,13 +1340,20 @@ const deleteEntity = wrapWithLock(
 
 const deleteEntityWithPath = wrapWithLock(
   async (projectId, path, userId, source, expectedEntity) => {
+    const structureGuard = guardedDeletion(expectedEntity, path, source)
+    const guardedDocument =
+      structureGuard && 'docId' in structureGuard ? structureGuard : null
+    if (guardedDocument && !retirementEnabled()) throw guardedStructureChanged()
     if (retirementEnabled() && expectedEntity && 'docId' in expectedEntity) {
       const { docId, version, operationId } = expectedEntity
       if (!operationId) throw githubDocumentChanged()
       const result = await retireGitHubDocument(
         { projectId, docId, version, operationId },
         path,
-        userId
+        userId,
+        ...(guardedDocument
+          ? [undefined, guardedDocument.authorizeStructureWrite]
+          : [])
       )
       return result.docId
     }
@@ -1228,6 +1367,12 @@ const deleteEntityWithPath = wrapWithLock(
         : await findGitHubImportTarget(projectId, path)
     if (expectedEntity && 'fileId' in expectedEntity) {
       assertGitHubFileMatches(located, expectedEntity)
+      if (
+        structureGuard &&
+        'fileId' in structureGuard &&
+        located.element.hash !== structureGuard.contentHash
+      )
+        throw guardedStructureChanged()
     } else if (expectedEntity) {
       if (
         located?.type !== 'doc' ||
@@ -1251,7 +1396,8 @@ const deleteEntityWithPath = wrapWithLock(
       element._id,
       type,
       userId,
-      source
+      source,
+      ...(structureGuard ? [structureGuard] : [])
     )
   },
   LockManager,
@@ -1681,7 +1827,14 @@ const ProjectEntityUpdateHandler = {
     setMainBibliographyDoc,
   },
 
-  async _addDocAndSendToTpds(projectId, folderId, doc, userId) {
+  async _addDocAndSendToTpds(
+    projectId,
+    folderId,
+    doc,
+    userId,
+    structureGuard,
+    contentHash
+  ) {
     let result, project
     try {
       ;({ result, project } =
@@ -1689,7 +1842,8 @@ const ProjectEntityUpdateHandler = {
           projectId,
           folderId,
           doc,
-          userId
+          userId,
+          ...(structureGuard ? [structureGuard, contentHash] : [])
         ))
     } catch (err) {
       throw OError.tag(err, 'error adding file with project', {
@@ -1734,7 +1888,13 @@ const ProjectEntityUpdateHandler = {
     }
   },
 
-  async _addFileAndSendToTpds(projectId, folderId, fileRef, userId) {
+  async _addFileAndSendToTpds(
+    projectId,
+    folderId,
+    fileRef,
+    userId,
+    structureGuard
+  ) {
     let result, project
     try {
       ;({ result, project } =
@@ -1742,7 +1902,8 @@ const ProjectEntityUpdateHandler = {
           projectId,
           folderId,
           fileRef,
-          userId
+          userId,
+          ...(structureGuard ? [structureGuard] : [])
         ))
     } catch (err) {
       throw OError.tag(err, 'error adding file with project', {
