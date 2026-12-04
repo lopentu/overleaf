@@ -46,7 +46,7 @@ function unsupportedBrowserMiddleware(req, res, next) {
     return res.redirect(
       Url.format({
         pathname: '/unsupported-browser',
-        // Do not copy an account recovery query into another URL/log route.
+        // Keep recovery and OAuth credentials out of the redirect URL.
         query: {
           fromURL:
             accountRecoveryPrivacy.recoveryPath(req.originalUrl) ||

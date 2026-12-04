@@ -1,6 +1,8 @@
 // @ts-check
+import { randomUUID } from 'node:crypto'
 import logger from '@overleaf/logger'
 import OError from '@overleaf/o-error'
+import { z } from 'zod'
 import LockManager from '../../../../app/src/infrastructure/LockManager.mjs'
 import Mongo from '../../../../app/src/Features/Helpers/Mongo.mjs'
 import { GitHubSyncUserCredentials } from '../models/githubSyncUserCredentials.mjs'
@@ -14,6 +16,7 @@ import { storedGrant } from './GitHubOAuthGrant.mjs'
 
 const { normalizeQuery } = Mongo
 const TokenLock = LockManager.withTimeout(120)
+const tokenLockNamespace = 'githubSyncCredentials'
 const REFRESH_WINDOW_MS = 60_000
 
 /** @param {string | OAuthGrant} value */
@@ -43,11 +46,10 @@ async function readAccessToken(encrypted) {
   return accessToken
 }
 
-/** @param {UserId} userId */
-async function readCredential(userId) {
-  const record = await GitHubSyncUserCredentials.findOne(
-    normalizeQuery({ userId })
-  )
+/** @param {UserId} userId @param {boolean} primary */
+async function readCredential(userId, primary = false) {
+  const query = GitHubSyncUserCredentials.findOne(normalizeQuery({ userId }))
+  const record = await (primary ? query.read('primary') : query)
   if (!record) {
     throw new InvalidTokenError('no user token', { userId, status: 400 })
   }
@@ -58,6 +60,9 @@ async function readCredential(userId) {
 function credentialRevision(record) {
   return {
     github: record.github,
+    ...(record.connectionGeneration && {
+      connectionGeneration: record.connectionGeneration,
+    }),
     githubRefresh:
       record.githubRefresh === undefined
         ? { $exists: false }
@@ -107,7 +112,21 @@ async function grantToRefresh({ record, accessToken }) {
  */
 function withCredentialLock(userId, job) {
   return TokenLock.promises.runWithLock(
-    'githubSyncCredentials',
+    tokenLockNamespace,
+    userId.toString(),
+    job
+  )
+}
+
+/**
+ * @template T
+ * @param {UserId} userId
+ * @param {(lease: import('../../../../app/src/infrastructure/LockManager.mjs').OwnedLease) => Promise<T>} job
+ * @returns {Promise<T>}
+ */
+function withCredentialLease(userId, job) {
+  return TokenLock.promises.runWithLease(
+    tokenLockNamespace,
     userId.toString(),
     job
   )
@@ -158,10 +177,20 @@ async function saveUserToken(userId, grant) {
     const github = await encryptCredential(
       typeof grant === 'string' ? grant : grant.accessToken
     )
+    const connectionGeneration = randomUUID()
     const update =
       typeof grant === 'string'
-        ? { $set: { github }, $unset: { githubRefresh: '' } }
-        : { $set: { github, githubRefresh: await encryptCredential(grant) } }
+        ? {
+            $set: { github, connectionGeneration },
+            $unset: { githubRefresh: '' },
+          }
+        : {
+            $set: {
+              github,
+              connectionGeneration,
+              githubRefresh: await encryptCredential(grant),
+            },
+          }
     await GitHubSyncUserCredentials.findOneAndUpdate(
       normalizeQuery({ userId }),
       update,
@@ -177,6 +206,12 @@ async function removeUserToken(userId) {
     const record = await GitHubSyncUserCredentials.findOne(filter)
     if (!record) return
 
+    const { deletedCount } = await GitHubSyncUserCredentials.deleteOne({
+      ...filter,
+      ...credentialRevision(record),
+    })
+    if (deletedCount !== 1) return
+
     try {
       const token = await readAccessToken(record.github)
       // Revoke the stored token without renewing the grant on disconnect.
@@ -184,11 +219,65 @@ async function removeUserToken(userId) {
     } catch {
       logger.warn({ userId }, 'failed to get user token')
     }
-    await GitHubSyncUserCredentials.deleteOne({
-      ...filter,
-      ...credentialRevision(record),
-    })
   })
 }
 
-export default { saveUserToken, getUserToken, removeUserToken }
+/** @param {UserId} userId */
+async function getConnectionGeneration(userId) {
+  const record = await GitHubSyncUserCredentials.findOne(
+    normalizeQuery({ userId }),
+    { _id: 0, connectionGeneration: 1 }
+  )
+    .read('primary')
+    .lean()
+  return record?.connectionGeneration ?? null
+}
+
+/**
+ * Renewal may acquire the credential lock. Do it before the owned lease, then
+ * read the current credential while disconnect and refresh use that same key.
+ * @template T
+ * @param {UserId} userId
+ * @param {(token: string, generation: string, lease: import('../../../../app/src/infrastructure/LockManager.mjs').OwnedLease) => Promise<T>} operation
+ */
+async function withFreshCredentialLease(userId, operation) {
+  const generation = z.uuid().safeParse(await getConnectionGeneration(userId))
+  if (!generation.success)
+    throw new InvalidTokenError('GitHub credential generation is unavailable', {
+      status: 409,
+    })
+
+  await getUserToken(userId)
+  return withCredentialLease(userId, async lease => {
+    const current = await readCredential(userId, true)
+    if (current.record.connectionGeneration !== generation.data)
+      throw new InvalidTokenError('GitHub credentials changed', { status: 409 })
+    return operation(current.accessToken, generation.data, lease)
+  })
+}
+
+/**
+ * Read the current stored credential under the lock shared with disconnect
+ * and renewal, without sending an OAuth refresh request.
+ * @template T
+ * @param {UserId} userId
+ * @param {(token: string, generation: string | null, lease: import('../../../../app/src/infrastructure/LockManager.mjs').OwnedLease) => Promise<T>} operation
+ */
+function withStoredCredentialLease(userId, operation) {
+  return withCredentialLease(userId, async lease => {
+    await lease.assertHeldFor(1)
+    const { record, accessToken } = await readCredential(userId, true)
+    return operation(accessToken, record.connectionGeneration ?? null, lease)
+  })
+}
+
+export default {
+  saveUserToken,
+  getUserToken,
+  removeUserToken,
+  getConnectionGeneration,
+  withCredentialLock,
+  withCredentialLease,
+  withFreshCredentialLease,
+  withStoredCredentialLease,
+}

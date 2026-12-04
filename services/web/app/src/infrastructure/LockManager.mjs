@@ -3,6 +3,8 @@ import RedisWrapper from './RedisWrapper.mjs'
 import RedisWebLocker from '@overleaf/redis-wrapper/RedisWebLocker.js'
 const rclient = RedisWrapper.client('lock')
 
+/** @typedef {Readonly<{assertHeldFor: (minimumMs: number) => Promise<number>}>} OwnedLease */
+
 // this method creates a lock manager with the provided timeout options
 function createLockManager(options) {
   return new RedisWebLocker({

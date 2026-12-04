@@ -10,7 +10,7 @@ const GitHubSyncCard = () => {
   const { t } = useTranslation()
 
   const [showModal, setShowModal] = useState(false)
-  const { projectId, name } = useProjectContext()
+  const { projectId, name, project } = useProjectContext()
   const [modalStatus, setModalStatus] = useState<GitSyncModalStatus>('loading')
 
   return (
@@ -21,8 +21,7 @@ const GitHubSyncCard = () => {
         icon={<GithubLogo size={32} />}
         showPaywallBadge={false}
         onClick={() => setShowModal(true)}
-      >
-      </IntegrationCard>
+      ></IntegrationCard>
       <GitSyncModal
         show={showModal}
         modalStatus={modalStatus}
@@ -33,6 +32,7 @@ const GitHubSyncCard = () => {
         }}
         projectId={projectId}
         projectName={name}
+        members={project?.members}
       />
     </>
   )

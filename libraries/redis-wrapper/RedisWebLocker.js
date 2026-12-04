@@ -1,4 +1,5 @@
 const { callbackify, promisify } = require('node:util')
+const { performance } = require('node:perf_hooks')
 const metrics = require('@overleaf/metrics')
 const logger = require('@overleaf/logger')
 const os = require('node:os')
@@ -14,6 +15,11 @@ const LOCK_QUEUES = new Map() // queue lock requests for each name/id so they ge
 
 const UNLOCK_SCRIPT =
   'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("del", KEYS[1]) else return 0 end'
+
+const OWNED_TTL_SCRIPT =
+  'if redis.call("get", KEYS[1]) == ARGV[1] then return redis.call("pttl", KEYS[1]) else return -2 end'
+
+/** @typedef {Readonly<{assertHeldFor: (minimumMs: number) => Promise<number>}>} OwnedLease */
 
 module.exports = class RedisWebLocker {
   constructor({ rclient, getKey, options }) {
@@ -34,10 +40,28 @@ module.exports = class RedisWebLocker {
     this.unlockScript = UNLOCK_SCRIPT
 
     const promisifiedRunWithLock = promisify(this.runWithLock).bind(this)
+    const promisifiedRunWithLease = promisify((namespace, id, runner, done) =>
+      this.#run(namespace, id, runner, done, true)
+    )
     this.promises = {
       runWithLock(namespace, id, runner) {
         const cbRunner = callbackify(runner)
         return promisifiedRunWithLock(namespace, id, cbRunner)
+      },
+      /**
+       * The lease proves ownership of one Redis key without renewing it. Its
+       * deadline is in this process's performance.now() clock and may only be
+       * used inside the runner. Recheck the remaining budget immediately before
+       * dispatch, including after a second lease proof.
+       * @template T
+       * @param {string} namespace
+       * @param {string} id
+       * @param {(lease: OwnedLease) => Promise<T>} runner
+       * @returns {Promise<T>}
+       */
+      runWithLease(namespace, id, runner) {
+        const cbRunner = callbackify(async lease => runner(lease))
+        return promisifiedRunWithLease(namespace, id, cbRunner)
       },
     }
   }
@@ -51,8 +75,10 @@ module.exports = class RedisWebLocker {
   }
 
   runWithLock(namespace, id, runner, callback) {
-    // runner must be a function accepting a callback, e.g. runner = (cb) ->
+    this.#run(namespace, id, runner, callback, false)
+  }
 
+  #run(namespace, id, runner, callback, withLease) {
     // This error is defined here so we get a useful stacktrace
     const slowExecutionError = new Error('slow execution during lock')
 
@@ -78,7 +104,9 @@ module.exports = class RedisWebLocker {
         this.REDIS_LOCK_EXPIRY * 1000
       )
 
-      runner((error1, ...values) =>
+      let active = true
+      const finish = (error1, ...values) => {
+        active = false
         this._releaseLock(key, lockValue, error2 => {
           clearTimeout(exceededLockTimeout)
 
@@ -99,8 +127,65 @@ module.exports = class RedisWebLocker {
           }
           callback(null, ...values)
         })
-      )
+      }
+
+      if (withLease) {
+        runner(
+          Object.freeze({
+            assertHeldFor: minimumMs =>
+              this.#assertHeldFor(key, lockValue, minimumMs, () => active),
+          }),
+          finish
+        )
+      } else {
+        runner(finish)
+      }
     })
+  }
+
+  /**
+   * @param {string} key
+   * @param {string} lockValue
+   * @param {number} minimumMs
+   * @param {() => boolean} isActive
+   * @returns {Promise<number>}
+   */
+  async #assertHeldFor(key, lockValue, minimumMs, isActive) {
+    if (!Number.isSafeInteger(minimumMs) || minimumMs <= 0)
+      throw new TypeError(
+        'Minimum Redis lease duration must be positive integer milliseconds'
+      )
+    if (!isActive()) throw new Error('Redis lease is no longer active')
+
+    const requestedAt = performance.now()
+    /** @type {unknown} */
+    let ttl
+    try {
+      ttl = await new Promise((resolve, reject) => {
+        this.rclient.eval(
+          OWNED_TTL_SCRIPT,
+          1,
+          key,
+          lockValue,
+          (error, remaining) => {
+            if (error != null) reject(error)
+            else resolve(remaining)
+          }
+        )
+      })
+    } catch {
+      throw new Error('Could not verify Redis lease ownership')
+    }
+
+    if (!isActive()) throw new Error('Redis lease is no longer active')
+    if (typeof ttl !== 'number' || !Number.isSafeInteger(ttl) || ttl <= 0)
+      throw new Error('Redis lease does not cover the required duration')
+
+    // Charge the full round trip and one millisecond of Redis clock rounding.
+    const deadline = requestedAt + ttl - 1
+    if (deadline - performance.now() < minimumMs)
+      throw new Error('Redis lease does not cover the required duration')
+    return deadline
   }
 
   _tryLock(key, namespace, callback) {

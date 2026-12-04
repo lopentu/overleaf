@@ -16,6 +16,7 @@ const MODULE_PATH = path.join(
 )
 
 const sleep = setTimeout
+const generationPath = userId => `namedEditorGenerations.${userId}`
 
 describe('CollaboratorsHandler', function () {
   beforeEach(async function (ctx) {
@@ -59,6 +60,26 @@ describe('CollaboratorsHandler', function () {
       },
     }
     ctx.EditorRealTimeController = { emitToRoom: sinon.stub() }
+    ctx.AsyncLocalStorage = { removeItem: sinon.stub() }
+    vi.doMock(
+      '../../../../app/src/infrastructure/AsyncLocalStorage.mjs',
+      () => ({
+        default: ctx.AsyncLocalStorage,
+      })
+    )
+    ctx.Settings = { githubSync: { projectDelegationEnabled: false } }
+    ctx.runWithLock = sinon.stub().callsFake((_namespace, _key, run) => run())
+
+    vi.doMock('@overleaf/settings', async () => {
+      const { default: settings } = await vi.importActual('@overleaf/settings')
+      return { default: { ...settings, ...ctx.Settings } }
+    })
+
+    vi.doMock('../../../../app/src/infrastructure/LockManager.mjs', () => ({
+      default: {
+        withTimeout: () => ({ promises: { runWithLock: ctx.runWithLock } }),
+      },
+    }))
 
     vi.doMock('../../../../app/src/Features/User/UserGetter', () => ({
       default: ctx.UserGetter,
@@ -119,7 +140,11 @@ describe('CollaboratorsHandler', function () {
   })
 
   afterEach(function (ctx) {
-    ctx.ProjectMock.verify()
+    try {
+      ctx.ProjectMock.verify()
+    } finally {
+      ctx.ProjectMock.restore()
+    }
   })
 
   describe('removeUserFromProject', function () {
@@ -143,6 +168,7 @@ describe('CollaboratorsHandler', function () {
                 archived: ctx.userId,
                 trashed: ctx.userId,
               },
+              $unset: { [generationPath(ctx.userId)]: '' },
             }
           )
           .chain('exec')
@@ -260,9 +286,14 @@ describe('CollaboratorsHandler', function () {
           .withArgs(
             {
               _id: ctx.project._id,
+              owner_ref: { $ne: ctx.userId },
+              collaberator_refs: { $ne: ctx.userId },
+              readOnly_refs: { $ne: ctx.userId },
+              reviewer_refs: { $ne: ctx.userId },
             },
             {
               $addToSet: { collaberator_refs: ctx.userId },
+              $set: { [generationPath(ctx.userId)]: sinon.match.string },
             }
           )
           .chain('exec')
@@ -390,9 +421,14 @@ describe('CollaboratorsHandler', function () {
           .withArgs(
             {
               _id: ctx.project._id,
+              owner_ref: { $ne: ctx.userId },
+              collaberator_refs: { $ne: ctx.userId },
+              readOnly_refs: { $ne: ctx.userId },
+              reviewer_refs: { $ne: ctx.userId },
             },
             {
               $addToSet: { collaberator_refs: ctx.userId },
+              $set: { [generationPath(ctx.userId)]: sinon.match.string },
             }
           )
           .chain('exec')
@@ -459,6 +495,7 @@ describe('CollaboratorsHandler', function () {
                 archived: ctx.userId,
                 trashed: ctx.userId,
               },
+              $unset: { [generationPath(ctx.userId)]: '' },
             }
           )
           .resolves()
@@ -466,6 +503,181 @@ describe('CollaboratorsHandler', function () {
       await ctx.CollaboratorsHandler.promises.removeUserFromAllProjects(
         ctx.userId
       )
+    })
+  })
+
+  describe('with GitHub project delegation enabled', function () {
+    beforeEach(function (ctx) {
+      ctx.Settings.githubSync.projectDelegationEnabled = true
+    })
+
+    it('waits for the sync lock before directly removing a project member', async function (ctx) {
+      const acquired = Promise.withResolvers()
+      ctx.runWithLock.callsFake((_namespace, _key, run) =>
+        acquired.promise.then(run)
+      )
+      const remove = ctx.ProjectMock.expects('updateOne')
+        .withArgs({ _id: ctx.project._id }, sinon.match.has('$pull'))
+        .resolves()
+
+      const removal = ctx.CollaboratorsHandler.promises.removeUserFromProject(
+        ctx.project._id,
+        ctx.userId
+      )
+      try {
+        expect(remove.callCount).to.equal(0)
+        expect(ctx.runWithLock).to.have.been.calledOnceWith(
+          'gitSync',
+          ctx.project._id.toString()
+        )
+      } finally {
+        acquired.resolve()
+        await removal
+      }
+    })
+
+    for (const role of ['readOnly', 'review']) {
+      it(`orders an editor demotion to ${role} before auditing it`, async function (ctx) {
+        const acquired = Promise.withResolvers()
+        ctx.runWithLock.callsFake((_namespace, _key, run) =>
+          acquired.promise.then(run)
+        )
+        const update = ctx.ProjectMock.expects('updateOne').withArgs(
+          sinon.match.has('_id', ctx.project._id),
+          sinon.match.has('$pull')
+        )
+        update.chain('exec').resolves({ matchedCount: 1 })
+
+        const demotion =
+          ctx.CollaboratorsHandler.promises.setCollaboratorPrivilegeLevel(
+            ctx.project._id,
+            ctx.userId,
+            role
+          )
+        try {
+          expect(update.callCount).to.equal(0)
+          expect(ctx.runWithLock).to.have.been.calledOnceWith(
+            'gitSync',
+            ctx.project._id.toString()
+          )
+          expect(ctx.ProjectAuditLogHandler.addEntryInBackground).not.to.have
+            .been.called
+        } finally {
+          acquired.resolve()
+          await demotion
+        }
+        expect(ctx.ProjectAuditLogHandler.addEntryInBackground).to.have.been
+          .calledOnce
+      })
+    }
+
+    for (const mutation of ['remove', 'change role']) {
+      it(`reauthorizes the actor after acquiring the lock to ${mutation}`, async function (ctx) {
+        const acquired = Promise.withResolvers()
+        ctx.runWithLock.callsFake((_namespace, _key, run) =>
+          acquired.promise.then(run)
+        )
+        ctx.ProjectMock.expects('updateOne').never()
+        const denied = new Errors.ForbiddenError('stale project authority')
+        const key = `projectAccess:${ctx.project._id}`
+        const store = {}
+        ctx.AsyncLocalStorage.removeItem.callsFake(name => {
+          delete store[name]
+        })
+        const authorize = sinon.stub().callsFake(async () => {
+          expect(store[key]).to.equal(undefined)
+          throw denied
+        })
+
+        const change =
+          mutation === 'remove'
+            ? ctx.CollaboratorsHandler.promises.removeUserFromProject(
+                ctx.project._id,
+                ctx.userId,
+                authorize
+              )
+            : ctx.CollaboratorsHandler.promises.setCollaboratorPrivilegeLevel(
+                ctx.project._id,
+                ctx.userId,
+                'readOnly',
+                { authorize }
+              )
+        const outcome = change.catch(error => error)
+        expect(authorize).not.to.have.been.called
+        // Even a request-local access snapshot obtained during the wait
+        // must not satisfy the authorization immediately before the write.
+        store[key] = {}
+        acquired.resolve()
+        expect(await outcome).to.equal(denied)
+        expect(authorize).to.have.been.calledOnce
+
+        expect(ctx.ProjectAuditLogHandler.addEntryInBackground).not.to.have.been
+          .called
+        expect(ctx.EditorRealTimeController.emitToRoom).not.to.have.been.called
+      })
+    }
+
+    it('changes the owner and editor membership under the same project lock in a bulk transfer', async function (ctx) {
+      const from = ctx.userId
+      const to = ctx.addingUserId
+      const projectId = ctx.project._id
+      const calls = []
+      ctx.ProjectMock.expects('find').chain('exec').resolves([ctx.project])
+      ctx.runWithLock.callsFake(async (_namespace, _key, run) => {
+        calls.push('lock')
+        await run()
+        calls.push('unlock')
+      })
+      for (const [name, filter, operator] of [
+        ['owner', { _id: projectId, owner_ref: from }, '$set'],
+        [
+          'add editor',
+          {
+            _id: projectId,
+            collaberator_refs: { $eq: from, $ne: to },
+            owner_ref: { $ne: to },
+          },
+          '$addToSet',
+        ],
+        ['remove editor', { _id: projectId, collaberator_refs: from }, '$pull'],
+      ]) {
+        ctx.ProjectMock.expects('updateOne')
+          .withArgs(filter, sinon.match.has(operator))
+          .chain('exec')
+          .callsFake(async () => {
+            calls.push(name)
+          })
+      }
+      for (const field of [
+        'readOnly_refs',
+        'pendingEditor_refs',
+        'pendingReviewer_refs',
+      ]) {
+        for (const operation of ['$addToSet', '$pull']) {
+          ctx.ProjectMock.expects('updateMany')
+            .withArgs({ [field]: from }, sinon.match.has(operation))
+            .chain('exec')
+            .resolves()
+        }
+      }
+      ctx.ProjectMock.expects('updateMany')
+        .withArgs({ 'editAccessRequests.userId': from })
+        .chain('exec')
+        .resolves()
+
+      await ctx.CollaboratorsHandler.promises.transferProjects(from, to)
+
+      expect(ctx.runWithLock).to.have.been.calledOnceWith(
+        'gitSync',
+        projectId.toString()
+      )
+      expect(calls).to.deep.equal([
+        'lock',
+        'owner',
+        'add editor',
+        'remove editor',
+        'unlock',
+      ])
     })
   })
 
@@ -494,15 +706,24 @@ describe('CollaboratorsHandler', function () {
       ctx.ProjectMock.expects('updateMany')
         .withArgs(
           { owner_ref: ctx.fromUserId },
-          { $set: { owner_ref: ctx.toUserId } }
+          sinon.match({
+            $set: {
+              owner_ref: ctx.toUserId,
+              ownershipRevision: sinon.match.string,
+            },
+          })
         )
         .chain('exec')
         .resolves()
       ctx.ProjectMock.expects('updateMany')
         .withArgs(
-          { collaberator_refs: ctx.fromUserId },
+          {
+            collaberator_refs: { $eq: ctx.fromUserId, $ne: ctx.toUserId },
+            owner_ref: { $ne: ctx.toUserId },
+          },
           {
             $addToSet: { collaberator_refs: ctx.toUserId },
+            $set: { [generationPath(ctx.toUserId)]: sinon.match.string },
           }
         )
         .chain('exec')
@@ -512,6 +733,7 @@ describe('CollaboratorsHandler', function () {
           { collaberator_refs: ctx.fromUserId },
           {
             $pull: { collaberator_refs: ctx.fromUserId },
+            $unset: { [generationPath(ctx.fromUserId)]: '' },
           }
         )
         .chain('exec')
@@ -636,6 +858,7 @@ describe('CollaboratorsHandler', function () {
               tokenAccessReadAndWrite_refs: ctx.userId,
             },
             $addToSet: { readOnly_refs: ctx.userId },
+            $unset: { [generationPath(ctx.userId)]: '' },
           }
         )
         .chain('exec')
@@ -652,6 +875,8 @@ describe('CollaboratorsHandler', function () {
         .withArgs(
           {
             _id: ctx.project._id,
+            collaberator_refs: { $ne: ctx.userId },
+            owner_ref: { $ne: ctx.userId },
             $or: [
               { collaberator_refs: ctx.userId },
               { readOnly_refs: ctx.userId },
@@ -662,6 +887,7 @@ describe('CollaboratorsHandler', function () {
           },
           {
             $addToSet: { collaberator_refs: ctx.userId },
+            $set: { [generationPath(ctx.userId)]: sinon.match.string },
             $pull: {
               readOnly_refs: ctx.userId,
               reviewer_refs: ctx.userId,
@@ -680,6 +906,29 @@ describe('CollaboratorsHandler', function () {
         ctx.userId,
         'readAndWrite'
       )
+    })
+
+    it('preserves an already named editor’s generation during a repeated role update', async function (ctx) {
+      ctx.ProjectMock.expects('updateOne')
+        .withArgs(
+          sinon.match.has('collaberator_refs', { $ne: ctx.userId }),
+          sinon.match.has('$set')
+        )
+        .chain('exec')
+        .resolves({ matchedCount: 0 })
+      ctx.ProjectMock.expects('updateOne')
+        .withArgs(
+          sinon.match.has('collaberator_refs', ctx.userId),
+          sinon.match(update => update.$addToSet && !update.$set)
+        )
+        .chain('exec')
+        .resolves({ matchedCount: 1 })
+      await ctx.CollaboratorsHandler.promises.setCollaboratorPrivilegeLevel(
+        ctx.project._id,
+        ctx.userId,
+        'readAndWrite'
+      )
+      expect(ctx.runWithLock).not.to.have.been.called
     })
 
     describe('sets a collaborator to reviewer when track changes is enabled for everyone', function () {
@@ -706,6 +955,7 @@ describe('CollaboratorsHandler', function () {
             },
             {
               $addToSet: { reviewer_refs: ctx.userId },
+              $unset: { [generationPath(ctx.userId)]: '' },
               $set: { track_changes: { [ctx.userId]: true } },
               $pull: {
                 readOnly_refs: ctx.userId,
@@ -754,6 +1004,7 @@ describe('CollaboratorsHandler', function () {
             },
             {
               $addToSet: { reviewer_refs: ctx.userId },
+              $unset: { [generationPath(ctx.userId)]: '' },
               $set: { [`track_changes.${ctx.userId}`]: true },
               $pull: {
                 readOnly_refs: ctx.userId,
@@ -794,6 +1045,7 @@ describe('CollaboratorsHandler', function () {
               readOnly_refs: ctx.userId,
               pendingEditor_refs: ctx.userId,
             },
+            $unset: { [generationPath(ctx.userId)]: '' },
             $pull: {
               collaberator_refs: ctx.userId,
               reviewer_refs: ctx.userId,
@@ -832,6 +1084,7 @@ describe('CollaboratorsHandler', function () {
               readOnly_refs: ctx.userId,
               pendingReviewer_refs: ctx.userId,
             },
+            $unset: { [generationPath(ctx.userId)]: '' },
             $pull: {
               collaberator_refs: ctx.userId,
               reviewer_refs: ctx.userId,
@@ -853,9 +1106,12 @@ describe('CollaboratorsHandler', function () {
     })
 
     it('throws a NotFoundError if the project or collaborator does not exist', async function (ctx) {
-      ctx.ProjectMock.expects('updateOne')
-        .chain('exec')
-        .resolves({ matchedCount: 0 })
+      for (const binding of [{ $ne: ctx.userId }, ctx.userId]) {
+        ctx.ProjectMock.expects('updateOne')
+          .withArgs(sinon.match.has('collaberator_refs', binding))
+          .chain('exec')
+          .resolves({ matchedCount: 0 })
+      }
       await expect(
         ctx.CollaboratorsHandler.promises.setCollaboratorPrivilegeLevel(
           ctx.project._id,

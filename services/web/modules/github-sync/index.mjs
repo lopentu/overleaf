@@ -6,22 +6,39 @@ let GitHubSyncModule = {}
 if (process.env.GITHUB_SYNC_ENABLED?.toLowerCase() === 'true') {
   logger.debug({}, 'Enabling GitHub Sync module')
 
-  const [{ default: GitHubSyncRouter },
-         { default: SyncStateManager },
-         { default: TokenManager }
-        ] =
-    await Promise.all([
-      import('./app/src/GitHubSyncRouter.mjs'),
-      import('./app/src/SyncStateManager.mjs'),
-      import('./app/src/TokenManager.mjs'),
-    ])
+  const [
+    { default: GitHubSyncRouter },
+    { default: SyncStateManager },
+    { default: TokenManager },
+    { default: GitHubDelegatedSync },
+    { loadGitHubAppInstallationClient },
+  ] = await Promise.all([
+    import('./app/src/GitHubSyncRouter.mjs'),
+    import('./app/src/SyncStateManager.mjs'),
+    import('./app/src/TokenManager.mjs'),
+    import('./app/src/GitHubDelegatedSync.mjs'),
+    import('./app/src/GitHubAppConfiguration.mjs'),
+  ])
 
+  const installationClient = await loadGitHubAppInstallationClient(process.env)
+  GitHubDelegatedSync.configureInstallationClient(installationClient)
   const siteUrl = Settings.siteUrl.replace(/\/+$/, '') || 'http://localhost'
+  const delegatedWritesEnabled =
+    installationClient !== undefined &&
+    process.env.GITHUB_SYNC_DELEGATED_WRITES_ENABLED === 'true'
   Settings.githubSync = {
     clientID: process.env.GITHUB_SYNC_CLIENT_ID,
     clientSecret: process.env.GITHUB_SYNC_CLIENT_SECRET,
     callbackURL: `${siteUrl}/user/github-sync/oauth2/callback`,
-  },
+    projectDelegationEnabled: installationClient !== undefined,
+    projectDelegationWritesEnabled: delegatedWritesEnabled,
+    projectDelegationMixedWritesEnabled:
+      delegatedWritesEnabled &&
+      process.env.GITHUB_SYNC_DELEGATED_MIXED_WRITES_ENABLED === 'true',
+    personalAppendEnabled:
+      delegatedWritesEnabled &&
+      process.env.GITHUB_SYNC_PERSONAL_APPEND_ENABLED === 'true',
+  }
 
   // Delete project sync state from mongo (hook 'projectExpired')
   Modules.hooks.attach('projectExpired', async projectId => {
@@ -29,7 +46,10 @@ if (process.env.GITHUB_SYNC_ENABLED?.toLowerCase() === 'true') {
       await SyncStateManager.removeProjectState(projectId)
       logger.debug({ projectId }, 'on project expire: removed Git sync state')
     } catch (err) {
-      logger.warn({ projectId, err }, 'on project expire: failed to remove Git sync state')
+      logger.warn(
+        { projectId, err },
+        'on project expire: failed to remove Git sync state'
+      )
     }
   })
 

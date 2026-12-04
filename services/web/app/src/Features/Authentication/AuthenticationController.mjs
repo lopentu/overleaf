@@ -5,6 +5,7 @@ import LoginRateLimiter from '../Security/LoginRateLimiter.mjs'
 import UserUpdater from '../User/UserUpdater.mjs'
 import Metrics from '@overleaf/metrics'
 import logger from '@overleaf/logger'
+import accountRecoveryPrivacy from '@overleaf/logger/account-recovery-privacy.js'
 import querystring from 'node:querystring'
 import Settings from '@overleaf/settings'
 import basicAuth from 'basic-auth'
@@ -385,13 +386,14 @@ const AuthenticationController = {
     )
   },
 
-  requireLogin() {
+  requireLogin({ discardReturnUrl = false } = {}) {
     const doRequest = function (req, res, next) {
       if (next == null) {
         next = function () {}
       }
       if (!SessionManager.isUserLoggedIn(req.session)) {
         if (acceptsJson(req)) return send401WithChallenge(res)
+        if (discardReturnUrl) return res.redirect('/login')
         return AuthenticationController._redirectToLoginOrRegisterPage(req, res)
       } else {
         req.user = SessionManager.getSessionUser(req.session)
@@ -469,6 +471,14 @@ const AuthenticationController = {
     } else if (SessionManager.isUserLoggedIn(req.session)) {
       next()
     } else {
+      if (
+        accountRecoveryPrivacy.providerOAuthCallbackPath(
+          req.originalUrl || req.url
+        )
+      ) {
+        if (acceptsJson(req)) return send401WithChallenge(res)
+        return res.redirect('/login')
+      }
       logger.debug(
         { url: req.url },
         'user trying to access endpoint not in global whitelist'

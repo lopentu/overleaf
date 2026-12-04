@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import _ from 'lodash'
 import {
   db,
@@ -245,7 +246,6 @@ async function deleteProject(projectId, options = {}) {
         })
     }
 
-
     const deleterData = {
       deletedAt: new Date(),
       deleterId:
@@ -288,7 +288,10 @@ async function deleteProject(projectId, options = {}) {
       { projectId, userId: project.owner_ref },
       'successfully deleted project'
     )
-    return { deletedAt: deleterData.deletedAt, deleterId: deleterData.deleterId }
+    return {
+      deletedAt: deleterData.deletedAt,
+      deleterId: deleterData.deleterId,
+    }
   } catch (err) {
     logger.warn({ err }, 'problem deleting project')
     throw err
@@ -310,6 +313,8 @@ async function undeleteProject(projectId, options = {}) {
   }
 
   const restored = new Project(deletedProject.project)
+  // A deleted project can be restored under the same ID and owner.
+  restored.ownershipRevision = randomUUID()
 
   if (options.userId) {
     restored.owner_ref = options.userId

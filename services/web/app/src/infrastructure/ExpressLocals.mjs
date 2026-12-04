@@ -1,4 +1,5 @@
 import logger from '@overleaf/logger'
+import accountRecoveryPrivacy from '@overleaf/logger/account-recovery-privacy.js'
 import Settings from '@overleaf/settings'
 import _ from 'lodash'
 import { URL } from 'node:url'
@@ -31,14 +32,12 @@ let webpackManifest
 async function loadManifest() {
   switch (process.env.NODE_ENV) {
     case 'production':
-      /* eslint-disable import/no-unresolved */
       // Only load webpack manifest file in production.
       webpackManifest = (
         await import('../../../public/manifest.json', {
           with: { type: 'json' },
         })
       ).default
-      /* eslint-enable import/no-unresolved */
       break
     case 'development': {
       // In dev, fetch the manifest from the webpack container.
@@ -116,10 +115,9 @@ export default async function (webRouter, privateApiRouter, publicApiRouter) {
   publicApiRouter.use(addSetContentDisposition)
 
   webRouter.use(function (req, res, next) {
-    req.externalAuthenticationSystemUsed =
-      () => !!req?.user?.externalAuth
-    res.locals.externalAuthenticationSystemUsed =
-      () => !!req?.user?.externalAuth
+    req.externalAuthenticationSystemUsed = () => !!req?.user?.externalAuth
+    res.locals.externalAuthenticationSystemUsed = () =>
+      !!req?.user?.externalAuth
     req.hasFeature = res.locals.hasFeature = Features.hasFeature
     next()
   })
@@ -217,10 +215,12 @@ export default async function (webRouter, privateApiRouter, publicApiRouter) {
 
     // Don't include the query string parameters, otherwise Google
     try {
-      const parsedOriginalUrl = new URL(req.originalUrl, Settings.siteUrl)
-      res.locals.currentUrl = parsedOriginalUrl.pathname
+      const { pathname, search } = new URL(req.originalUrl, Settings.siteUrl)
+      res.locals.currentUrl = pathname
       res.locals.currentUrlWithQueryParams =
-        parsedOriginalUrl.pathname + parsedOriginalUrl.search
+        accountRecoveryPrivacy.providerOAuthCallbackPath(pathname)
+          ? pathname
+          : pathname + search
     } catch (err) {
       return next(new Errors.InvalidError())
     }
@@ -423,8 +423,10 @@ export default async function (webRouter, privateApiRouter, publicApiRouter) {
       cioWriteKey: Settings.analytics?.cio?.writeKey,
       cioSiteId: Settings.analytics?.cio?.siteId,
       linkedInInsightsPartnerId: Settings.analytics?.linkedIn?.partnerId,
-      githubSyncEnabled: !!Settings.githubSync?.clientID && !!Settings.githubSync?.clientSecret,
-      zoteroEnabled: !!Settings.zotero?.clientKey && !!Settings.zotero?.clientSecret,
+      githubSyncEnabled:
+        !!Settings.githubSync?.clientID && !!Settings.githubSync?.clientSecret,
+      zoteroEnabled:
+        !!Settings.zotero?.clientKey && !!Settings.zotero?.clientSecret,
       enablePandocConversions: Settings.enablePandocConversions,
       mixpanelLabsToken:
         Settings.labs?.enable && Settings.analytics?.mixpanel?.labsToken,

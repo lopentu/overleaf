@@ -21,6 +21,7 @@ async function setup() {
     apiKey: secret,
     zoteroUserId: '123',
   })
+  const storeCredentials = vi.fn().mockResolvedValue(undefined)
   const update = { exec: vi.fn().mockResolvedValue(undefined) }
   const updateOne = vi.fn().mockReturnValue(update)
   vi.doMock('@overleaf/settings', () => ({
@@ -39,7 +40,7 @@ async function setup() {
     fetchNothing,
   }))
   vi.doMock('../../app/src/TokenManager.mjs', () => ({
-    default: { getCredentials },
+    default: { getCredentials, storeCredentials },
   }))
   vi.doMock('../../../../app/src/models/User.mjs', () => ({
     User: { updateOne },
@@ -50,6 +51,8 @@ async function setup() {
     fetchJson,
     fetchNothing,
     updateOne,
+    storeCredentials,
+    controller: (await import('../../app/src/ZoteroController.mjs')).default,
     oauth: (await import('../../app/src/ZoteroOAuth.mjs')).default,
     api: (await import('../../app/src/ZoteroApiClient.mjs')).default,
   }
@@ -119,6 +122,38 @@ async function requestFailure(status) {
 }
 
 describe('Zotero closed credential-safe failures', () => {
+  it('keeps callback storage failures out of Zotero logs and responses', async () => {
+    vi.spyOn(logger, 'error')
+    app.storeCredentials.mockRejectedValue(
+      new OError(secret, { value: secret })
+    )
+    const req = {
+      session: {
+        user: { _id: 'synthetic-user' },
+        zoteroOAuth: {
+          userId: 'synthetic-user',
+          token: 'synthetic-request-token',
+          tokenSecret: 'synthetic-request-token-secret',
+        },
+      },
+      query: {
+        oauth_token: 'synthetic-request-token',
+        oauth_verifier: 'synthetic-verifier',
+      },
+      accepts: () => 'json',
+    }
+    const res = { status: vi.fn(), json: vi.fn() }
+
+    await app.controller.oauthCallback(req, res)
+
+    expect(app.storeCredentials).toHaveBeenCalledOnce()
+    expect(res.status).toHaveBeenCalledExactlyOnceWith(400)
+    expect(res.json).toHaveBeenCalledExactlyOnceWith({
+      message: 'Failed to obtain Zotero access token',
+    })
+    assertSafe(new Error('callback finished'))
+  })
+
   it.each(['getRequestToken', 'exchangeRequestTokenForAccessToken'])(
     'does not propagate raw provider error chains from %s',
     async operation => {

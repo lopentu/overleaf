@@ -8,6 +8,7 @@ export const GitHubSyncUserCredentialsSchema = new Schema(
     userId: { type: ObjectId, ref: 'User', required: true, unique: true },
     github: { type: String, required: true },
     githubRefresh: { type: String },
+    connectionGeneration: String,
   },
   { collection: 'githubSyncUserCredentials', minimize: false }
 )

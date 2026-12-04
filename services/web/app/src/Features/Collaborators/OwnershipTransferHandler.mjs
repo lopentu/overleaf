@@ -1,3 +1,5 @@
+import { randomUUID } from 'node:crypto'
+import Settings from '@overleaf/settings'
 import logger from '@overleaf/logger'
 import { Project } from '../../models/Project.mjs'
 import ProjectGetter from '../Project/ProjectGetter.mjs'
@@ -15,6 +17,8 @@ import { promiseMapWithLimit } from '@overleaf/promise-utils'
 import LimitationsManager from '../Subscription/LimitationsManager.mjs'
 import AsyncLocalStorage from '../../infrastructure/AsyncLocalStorage.mjs'
 import Modules from '../../infrastructure/Modules.mjs'
+import LockManager from '../../infrastructure/LockManager.mjs'
+import { namedEditorGenerationPath } from './NamedEditorMembership.mjs'
 
 export default {
   promises: {
@@ -24,6 +28,7 @@ export default {
 }
 
 const TAG_COLOR_BLUE = '#434AF0'
+const syncLockManager = LockManager.withTimeout(300)
 
 /**
  * @param {string} fromUserId
@@ -84,51 +89,21 @@ async function transferAllProjectsToUser({ fromUserId, toUserId, ipAddress }) {
 }
 
 async function transferOwnership(projectId, newOwnerId, options = {}) {
-  const {
-    allowTransferToNonCollaborators,
-    sessionUserId,
-    skipEmails,
-    ipAddress,
-  } = options
+  const delegationEnabled =
+    Settings.githubSync?.projectDelegationEnabled === true
+  const changeOwner = () =>
+    changeOwnership(projectId, newOwnerId, options, delegationEnabled)
+  const result = delegationEnabled
+    ? await syncLockManager.promises.runWithLock(
+        'gitSync',
+        projectId.toString().toLowerCase(),
+        changeOwner
+      )
+    : await changeOwner()
+  if (!result) return
 
-  // Fetch project and user
-  const [project, newOwner] = await Promise.all([
-    _getProject(projectId),
-    _getUser(newOwnerId),
-  ])
-
-  // Exit early if the transferee is already the project owner
+  const { project, newOwner } = result
   const previousOwnerId = project.owner_ref
-  if (previousOwnerId.equals(newOwnerId)) {
-    return
-  }
-
-  // Check that user is already a collaborator
-  if (
-    !allowTransferToNonCollaborators &&
-    !_userIsCollaborator(newOwner, project)
-  ) {
-    throw new Errors.UserNotCollaboratorError({ info: { userId: newOwnerId } })
-  }
-
-  // Track the change of ownership in BigQuery.
-  AnalyticsManager.recordEventForUserInBackground(
-    previousOwnerId,
-    'project-ownership-transfer',
-    { projectId, newOwnerId }
-  )
-
-  // Transfer ownership
-  await ProjectAuditLogHandler.promises.addEntry(
-    projectId,
-    'transfer-ownership',
-    sessionUserId,
-    ipAddress,
-    { previousOwnerId, newOwnerId }
-  )
-
-  // Transfer ownership
-  await _transferOwnership(projectId, previousOwnerId, newOwnerId)
 
   // Determine which permissions to give old owner (after transfer, so we use new owner's limits)
   const { privilegeLevel, pendingPrivilegeLevel } =
@@ -162,15 +137,67 @@ async function transferOwnership(projectId, newOwnerId, options = {}) {
   await TpdsProjectFlusher.promises.flushProjectToTpds(projectId)
 
   // Send confirmation emails
-  if (!skipEmails) {
+  if (!options.skipEmails) {
     const previousOwner = await UserGetter.promises.getUser(previousOwnerId)
     await _sendEmails(project, previousOwner, newOwner)
   }
 }
 
+async function changeOwnership(projectId, newOwnerId, options, recheckOwner) {
+  const { allowTransferToNonCollaborators, sessionUserId, ipAddress } = options
+
+  // Fetch project and user
+  const [project, newOwner] = await Promise.all([
+    _getProject(projectId),
+    _getUser(newOwnerId),
+  ])
+
+  const previousOwnerId = project.owner_ref
+  if (
+    recheckOwner &&
+    sessionUserId &&
+    !allowTransferToNonCollaborators &&
+    !previousOwnerId.equals(sessionUserId)
+  ) {
+    throw ownershipConflict()
+  }
+  if (previousOwnerId.equals(newOwnerId)) {
+    return
+  }
+
+  // Check that user is already a collaborator
+  if (
+    !allowTransferToNonCollaborators &&
+    !_userIsCollaborator(newOwner, project)
+  ) {
+    throw new Errors.UserNotCollaboratorError({ info: { userId: newOwnerId } })
+  }
+
+  // Track the change of ownership in BigQuery.
+  AnalyticsManager.recordEventForUserInBackground(
+    previousOwnerId,
+    'project-ownership-transfer',
+    { projectId, newOwnerId }
+  )
+
+  // Transfer ownership
+  await ProjectAuditLogHandler.promises.addEntry(
+    projectId,
+    'transfer-ownership',
+    sessionUserId,
+    ipAddress,
+    { previousOwnerId, newOwnerId }
+  )
+
+  // Transfer ownership
+  await _transferOwnership(projectId, project, newOwnerId)
+  return { project, newOwner }
+}
+
 async function _getProject(projectId) {
   const project = await ProjectGetter.promises.getProject(projectId, {
     owner_ref: 1,
+    ownershipRevision: 1,
     collaberator_refs: 1,
     readOnly_refs: 1,
     reviewer_refs: 1,
@@ -228,18 +255,30 @@ async function _determinePrivilegeLevelForPreviousOwner(projectId) {
   }
 }
 
-async function _transferOwnership(projectId, previousOwnerId, newOwnerId) {
+function ownershipConflict() {
+  return new OError('Project owner changed before ownership transfer', {
+    status: 409,
+  })
+}
+
+async function _transferOwnership(projectId, project, newOwnerId) {
+  const { owner_ref: ownerId, ownershipRevision } = project
   AsyncLocalStorage.removeItem(`projectAccess:${projectId}`)
-  // Remove new owner from collaborators list
-  await CollaboratorsHandler.promises.removeUserFromProject(
-    projectId,
-    newOwnerId
-  )
-  // Update project ownership
-  await Project.updateOne(
-    { _id: projectId },
-    { $set: { owner_ref: newOwnerId } }
+  // Invalidate prior delegation in the same write as ownership, including when
+  // delegation is disabled. Remove the new owner's redundant membership atomically.
+  const result = await Project.updateOne(
+    {
+      _id: projectId,
+      owner_ref: ownerId,
+      ownershipRevision: ownershipRevision ?? null,
+    },
+    {
+      $set: { owner_ref: newOwnerId, ownershipRevision: randomUUID() },
+      $pull: CollaboratorsHandler.removalFields(newOwnerId),
+      $unset: { [namedEditorGenerationPath(newOwnerId)]: '' },
+    }
   ).exec()
+  if (result.modifiedCount !== 1) throw ownershipConflict()
 }
 
 async function _sendEmails(project, previousOwner, newOwner) {

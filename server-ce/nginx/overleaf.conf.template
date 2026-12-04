@@ -9,7 +9,7 @@ server {
 		internal;
 	}
 
-	location ~* ^/(?:user/(?:activate|password/(?:set|reset))|admin/(?:register|user/(?:create|[^/]+/(?:info|send-activation))))/?$ {
+	location ~* ^/(?:user/(?:activate|password/(?:set|reset)|github-sync/oauth2/callback|zotero/oauth/callback)|admin/(?:register|user/(?:create|[^/]+/(?:info|send-activation))))/?$ {
 		# Keep the query-safe access record, not raw Nginx error records.
 		error_log /dev/null;
 		add_header Referrer-Policy no-referrer always;

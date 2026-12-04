@@ -118,46 +118,52 @@ describe('http.monitor', function () {
     })
   })
 
-  describe('account recovery request privacy', function () {
-    beforeEach(function (done) {
-      const placeholder = 'SYNTHETIC_PLACEHOLDER_DO_NOT_LOG'
-      this.req.originalUrl = `/user/password/set?passwordResetToken=${placeholder}`
-      this.req.body = { password: placeholder }
-      this.req.headers.referer = `https://example.invalid/?token=${placeholder}`
-      this.res.statusCode = 400
-      this.http.monitor(this.logger)(this.req, this.res, done)
-    })
+  for (const path of [
+    '/user/password/set',
+    '/user/github-sync/oauth2/callback/',
+    '/USER/ZOTERO/OAUTH/CALLBACK',
+  ]) {
+    describe(`credential request privacy for ${path}`, function () {
+      beforeEach(function (done) {
+        const placeholder = 'SYNTHETIC_PLACEHOLDER_DO_NOT_LOG'
+        this.req.originalUrl = `${path}?code=${placeholder}`
+        this.req.body = { password: placeholder }
+        this.req.headers.referer = `https://example.invalid/?token=${placeholder}`
+        this.res.statusCode = 400
+        this.http.monitor(this.logger)(this.req, this.res, done)
+      })
 
-    beforeEach(function () {
-      this.req.logger.setLevel('warn')
-      this.req.logger.addFields({
-        err: new Error('SYNTHETIC_PLACEHOLDER_DO_NOT_LOG'),
-        rawContext: 'SYNTHETIC_PLACEHOLDER_DO_NOT_LOG',
+      beforeEach(function () {
+        this.req.logger.setLevel('warn')
+        this.req.logger.addFields({
+          err: new Error('SYNTHETIC_PLACEHOLDER_DO_NOT_LOG'),
+          rawContext: 'SYNTHETIC_PLACEHOLDER_DO_NOT_LOG',
+        })
+      })
+
+      endRequest()
+
+      it('keeps status and timing but not query, body, referrer or error details', function () {
+        sinon.assert.calledWith(
+          this.logger.warn,
+          {
+            req: {
+              method: this.req.method,
+              url: path,
+              ip: this.req.ip,
+              headers: { 'user-agent': undefined, 'content-length': '123' },
+            },
+            res: { statusCode: 400 },
+            responseTimeMs: 500,
+          },
+          '%s %s',
+          this.req.method,
+          path
+        )
+        sinon.assert.calledOnce(this.logger.warn)
       })
     })
-
-    endRequest()
-
-    it('keeps status and timing but not query, body, referrer or error details', function () {
-      sinon.assert.calledWith(
-        this.logger.warn,
-        {
-          req: {
-            method: this.req.method,
-            url: '/user/password/set',
-            ip: this.req.ip,
-            headers: { 'user-agent': undefined, 'content-length': '123' },
-          },
-          res: { statusCode: 400 },
-          responseTimeMs: 500,
-        },
-        '%s %s',
-        this.req.method,
-        '/user/password/set'
-      )
-      sinon.assert.calledOnce(this.logger.warn)
-    })
-  })
+  }
 
   describe('with a different default log level', function () {
     beforeEach('set up the monitor', function (done) {

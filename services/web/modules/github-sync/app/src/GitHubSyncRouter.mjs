@@ -1,4 +1,5 @@
 import logger from '@overleaf/logger'
+import Settings from '@overleaf/settings'
 
 import GitHubSyncController from './GitHubSyncController.mjs'
 import AuthenticationController from '../../../../app/src/Features/Authentication/AuthenticationController.mjs'
@@ -17,7 +18,7 @@ export default {
     // callback for GitHub OAuth flow
     webRouter.get(
       '/user/github-sync/oauth2/callback',
-      AuthenticationController.requireLogin(),
+      AuthenticationController.requireLogin({ discardReturnUrl: true }),
       GitHubSyncController.oauth2Callback
     )
 
@@ -88,6 +89,41 @@ export default {
       AuthorizationMiddleware.ensureUserCanWriteProjectContent,
       GitHubSyncController.gitMerge
     )
+
+    if (Settings.githubSync?.projectDelegationEnabled === true) {
+      webRouter.put(
+        '/project/:project_id/github-sync/repository-binding',
+        AuthenticationController.requireLogin(),
+        AuthorizationMiddleware.ensureUserCanAdminProject,
+        GitHubSyncController.bindLegacyRepository
+      )
+      webRouter.put(
+        '/project/:project_id/github-sync/delegation',
+        AuthenticationController.requireLogin(),
+        AuthorizationMiddleware.ensureUserCanAdminProject,
+        GitHubSyncController.enableDelegation
+      )
+      webRouter.delete(
+        '/project/:project_id/github-sync/delegation',
+        AuthenticationController.requireLogin(),
+        AuthorizationMiddleware.ensureUserCanAdminProject,
+        GitHubSyncController.revokeDelegation
+      )
+      const recoveryRoute =
+        '/project/:project_id/github-sync/delegation/recovery'
+      webRouter.get(
+        recoveryRoute,
+        AuthenticationController.requireLogin(),
+        AuthorizationMiddleware.ensureUserCanAdminProject,
+        GitHubSyncController.getDelegationRecovery
+      )
+      webRouter.post(
+        recoveryRoute,
+        AuthenticationController.requireLogin(),
+        AuthorizationMiddleware.ensureUserCanAdminProject,
+        GitHubSyncController.recoverDelegation
+      )
+    }
 
     // unlink Git repo from Git server
     webRouter.delete(

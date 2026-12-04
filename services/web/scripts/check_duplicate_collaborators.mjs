@@ -18,6 +18,8 @@ import {
 } from '@overleaf/mongo-utils/batchedUpdate.js'
 import { db, ObjectId } from '../app/src/infrastructure/mongodb.mjs'
 import minimist from 'minimist'
+import Settings from '@overleaf/settings'
+import { namedEditorGenerationPath } from '../app/src/Features/Collaborators/NamedEditorMembership.mjs'
 import { scriptRunner } from './lib/ScriptRunner.mjs'
 
 const args = minimist(process.argv.slice(2), {
@@ -46,15 +48,33 @@ async function fixDuplicateCollaborators(project, trackProgress) {
     !dryRun &&
     (removeCollaboratorRefs.length > 0 || removeReviewerRefs.length > 0)
   ) {
-    await db.projects.updateOne(
-      { _id: project._id },
-      {
-        $pull: {
-          collaberator_refs: { $in: removeCollaboratorRefs },
-          reviewer_refs: { $in: removeReviewerRefs },
-        },
-      }
-    )
+    const update = () =>
+      db.projects.updateOne(
+        { _id: project._id },
+        {
+          $pull: {
+            collaberator_refs: { $in: removeCollaboratorRefs },
+            reviewer_refs: { $in: removeReviewerRefs },
+          },
+          $unset: Object.fromEntries(
+            removeCollaboratorRefs.map(id => [
+              namedEditorGenerationPath(id),
+              '',
+            ])
+          ),
+        }
+      )
+    if (Settings.githubSync?.projectDelegationEnabled === true) {
+      const { default: LockManager } =
+        await import('../app/src/infrastructure/LockManager.mjs')
+      await LockManager.withTimeout(300).promises.runWithLock(
+        'gitSync',
+        project._id.toString(),
+        update
+      )
+    } else {
+      await update()
+    }
   }
 
   const action = args.fix ? 'Removed' : 'Found duplicates in'

@@ -72,6 +72,8 @@ describe('reqSerializer', function () {
       '/admin/user/test-account/send-activation',
       '/admin/user/create',
       '/admin/register',
+      '/user/github-sync/oauth2/callback',
+      '/USER/ZOTERO/OAUTH/CALLBACK/',
     ]) {
       const url = `${path}?token=${placeholder}`
       const sensitive = serializers.req({

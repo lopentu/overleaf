@@ -10,10 +10,27 @@ const docId = '507f1f77bcf86cd799439013'
 const token = 'synthetic-provider-token'
 const repo = 'test-account/disposable'
 const branch = 'main'
+const boundTarget = {
+  repoId: 42,
+  repositoryNodeId: 'R_synthetic',
+  repoFullName: repo,
+  defaultBranchName: branch,
+}
 const prior = 'a'.repeat(40)
 const remote = 'b'.repeat(40)
 const local = 'c'.repeat(40)
 const integrated = 'd'.repeat(40)
+const delegatedToken = 'synthetic-installation-token'
+const delegatedScope = {
+  repoId: 42,
+  installationId: 23,
+  repoFullName: repo,
+  defaultBranchName: branch,
+  revision: '0ea8cd7e-3ede-45c7-907a-87fa598d07d5',
+}
+/** @type {import('../../app/src/GitHubDelegatedSync.mjs').CredentialRunner} */
+const withDelegatedCredential = operation =>
+  operation(delegatedToken, delegatedScope)
 
 const state = {
   projectId,
@@ -37,6 +54,11 @@ let test
 
 async function setup() {
   const settings = {
+    githubSync: {
+      projectDelegationEnabled: false,
+      projectDelegationWritesEnabled: false,
+      personalAppendEnabled: false,
+    },
     documentupdater: {
       enableRetirementQueue: true,
       enableRetirementWriterSeal: true,
@@ -47,9 +69,19 @@ async function setup() {
   const store = {
     getProjectState: vi.fn().mockResolvedValue(state),
     updateProjectState: vi.fn().mockResolvedValue(undefined),
+    claimPersonalMerge: vi.fn(),
+    releasePersonalMerge: vi.fn(),
+    getRefUpdateLedger: vi.fn(),
+    hasActiveRefReservation: vi.fn().mockResolvedValue(false),
+    updatePersonalMergeCheckpoint: vi.fn().mockResolvedValue(true),
   }
   const provider = {
     maxConcurrency: 2,
+    getRepositoryImportId: vi.fn().mockResolvedValue(42),
+    getPersonalRefTarget: vi.fn().mockResolvedValue(boundTarget),
+    getPersonalRefHead: vi.fn().mockResolvedValue(remote),
+    updatePersonalRef: vi.fn().mockResolvedValue(undefined),
+    mergePersonalRef: vi.fn().mockResolvedValue(integrated),
     getBranchHead: vi.fn().mockResolvedValue(remote),
     isCommitIncluded: vi.fn().mockResolvedValue(false),
     getCommitTree: vi.fn().mockResolvedValue('base-tree'),
@@ -139,6 +171,29 @@ async function setup() {
     '../../../../app/src/Features/ThirdPartyDataStore/UpdateMerger.mjs',
     () => ({ default: { promises: editor } })
   )
+  const assertAppendAuthority = vi.fn()
+  const appendAuthority = vi.fn(async (_, operation) =>
+    operation(token, {
+      binding: {
+        projectId,
+        actorId: userId,
+        ownerId: userId,
+        ownershipRevision: null,
+        connectionGeneration: '123e4567-e89b-42d3-a456-426614174001',
+      },
+      assertOwned: assertAppendAuthority,
+    })
+  )
+  const runWithPersonalAppendProjectLease = vi.fn(async (_, operation) =>
+    operation(appendAuthority)
+  )
+  const runPersonalAppend = vi.fn().mockResolvedValue(true)
+  vi.doMock('../../app/src/GitHubProjectDelegation.mjs', () => ({
+    default: { runWithPersonalAppendProjectLease },
+  }))
+  vi.doMock('../../app/src/GitHubPersonalAppendSync.mjs', () => ({
+    runPersonalAppend,
+  }))
   const { doGitMerge } = await import('../../app/src/GitMerge.mjs')
   const { GitConflictError, ProviderRequestError } =
     await import('../../app/src/GitSyncErrors.mjs')
@@ -154,6 +209,10 @@ async function setup() {
     localBlob,
     unlink,
     doGitMerge,
+    assertAppendAuthority,
+    appendAuthority,
+    runWithPersonalAppendProjectLease,
+    runPersonalAppend,
     GitConflictError,
     ProviderRequestError,
   }
@@ -164,6 +223,492 @@ beforeEach(async () => {
 })
 
 describe('GitHub merge and recovery', () => {
+  it('uses the private append route for a clean personal fast-forward and settles each claim once', async () => {
+    const linkId = 'e'.repeat(24)
+    const link = { ...state, _id: linkId, repoId: 42 }
+    Object.assign(test.settings.githubSync, {
+      projectDelegationEnabled: true,
+      projectDelegationWritesEnabled: true,
+      personalAppendEnabled: true,
+    })
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.provider.getPersonalRefHead.mockResolvedValue(prior)
+
+    assert.deepEqual(await test.doGitMerge(userId, projectId, 'fixture'), {
+      mergeStatus: 'clean',
+      repoFullName: repo,
+      unmergedBranchName: null,
+    })
+    expect(
+      test.runWithPersonalAppendProjectLease
+    ).toHaveBeenCalledExactlyOnceWith(projectId, expect.any(Function))
+    expect(test.appendAuthority).toHaveBeenCalledExactlyOnceWith(
+      { actorId: userId, linkId, attemptId: expect.any(String) },
+      expect.any(Function)
+    )
+    expect(test.runPersonalAppend).toHaveBeenCalledExactlyOnceWith({
+      baseline: {
+        projectId,
+        linkId,
+        attemptId: expect.any(String),
+        repoId: 42,
+        storedRepoId: 42,
+        repoFullName: repo,
+        defaultBranchName: branch,
+        repositoryNodeId: boundTarget.repositoryNodeId,
+        ownerId: userId,
+        actorId: userId,
+        ownershipRevision: null,
+        connectionGeneration: '123e4567-e89b-42d3-a456-426614174001',
+        expectedHead: prior,
+        expectedVersion: 1,
+        intendedVersion: 2,
+      },
+      token,
+      message: { headline: 'fixture' },
+      assertOwned: test.assertAppendAuthority,
+    })
+    expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+    expect(test.provider.uploadBlob).not.toHaveBeenCalled()
+    expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
+  })
+
+  it('keeps no-op and pull sync available without append-specific actor metadata', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    Object.assign(test.settings.githubSync, {
+      projectDelegationEnabled: true,
+      projectDelegationWritesEnabled: true,
+      personalAppendEnabled: true,
+    })
+    test.appendAuthority.mockRejectedValue(
+      new Error('older credential generation')
+    )
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    test.history.latestVersion.mockResolvedValue(1)
+    test.provider.getPersonalRefHead
+      .mockResolvedValueOnce(prior)
+      .mockResolvedValue(remote)
+
+    assert.equal(
+      (await test.doGitMerge(userId, projectId, 'fixture')).mergeStatus,
+      'clean'
+    )
+    test.store.getProjectState.mockResolvedValue(link)
+    assert.equal(
+      (await test.doGitMerge(userId, projectId, 'fixture')).mergeStatus,
+      'clean'
+    )
+    expect(test.appendAuthority).not.toHaveBeenCalled()
+    expect(test.runPersonalAppend).not.toHaveBeenCalled()
+    expect(test.store.releasePersonalMerge).toHaveBeenCalledTimes(2)
+  })
+
+  it('rejects a stale stored repository ID before reserving or using the linked repo', async () => {
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue({
+      ...state,
+      _id: 'e'.repeat(24),
+      repoId: 51,
+    })
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /repository identity/i
+    )
+    expect(test.provider.getPersonalRefTarget).toHaveBeenCalledExactlyOnceWith(
+      token,
+      repo,
+      branch
+    )
+    expect(test.store.claimPersonalMerge).not.toHaveBeenCalled()
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+    expect(test.provider.getPersonalRefHead).not.toHaveBeenCalled()
+  })
+
+  it('releases the reservation when the exact head moves before dispatch', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    test.provider.getPersonalRefHead
+      .mockResolvedValueOnce(prior)
+      .mockResolvedValueOnce(remote)
+
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /GitHub branch changed before sync/
+    )
+    expect(test.provider.getPersonalRefHead).toHaveBeenCalledTimes(2)
+    expect(test.provider.createCommit).toHaveBeenCalledOnce()
+    expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
+    expect(test.provider.mergePersonalRef).not.toHaveBeenCalled()
+    expect(test.store.updatePersonalMergeCheckpoint).not.toHaveBeenCalled()
+    expect(test.store.releasePersonalMerge).toHaveBeenCalledOnce()
+  })
+
+  it('keeps both reservations on an ambiguous ref update, without retrying it', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    test.provider.getBranchHead.mockResolvedValue(prior)
+    test.provider.getPersonalRefHead.mockResolvedValue(prior)
+    const error = new test.ProviderRequestError(
+      'synthetic lost provider reply',
+      { status: 504 }
+    )
+    test.provider.updateBranch.mockRejectedValue(error)
+    test.provider.updatePersonalRef.mockRejectedValue(error)
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /lost provider reply/
+    )
+    expect(test.provider.updatePersonalRef).toHaveBeenCalledExactlyOnceWith(
+      token,
+      boundTarget,
+      branch,
+      prior,
+      local
+    )
+    expect(test.provider.updateBranch).not.toHaveBeenCalled()
+    expect(test.provider.mergePersonalRef).not.toHaveBeenCalled()
+    expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+  })
+
+  it('keeps disabled legacy sync behind a durable reservation from another project', async () => {
+    test.store.hasActiveRefReservation.mockResolvedValue(true)
+    test.store.getRefUpdateLedger.mockResolvedValue({
+      personal: { projectId: 'e'.repeat(24) },
+    })
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /ref requires settlement/i
+    )
+    expect(test.provider.getPersonalRefTarget).toHaveBeenCalledExactlyOnceWith(
+      token,
+      repo,
+      branch
+    )
+    expect(test.store.getRefUpdateLedger).toHaveBeenCalledExactlyOnceWith(
+      42,
+      'refs/heads/main'
+    )
+    expect(test.store.claimPersonalMerge).not.toHaveBeenCalled()
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+  })
+
+  it('releases an owned reservation on a pre-mutation failure', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    test.provider.getPersonalRefHead.mockRejectedValue(
+      new Error('synthetic read failed')
+    )
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /read failed/
+    )
+    expect(test.store.releasePersonalMerge).toHaveBeenCalledOnce()
+    expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
+  })
+
+  it('keeps the personal reservation until running and queued uploads settle after a failure', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    const paths = ['one.tex', 'two.tex', 'three.tex']
+    test.history.getProjectFileTreeDiff.mockResolvedValue(
+      paths.map(pathname => ({ operation: 'edited', pathname }))
+    )
+    test.history.getPathsAtVersion.mockResolvedValue({ paths })
+
+    /** @type {PromiseWithResolvers<string>[]} */
+    const uploads = paths.map(() => Promise.withResolvers())
+    const pairStarted = Promise.withResolvers()
+    const queuedStarted = Promise.withResolvers()
+    test.provider.uploadBlob
+      .mockImplementationOnce(() => uploads[0].promise)
+      .mockImplementationOnce(() => {
+        pairStarted.resolve(undefined)
+        return uploads[1].promise
+      })
+      .mockImplementationOnce(() => {
+        queuedStarted.resolve(undefined)
+        return uploads[2].promise
+      })
+
+    const firstFailure = new Error('first synthetic upload failure')
+    const reported = test
+      .doGitMerge(userId, projectId, 'fixture')
+      .catch(error => error)
+    const nextTurn = () => new Promise(resolve => setImmediate(resolve))
+    try {
+      await pairStarted.promise
+      expect(test.provider.uploadBlob).toHaveBeenCalledTimes(2)
+      uploads[1].reject(firstFailure)
+      await queuedStarted.promise
+      await nextTurn()
+      expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+
+      uploads[0].reject(new Error('later synthetic upload failure'))
+      await nextTurn()
+      expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+    } finally {
+      for (const upload of uploads) upload.resolve('synthetic-blob')
+      await reported
+    }
+    expect(await reported).toBe(firstFailure)
+    expect(test.store.releasePersonalMerge).toHaveBeenCalledOnce()
+    expect(test.provider.createTree).not.toHaveBeenCalled()
+    expect(test.provider.updatePersonalRef).not.toHaveBeenCalled()
+  })
+
+  it('retains the reservation when the owned local checkpoint cannot be verified', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(async (_, __, attempt) => {
+      test.store.getProjectState.mockResolvedValue({
+        ...link,
+        personalMergeId: attempt,
+      })
+      return true
+    })
+    test.provider.getPersonalRefHead.mockResolvedValue(prior)
+    test.store.updatePersonalMergeCheckpoint.mockResolvedValue(false)
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, 'fixture'),
+      /personal GitHub sync/i
+    )
+    expect(test.provider.updatePersonalRef).toHaveBeenCalledOnce()
+    expect(test.store.updatePersonalMergeCheckpoint).toHaveBeenCalledOnce()
+    expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+  })
+
+  it('keeps disabled idle legacy sync on the existing provider path without a reservation', async () => {
+    test.history.latestVersion.mockResolvedValue(1)
+    test.provider.getBranchHead.mockResolvedValue(prior)
+    await test.doGitMerge(userId, projectId, 'fixture')
+    expect(test.provider.getPersonalRefTarget).not.toHaveBeenCalled()
+    expect(test.store.claimPersonalMerge).not.toHaveBeenCalled()
+    expect(test.provider.getBranchHead).toHaveBeenCalledExactlyOnceWith(
+      token,
+      repo,
+      branch
+    )
+  })
+
+  it('keeps the exact durable personal attempt until personal execution finishes', async () => {
+    const link = { ...state, _id: 'e'.repeat(24), repoId: 42 }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockImplementation(
+      async (_, __, personalMergeId) => {
+        test.store.getProjectState.mockResolvedValue({
+          ...link,
+          personalMergeId,
+        })
+        return true
+      }
+    )
+    test.store.releasePersonalMerge.mockResolvedValue(true)
+    await test.doGitMerge(userId, projectId, 'fixture')
+    const attempt = test.store.claimPersonalMerge.mock.calls[0][2]
+    expect(test.store.releasePersonalMerge).toHaveBeenCalledExactlyOnceWith(
+      projectId,
+      link._id,
+      attempt,
+      {
+        repoId: 42,
+        repoFullName: repo,
+        defaultBranchName: branch,
+        storedRepoId: 42,
+      }
+    )
+    expect(
+      test.store.claimPersonalMerge.mock.invocationCallOrder[0]
+    ).toBeLessThan(test.provider.getPersonalRefHead.mock.invocationCallOrder[0])
+    expect(
+      test.store.releasePersonalMerge.mock.invocationCallOrder[0]
+    ).toBeGreaterThan(
+      test.provider.getPersonalRefHead.mock.invocationCallOrder[0]
+    )
+  })
+
+  it('refuses to resume a second personal sync over a surviving claim even when writes are disabled', async () => {
+    test.store.getProjectState.mockResolvedValue({
+      ...state,
+      personalMergeId: 'fixture',
+    })
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, ''),
+      /personal GitHub sync/i
+    )
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+    expect(test.store.releasePersonalMerge).not.toHaveBeenCalled()
+  })
+
+  it('leaves an uncertain delegated push fenced from personal sync', async () => {
+    test.store.getProjectState.mockResolvedValue({
+      ...state,
+      repoId: 42,
+    })
+    test.store.hasActiveRefReservation.mockResolvedValue(true)
+    test.store.getRefUpdateLedger.mockResolvedValue({
+      pending: { attemptId: 'fixture' },
+    })
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, ''),
+      /ref requires settlement/i
+    )
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+  })
+
+  it('resolves a legacy link to the same repository reservation before personal sync', async () => {
+    const link = { ...state, _id: 'e'.repeat(24) }
+    test.settings.githubSync.projectDelegationWritesEnabled = true
+    test.store.getProjectState.mockResolvedValue(link)
+    test.store.claimPersonalMerge.mockResolvedValue(false)
+
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, ''),
+      /personal GitHub sync/i
+    )
+    expect(test.provider.getPersonalRefTarget).toHaveBeenCalledExactlyOnceWith(
+      token,
+      repo,
+      branch
+    )
+    expect(test.store.claimPersonalMerge).toHaveBeenCalledExactlyOnceWith(
+      projectId,
+      link._id,
+      expect.any(String),
+      { repoId: 42, repoFullName: repo, defaultBranchName: branch }
+    )
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+  })
+
+  it('stops personal sync on an unresolved pull before reading history or contacting GitHub', async () => {
+    test.store.getProjectState.mockResolvedValue({
+      ...state,
+      pendingPull: { attemptId: 'synthetic-pull' },
+    })
+    await assert.rejects(test.doGitMerge(userId, projectId, ''), {
+      name: 'GitHubPullPendingError',
+      info: { status: 409 },
+    })
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+    expect(test.resumeActiveDocumentRetirement).not.toHaveBeenCalled()
+    expect(test.docUpdater.flushProjectToMongo).not.toHaveBeenCalled()
+    expect(test.store.updateProjectState).not.toHaveBeenCalled()
+  })
+
+  it('uses the authorized installation credential for the exact delegated repository', async () => {
+    test.store.getProjectState.mockResolvedValue({ ...state, repoId: 42 })
+    await test.doGitMerge(userId, projectId, '', false, withDelegatedCredential)
+    expect(test.provider.getBranchHead).toHaveBeenCalledExactlyOnceWith(
+      delegatedToken,
+      repo,
+      branch
+    )
+    expect(test.provider.mergeBranch).toHaveBeenCalledExactlyOnceWith(
+      delegatedToken,
+      repo,
+      branch,
+      local
+    )
+  })
+
+  it('refuses a mismatched delegated repository before contacting the provider', async () => {
+    test.store.getProjectState.mockResolvedValue({ ...state, repoId: 99 })
+    await assert.rejects(
+      test.doGitMerge(userId, projectId, '', false, withDelegatedCredential),
+      /repository link changed/
+    )
+    expect(test.provider.getBranchHead).not.toHaveBeenCalled()
+    expect(test.docUpdater.flushProjectToMongo).not.toHaveBeenCalled()
+  })
+
+  it.each(['clean', 'diverged'])(
+    'refuses outgoing workflow changes before the first provider write in %s state',
+    async mergeStatus => {
+      const workflow = '.github/workflows/build.yml'
+      test.store.getProjectState.mockResolvedValue({
+        ...state,
+        repoId: 42,
+        mergeStatus,
+      })
+      test.history.getProjectFileTreeDiff.mockResolvedValue([
+        { operation: 'edited', pathname: 'main.tex' },
+        { operation: 'edited', pathname: workflow },
+      ])
+      test.history.getPathsAtVersion.mockResolvedValue({
+        paths: ['main.tex', workflow],
+      })
+      test.history.getProjectSnapshot
+        .mockResolvedValueOnce({
+          'main.tex': { data: { hash: 'before-main' } },
+          [workflow]: { data: { hash: 'before-workflow' } },
+        })
+        .mockResolvedValueOnce({
+          'main.tex': { data: { hash: 'after-main' } },
+          [workflow]: { data: { hash: 'after-workflow' } },
+        })
+      await assert.rejects(
+        test.doGitMerge(userId, projectId, '', false, withDelegatedCredential),
+        /cannot change workflows/
+      )
+      expect(test.provider.uploadBlob).not.toHaveBeenCalled()
+      expect(test.provider.createTree).not.toHaveBeenCalled()
+      expect(test.provider.updateBranch).not.toHaveBeenCalled()
+      expect(test.provider.mergeBranch).not.toHaveBeenCalled()
+    }
+  )
+
   it('reports an unlinked project through the domain error', async () => {
     test.store.getProjectState.mockResolvedValue(null)
     await assert.rejects(test.doGitMerge(userId, projectId, '', false), {

@@ -3,6 +3,7 @@ import Path from 'path'
 import fs from 'fs'
 import { pipeline } from 'node:stream/promises'
 import crypto from 'crypto'
+import { performance } from 'node:perf_hooks'
 import pLimit from 'p-limit'
 import Settings from '@overleaf/settings'
 import logger from '@overleaf/logger'
@@ -22,6 +23,8 @@ import {
   InvalidTokenError,
   NotFoundError,
   PermissionDeniedError,
+  requireNoPendingPull,
+  requireNoPersonalMerge,
 } from './GitSyncErrors.mjs'
 
 const syncLockManager = LockManager.withTimeout(300)
@@ -107,6 +110,19 @@ async function getProjectState(userId, projectId) {
  * @param {string} projectId
  */
 async function unlinkRepo(userId, projectId) {
+  if (Settings.githubSync?.projectDelegationEnabled === true) {
+    return syncLockManager.promises.runWithLease(
+      'gitSync',
+      projectId.toLowerCase(),
+      /** @param {import('../../../../app/src/infrastructure/LockManager.mjs').OwnedLease} lease */ lease =>
+        unlinkOwnedRepo(userId, projectId, lease)
+    )
+  }
+  return unlinkOwnedRepo(userId, projectId)
+}
+
+/** @param {string} userId @param {string} projectId @param {import('../../../../app/src/infrastructure/LockManager.mjs').OwnedLease} [lease] */
+async function unlinkOwnedRepo(userId, projectId, lease) {
   const { owner_ref } = await ProjectGetter.promises.getProject(projectId, {
     owner_ref: 1,
   })
@@ -119,6 +135,30 @@ async function unlinkRepo(userId, projectId) {
       ownerEmail = 'nobody@nowhere'
     }
     return ownerEmail
+  }
+  const link = await SyncStateManager.getProjectState(projectId)
+  if (link?.repoId && link.defaultBranchName) {
+    const ledger = await SyncStateManager.getRefUpdateLedger(
+      link.repoId,
+      `refs/heads/${link.defaultBranchName}`
+    )
+    if (
+      ledger?.pending?.projectId === projectId.toLowerCase() &&
+      ledger.pending.linkId === link._id.toString()
+    )
+      throw new OError(
+        'An interrupted GitHub push needs owner recovery before unlinking',
+        { status: 409 }
+      )
+  }
+  if (lease) {
+    const budget = 3_250
+    const deadline = await lease.assertHeldFor(budget)
+    if (!(deadline - performance.now() >= budget))
+      throw new OError(
+        'GitHub link changed while unlinking. Refresh and retry.',
+        { status: 409 }
+      )
   }
   await SyncStateManager.removeProjectState(projectId)
   return null
@@ -139,10 +179,13 @@ async function getUserAndOrgs(userId) {
 /**
  * @param {string} userId
  * @param {string} projectId
+ * @param {{token: string, scope: import('./GitHubProjectDelegation.mjs').AuthorizedInstallation}} [delegated]
  */
-async function getMergeOverview(userId, projectId) {
+async function getMergeOverview(userId, projectId, delegated) {
   const projectSyncState = await SyncStateManager.getProjectState(projectId)
   if (!projectSyncState) throw new GitNotLinkedError(projectId)
+  requireNoPendingPull(projectSyncState)
+  requireNoPersonalMerge(projectSyncState)
   const {
     repoFullName,
     defaultBranchName,
@@ -151,45 +194,100 @@ async function getMergeOverview(userId, projectId) {
     mergeStatus,
   } = projectSyncState
 
+  if (
+    delegated &&
+    (projectSyncState.delegationRevision !== delegated.scope.revision ||
+      projectSyncState.repoId !== delegated.scope.repoId ||
+      repoFullName !== delegated.scope.repoFullName ||
+      defaultBranchName !== delegated.scope.defaultBranchName)
+  ) {
+    throw new PermissionDeniedError('GitHub repository link changed', {
+      status: 409,
+    })
+  }
   if (mergeStatus === 'conflict') return null
 
-  const token = await TokenManager.getUserToken(userId)
-  const currentVersion = await HistoryManager.latestVersion(
-    projectId.toString()
-  )
-  const isProjectUpdated = currentVersion !== lastSyncVersion
+  const token = delegated?.token ?? (await TokenManager.getUserToken(userId))
+  // Reading the latest history version flushes and processes pending edits.
+  const isProjectUpdated = delegated
+    ? null
+    : (await HistoryManager.latestVersion(projectId.toString())) !==
+      lastSyncVersion
   try {
     const commitsAndStatus = await api.listNewCommitsWithStatus(
       token,
       repoFullName,
       defaultBranchName,
-      lastSyncCommit
+      lastSyncCommit,
+      { delegatedPreview: !!delegated }
     )
-    if (commitsAndStatus.diverged) {
-      await SyncStateManager.updateProjectState(projectId, {
-        mergeStatus: 'diverged',
-      })
+    if (commitsAndStatus.diverged && !delegated) {
+      await recordPersonalDivergence(projectId, projectSyncState)
     }
     return { ...commitsAndStatus, isProjectUpdated }
   } catch (err) {
-    if (err instanceof NotFoundError) {
-      // what is the reason of NotFoundError? is it a missing commit or not?
-      let canPush
-      try {
-        canPush = await api.getPushPermission(token, repoFullName)
-      } catch (e) {
-        logger.error({ error: e }, 'failed to check push permission')
-        canPush = false
-      }
-      if (!canPush) throw err
-      await SyncStateManager.updateProjectState(projectId, {
-        mergeStatus: 'diverged',
+    if (!(err instanceof NotFoundError)) throw err
+    if (delegated) {
+      // A compare 404 is ambiguous. The same read grant must still be able to
+      // resolve the exact linked branch before treating the history as diverged.
+      await api.getBranchHead(token, repoFullName, defaultBranchName, {
+        delegatedPreview: true,
       })
       return { commits: [], diverged: true, isProjectUpdated }
-    } else {
-      throw err
     }
+
+    let canPush
+    try {
+      canPush = await api.getPushPermission(token, repoFullName)
+    } catch (error) {
+      logger.error({ error }, 'failed to check push permission')
+      canPush = false
+    }
+    if (!canPush) throw err
+    await recordPersonalDivergence(projectId, projectSyncState)
+    return { commits: [], diverged: true, isProjectUpdated }
   }
+}
+
+/** @param {string} projectId @param {NonNullable<Awaited<ReturnType<typeof SyncStateManager.getProjectState>>>} baseline */
+async function recordPersonalDivergence(projectId, baseline) {
+  if (Settings.githubSync?.projectDelegationWritesEnabled !== true) {
+    await SyncStateManager.updateProjectState(projectId, {
+      mergeStatus: 'diverged',
+    })
+    return
+  }
+  if (baseline.mergeStatus === 'diverged') return
+  await syncLockManager.promises.runWithLease(
+    'gitSync',
+    projectId.toLowerCase(),
+    /** @param {import('../../../../app/src/infrastructure/LockManager.mjs').OwnedLease} lease */ async lease => {
+      if (
+        baseline.repoId &&
+        baseline.defaultBranchName &&
+        (
+          await SyncStateManager.getRefUpdateLedger(
+            baseline.repoId,
+            `refs/heads/${baseline.defaultBranchName}`
+          )
+        )?.pending
+      )
+        throw new OError('GitHub ref requires settlement', { status: 409 })
+      const budget = 3_250
+      const deadline = await lease.assertHeldFor(budget)
+      if (
+        !(deadline - performance.now() >= budget) ||
+        !(await SyncStateManager.markPersonalPreviewDiverged(
+          projectId,
+          baseline
+        ))
+      )
+        throw new OError(
+          'GitHub sync changed while preparing the preview. Refresh and retry.',
+          { status: 409 }
+        )
+    }
+  )
 }
 
 /**
@@ -205,17 +303,19 @@ async function importRepo(
   defaultBranchName
 ) {
   const token = await TokenManager.getUserToken(userId)
-  const defaultBranchHead = await api.getBranchHead(
-    token,
-    repoFullName,
-    defaultBranchName
-  )
+  const [defaultBranchHead, initialRepoId] = await Promise.all([
+    api.getBranchHead(token, repoFullName, defaultBranchName),
+    api
+      .getRepositoryImportId(token, repoFullName, defaultBranchName)
+      .catch(() => null),
+  ])
   const fsPath = Path.join(
     Settings.path.dumpFolder,
     `github_import_${crypto.randomUUID()}`
   )
 
   let project_id
+  let repoId = null
 
   try {
     const stream = await api.getRepoZipball(
@@ -224,6 +324,17 @@ async function importRepo(
       defaultBranchHead
     )
     await pipeline(stream, fs.createWriteStream(fsPath))
+    if (initialRepoId !== null) {
+      const verifiedRepoId = await api
+        .getRepositoryImportId(
+          token,
+          repoFullName,
+          defaultBranchName,
+          defaultBranchHead
+        )
+        .catch(() => null)
+      if (verifiedRepoId === initialRepoId) repoId = verifiedRepoId
+    }
 
     const { project } =
       await ProjectUploadManager.promises.createProjectFromZipArchiveWithName(
@@ -251,6 +362,7 @@ async function importRepo(
     )
     await SyncStateManager.createProjectState(project_id, {
       repoFullName,
+      ...(repoId !== null && { repoId }),
       mergeStatus: 'clean',
       lastSyncCommit: defaultBranchHead,
       defaultBranchName,
@@ -353,8 +465,11 @@ async function exportProject(userId, projectId, repoOptions) {
             )
             throw error
           })
-        const { full_name: repoFullName, default_branch: defaultBranchName } =
-          repository ?? {}
+        const {
+          id: repoId,
+          full_name: repoFullName,
+          default_branch: defaultBranchName,
+        } = repository ?? {}
         if (typeof repoFullName !== 'string' || !repoFullName) {
           throw new OError(
             'GitHub repository creation could not be confirmed',
@@ -414,6 +529,9 @@ async function exportProject(userId, projectId, repoOptions) {
             lastSyncCommit: initialCommit,
             lastSyncVersion: currentVersion,
             repoFullName,
+            ...(typeof repoId === 'number' &&
+              Number.isSafeInteger(repoId) &&
+              repoId > 0 && { repoId }),
           })
           outcomeUnconfirmed = false
           return state

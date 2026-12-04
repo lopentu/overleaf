@@ -54,7 +54,11 @@ async function removeUserFromProject(req, res, next) {
   const projectId = params.Project_id
   const userId = params.user_id
   const sessionUserId = SessionManager.getLoggedInUserId(req.session)
-  await _removeUserIdFromProject(projectId, userId)
+  await _removeUserIdFromProject(
+    projectId,
+    userId,
+    projectMembershipAdminCheck(req, projectId, sessionUserId)
+  )
   EditorRealTimeController.emitToRoom(projectId, 'project:membership:changed', {
     members: true,
   })
@@ -206,7 +210,13 @@ async function setCollaboratorInfo(req, res, next) {
       projectId,
       userId,
       privilegeLevel,
-      {},
+      {
+        authorize: projectMembershipAdminCheck(
+          req,
+          projectId,
+          auditInfo.initiatorId
+        ),
+      },
       auditInfo
     )
     EditorRealTimeController.emitToRoom(
@@ -261,7 +271,7 @@ async function transferOwnership(req, res, next) {
         allowTransferToNonCollaborators: hasAdminAccess(sessionUser),
         sessionUserId: new ObjectId(sessionUser._id),
         ipAddress: req.ip,
-        skipEmails: body.skipEmails
+        skipEmails: body.skipEmails,
       }
     )
     res.sendStatus(204)
@@ -496,7 +506,7 @@ async function grantAccessRequest(req, res) {
     projectId,
     requesterId,
     privilegeLevel,
-    {},
+    { authorize: projectMembershipAdminCheck(req, projectId, sessionUserId) },
     {
       ipAddress: req.ip,
       initiatorId: sessionUserId,
@@ -614,8 +624,27 @@ async function _notifyOwnerOfAccessRequest(
   })
 }
 
-async function _removeUserIdFromProject(projectId, userId) {
-  await CollaboratorsHandler.promises.removeUserFromProject(projectId, userId)
+function projectMembershipAdminCheck(req, projectId, actorId) {
+  return async () => {
+    const token = TokenAccessHandler.getRequestToken(req, projectId)
+    if (
+      !(await AuthorizationManager.promises.canUserAdminProject(
+        actorId,
+        projectId,
+        token
+      ))
+    ) {
+      throw new Errors.ForbiddenError('Project administration access changed')
+    }
+  }
+}
+
+async function _removeUserIdFromProject(projectId, userId, authorize) {
+  await CollaboratorsHandler.promises.removeUserFromProject(
+    projectId,
+    userId,
+    authorize
+  )
   EditorRealTimeController.emitToRoom(
     projectId,
     'userRemovedFromProject',

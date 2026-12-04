@@ -43,6 +43,77 @@ refresh token must connect GitHub again from account settings.
 Verify a real provider-issued refresh grant and an actual rotation in the
 private staging environment before relying on this behavior in production.
 
+### GitHub App project access
+
+Project access is opt-in. To stage project access, set
+`GITHUB_SYNC_PROJECT_DELEGATION_ENABLED=true` and put the numeric GitHub App
+ID in `GITHUB_SYNC_DELEGATION_APP_ID`. Mount the App’s PEM key read-only at
+`/run/secrets/overleaf-github-app-private-key` in Web. The mount must be a
+regular root-owned file with owner-only or owner-and-group read access.
+Give the Web process read access through its group. Keep the PEM out of the
+image, configuration environment, and database.
+
+Use a lab-controlled App installed on selected repositories with Contents
+read/write and Metadata read permissions. Personal OAuth keeps its own
+credentials. An invalid or unavailable App key leaves project access
+disabled while personal sync remains available. Register production consent
+only after the private acceptance in the release checklist.
+
+The private write gate is separate. Set
+`GITHUB_SYNC_DELEGATED_WRITES_ENABLED=true` only in the isolated acceptance
+environment after all Web workers serve the same release and earlier personal
+sync operations have drained. While this gate is enabled, personal sync and
+delegated ref writes reserve the exact repository and branch together with the
+project. The connected project owner must prove current GitHub push
+permission on that exact repository and branch before granting delegation
+and admitting a delegated write.
+
+A guarded personal sync uses the acting user's OAuth token, verifies the
+current numeric repository identity and addresses ref mutations by GitHub's
+repository node ID. Ref readback and the attempt-owned checkpoint must agree
+before both reservations are released.
+
+In an isolated acceptance environment, additionally set
+`GITHUB_SYNC_PERSONAL_APPEND_ENABLED=true` to exercise a clean personal
+fast-forward as the current owner or a named editor. The app pins the
+GitHub branch and expected parent, derives the exact resulting Git tree
+from History, and records the attempt before the single provider dispatch.
+The staging scope allows up to 32 paths, 512 KiB per file, and 1 MiB of
+file bytes per append. It includes regular-file changes and preserves
+unchanged executable files. Interrupted or ambiguous attempts hold both
+reservations for owner recovery. The owner can check a pending attempt
+from the GitHub Sync dialog. A prepared attempt can clear locally.
+Dispatched attempts require the same branch and expected Git tree, a
+single expected parent, and matching sealed History. The result records
+the observed effect and advances the checkpoint in the same transaction
+that clears both reservations. Recovery remains available when append
+writes are disabled on this image and base project delegation is enabled.
+Keep production enablement, mixed and conflict writes, and real provider
+acceptance in the release checklist.
+
+Explicit delegated sync accepts clean fast-forwards in one direction.
+Set `GITHUB_SYNC_DELEGATED_MIXED_WRITES_ENABLED=true` in the isolated
+acceptance environment to check disjoint edits to existing text files in
+both directions. Overlapping changes and structural edits require review.
+Delegated publication uses the GitHub App installation token, the exact
+repository node ID and a single non-force update with the expected previous
+head. Read back the exact branch before settling the journal.
+[GitHub atomic ref update](https://docs.github.com/en/graphql/reference/git#updaterefs).
+
+The recovery endpoint uses the logged-in owner and exact attempt ID.
+The owner can list attempts with GET and submit a named attempt with
+CSRF-protected POST at `/project/:project_id/github-sync/delegation/recovery`.
+An exact completed outcome can be settled after scoped reads of both sides.
+An ambiguous outcome remains pending for review.
+
+When a personal sync is interrupted, review the original worker, the project
+attempt, the repository reservation and both checkpoints. Release the
+matching project and repository records together only after verifying the
+original worker has stopped and documenting both sides. A Redis lock expiry
+does not verify the outcome. A failed provider response after ref dispatch can
+leave both records pending. Disabling the write gate preserves outstanding ref
+reservations, including for older projects linked by repository name.
+
 ## Recovery and rollback
 
 The serving image's fresh pre-upgrade cold state and portable image recovery
@@ -54,11 +125,10 @@ explicit health and useful-workflow acceptance. Preserve failed evidence private
 
 Read AGENTS.md, DEVELOPMENT.md and the foundation design/plan under
 ../superpowers/. Record exact build/source pins, check coverage, unresolved
-issues and the next acceptance action. Update Git/fleet/Notion after any live
-change and re-fetch every written record. Git, provider, SMTP and Google Drive
-acceptance, untrusted compilation and complete hosted parity remain open;
-accepting the serving image does not qualify those capabilities or promote the
-candidate.
+issues and the next acceptance action. Update Git, fleet and Notion after a
+live change and re-fetch every written record. Use the release checklist in
+the fleet repository for current production acceptance, remaining provider
+and transfer checks, and deployment decisions.
 
 ## GitHub export and conflict recovery
 
