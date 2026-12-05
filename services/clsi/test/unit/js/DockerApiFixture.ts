@@ -44,6 +44,9 @@ export class DockerApiFixture {
   async open(): Promise<Docker> {
     this.server.listen(0, '127.0.0.1')
     await once(this.server, 'listening')
+    return this.client()
+  }
+  client(timeout?: number): Docker {
     const address = this.server.address()
     if (typeof address !== 'object' || address === null)
       throw new Error('address')
@@ -51,7 +54,16 @@ export class DockerApiFixture {
       host: '127.0.0.1',
       port: address.port,
       version: 'v1.47',
+      ...(timeout === undefined ? {} : { timeout }),
     })
+  }
+  completeExecResponse(): void {
+    const response = this.execResponse
+    if (!response || response.destroyed || response.writableEnded) return
+    const header = Buffer.alloc(8)
+    header[0] = 1
+    header.writeUInt32BE(this.output.length, 4)
+    response.end(Buffer.concat([header, this.output]))
   }
   async close(): Promise<void> {
     if (this.lateVolumeTimer) clearTimeout(this.lateVolumeTimer)
@@ -220,12 +232,7 @@ export class DockerApiFixture {
         'content-type': 'application/vnd.docker.raw-stream',
       })
       response.flushHeaders()
-      if (!this.holdExec) {
-        const header = Buffer.alloc(8)
-        header[0] = 1
-        header.writeUInt32BE(this.output.length, 4)
-        response.end(Buffer.concat([header, this.output]))
-      }
+      if (!this.holdExec) this.completeExecResponse()
     } else if (method === 'GET' && route === '/exec/exec-id/json') {
       json(200, { ID: 'exec-id', Running: false, ExitCode: this.exitCode })
     } else if (method === 'POST' && route.endsWith('/pause')) {
