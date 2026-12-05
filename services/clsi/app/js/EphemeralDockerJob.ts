@@ -1,5 +1,6 @@
 import { snapshotCompilerProfiles } from './CompileEnvironment.ts'
 import { randomUUID } from 'node:crypto'
+import { IncomingMessage } from 'node:http'
 import { Readable } from 'node:stream'
 import { finished } from 'node:stream/promises'
 import type Docker from 'dockerode'
@@ -260,6 +261,9 @@ export class EphemeralDockerJob {
         Detach: false,
         Tty: false,
       })
+      // Once Docker accepts the exec, the job deadline governs the response.
+      // A quiet compiler may exceed the control socket idle timeout.
+      if (stream instanceof IncomingMessage) stream.setTimeout(0)
       const output = await collectExecOutput(this.docker, stream, signal)
       signal.throwIfAborted()
       const execution = await exec.inspect()

@@ -233,6 +233,25 @@ describe('EphemeralDockerJob', () => {
       })
     }
   }
+  it('collects an accepted exec response that stays idle longer than the Docker control timeout', async () => {
+    fixture.holdExec = true
+    const idleTimeoutMs = 500
+    const quietRunner = new EphemeralDockerJob(fixture.client(idleTimeoutMs), {
+      trustedStagingRoot: root,
+      allowedImages: [IMAGE],
+      allowedExecutables: ['/usr/bin/pdflatex'],
+    })
+    const result = quietRunner.runArtifacts({ ...request, timeoutMs: 3500 })
+    // Handle a premature disconnect until the fixture releases its response.
+    void result.catch(() => {})
+    await waitForEvent(fixture, 'exec')
+    await new Promise<void>(resolve => {
+      setTimeout(resolve, idleTimeoutMs + 200)
+    })
+    fixture.completeExecResponse()
+    expect((await result).stdout.toString()).toBe('ok')
+    expect(fixture.ownedContainer || fixture.ownedVolume).toBe(false)
+  })
   it('rejects excess exec output instead of buffering it and cleans both resources', async () => {
     fixture.output = Buffer.alloc(1024 * 1024 + 1)
     await nodeAssert.rejects(runner.run(request), /output/i)
