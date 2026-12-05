@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
       projectDelegationEnabled: true,
       projectDelegationWritesEnabled: false,
       projectDelegationMixedWritesEnabled: false,
+      projectDelegationStructuralPullEnabled: false,
     },
   },
   state: vi.fn(),
@@ -214,6 +215,7 @@ beforeEach(() => {
   mocks.settings.githubSync.projectDelegationEnabled = true
   mocks.settings.githubSync.projectDelegationWritesEnabled = false
   mocks.settings.githubSync.projectDelegationMixedWritesEnabled = false
+  mocks.settings.githubSync.projectDelegationStructuralPullEnabled = false
   mocks.authorized.mockImplementation((request, operation) => operation(scope))
   mocks.mutation.mockImplementation((request, operation) =>
     operation(scope, {
@@ -276,6 +278,17 @@ beforeEach(() => {
   mocks.head.mockResolvedValue(remoteCommit)
   mocks.reader.mockReturnValue(read)
   readBlob.mockResolvedValue(Buffer.from(newBytes))
+})
+
+it('keeps an ordinary existing editable pull on the legacy path with structural support enabled', async () => {
+  mocks.settings.githubSync.projectDelegationStructuralPullEnabled = true
+  expect(await applyDelegatedPull(authority, read)).toEqual({
+    lastSyncCommit: remoteCommit,
+    lastSyncVersion: 5,
+  })
+  expect(mocks.claim).toHaveBeenCalledTimes(1)
+  expect(mocks.verify).toHaveBeenCalledTimes(1)
+  expect(mocks.finish).toHaveBeenCalledTimes(1)
 })
 
 it('recovers only a checkpoint sealed by the real pull worker', async () => {

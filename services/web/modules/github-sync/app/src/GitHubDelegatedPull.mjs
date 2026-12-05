@@ -50,7 +50,7 @@ const inputSchema = z.strictObject({
 /** @typedef {import('./GitHubProjectDelegation.mjs').MutationAuthority} MutationAuthority */
 /** @typedef {import('./SyncStateManager.mjs').PendingPull} PendingPull */
 /** @typedef {import('./GitHubAppSnapshotReader.mjs').ReadSnapshotBlob} ReadSnapshotBlob */
-/** @typedef {(scope: Scope, baseCommit: string) => Promise<{snapshot: unknown, readBlob: ReadSnapshotBlob, readHead: () => Promise<string>}>} ReadVerifiedSnapshot */
+/** @typedef {(scope: Scope, baseCommit: string) => Promise<{snapshot: unknown, treeHeads?: unknown, readBlob: ReadSnapshotBlob, readHead: () => Promise<string>}>} ReadVerifiedSnapshot */
 /** @typedef {Awaited<ReturnType<typeof SyncStateManager.getProjectState>>} Link */
 /** @typedef {{lastSyncCommit: string, lastSyncVersion: number}} PullCheckpoint */
 /** @typedef {z.infer<typeof inputSchema>} PullRequest */
@@ -218,6 +218,61 @@ async function applyBoundPull(
   const proof = pullSnapshotSchema.safeParse(read.snapshot)
   if (!proof.success || proof.data.baseCommit !== lastSyncCommit)
     throw unsupported()
+  if (Settings.githubSync?.projectDelegationStructuralPullEnabled === true) {
+    const baseLeaves = new Map(
+      proof.data.base
+        .filter(entry => entry.type !== 'tree')
+        .map(entry => [entry.path, entry])
+    )
+    const remoteLeaves = new Map(
+      proof.data.remote
+        .filter(entry => entry.type !== 'tree')
+        .map(entry => [entry.path, entry])
+    )
+    const pathChange =
+      baseLeaves.size !== remoteLeaves.size ||
+      [...baseLeaves.keys()].some(path => !remoteLeaves.has(path))
+    let binaryChange = false
+    if (!pathChange) {
+      const changed = [...remoteLeaves.values()]
+        .filter(
+          entry =>
+            entry.type === 'blob' &&
+            baseLeaves.get(entry.path)?.sha !== entry.sha
+        )
+        .map(entry => entry.path)
+      if (changed.length) {
+        // This is a read-only routing observation, never authority. The
+        // structural worker independently proves the exact current target.
+        const targets = await captureImportTargets(projectId, changed)
+        binaryChange = changed.some(path => {
+          const target = targets.get('/' + path)
+          return target && 'fileId' in target
+        })
+      }
+    }
+    if (pathChange || binaryChange) {
+      const { applyStructuralPullUnderLease } =
+        await import('./GitHubDelegatedStructuralPull.mjs')
+      return withProjectAndOwnerMutationScope(
+        request,
+        async (scope, leases) => {
+          if (!sameScope(scope, initialScope)) throw unsupported()
+          return applyStructuralPullUnderLease({
+            projectId,
+            editorId,
+            scope,
+            leases,
+            baseline,
+            snapshot: proof.data,
+            treeHeads: read.treeHeads,
+            readBlob: read.readBlob,
+            readHead: read.readHead,
+          })
+        }
+      )
+    }
+  }
   const updates = changedDocuments(proof.data)
   const { remoteCommit } = proof.data
   const local = await HistoryManager.getProjectSnapshot(

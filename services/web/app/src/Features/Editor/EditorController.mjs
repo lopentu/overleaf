@@ -1,8 +1,10 @@
 import logger from '@overleaf/logger'
+import path from 'node:path'
 import OError from '@overleaf/o-error'
 import Metrics from '@overleaf/metrics'
 import ProjectEntityUpdateHandler from '../Project/ProjectEntityUpdateHandler.mjs'
 import { retirementEnabled } from '../Project/ProjectDocumentRetirementCoordinator.mjs'
+import { guardedFolderAddition } from '../Project/GuardedStructureWrite.mjs'
 import ProjectOptionsHandler from '../Project/ProjectOptionsHandler.mjs'
 import ProjectDetailsHandler from '../Project/ProjectDetailsHandler.mjs'
 import ProjectDeleter from '../Project/ProjectDeleter.mjs'
@@ -339,7 +341,25 @@ const EditorController = {
     )
   },
 
-  addFolder(projectId, folderId, folderName, source, userId, callback) {
+  addFolder(
+    projectId,
+    folderId,
+    folderName,
+    source,
+    userId,
+    expected,
+    callback
+  ) {
+    if (typeof expected === 'function') {
+      callback = expected
+      expected = undefined
+    }
+    let guard
+    try {
+      guard = guardedFolderAddition(expected, source)
+    } catch (err) {
+      return callback(err)
+    }
     folderName = folderName.trim()
     Metrics.inc('editor.add-folder')
     ProjectEntityUpdateHandler.addFolder(
@@ -347,6 +367,7 @@ const EditorController = {
       folderId,
       folderName,
       userId,
+      ...(guard ? [guard] : []),
       (err, folder, folderId) => {
         if (err) {
           OError.tag(err, 'could not add folder', {
@@ -517,8 +538,13 @@ const EditorController = {
     newName,
     userId,
     source,
+    expected,
     callback
   ) {
+    if (typeof expected === 'function') {
+      callback = expected
+      expected = undefined
+    }
     Metrics.inc('editor.rename-entity')
     ProjectEntityUpdateHandler.renameEntity(
       projectId,
@@ -527,6 +553,7 @@ const EditorController = {
       newName,
       userId,
       source,
+      ...(expected === undefined ? [] : [expected]),
       function (err) {
         if (err) {
           OError.tag(err, 'error renaming entity', {
@@ -557,8 +584,13 @@ const EditorController = {
     entityType,
     userId,
     source,
+    expected,
     callback
   ) {
+    if (typeof expected === 'function') {
+      callback = expected
+      expected = undefined
+    }
     Metrics.inc('editor.move-entity')
     ProjectEntityUpdateHandler.moveEntity(
       projectId,
@@ -567,6 +599,7 @@ const EditorController = {
       entityType,
       userId,
       source,
+      ...(expected === undefined ? [] : [expected]),
       function (err) {
         if (err) {
           OError.tag(err, 'error moving entity', {
@@ -582,6 +615,17 @@ const EditorController = {
           entityId,
           folderId
         )
+        if (
+          expected !== undefined &&
+          path.basename(expected.sourcePath) !== path.basename(expected.path)
+        ) {
+          EditorRealTimeController.emitToRoom(
+            projectId,
+            'reciveEntityRename',
+            entityId,
+            path.basename(expected.path)
+          )
+        }
         callback()
       }
     )

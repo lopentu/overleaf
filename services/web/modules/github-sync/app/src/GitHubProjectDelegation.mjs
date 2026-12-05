@@ -1,6 +1,7 @@
 // @ts-check
 import { randomUUID } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
+import { isDeepStrictEqual } from 'node:util'
 import OError from '@overleaf/o-error'
 import Settings from '@overleaf/settings'
 import { z } from 'zod'
@@ -574,9 +575,10 @@ async function runAuthorizedMutation(request, operation) {
  * @template T
  * @param {z.infer<typeof ownerSettlementRequest>} request
  * @param {(scope: AuthorizedInstallation, leases: OwnerSettlementAuthority) => Promise<T>} operation
+ * @param {boolean} [resume]
  * @returns {Promise<T>}
  */
-async function runAuthorizedOwnerSettlement(request, operation) {
+async function runAuthorizedOwnerScoped(request, operation, resume = false) {
   const parsed = ownerSettlementRequest.safeParse(request)
   if (!parsed.success) throw permissionDenied()
   const binding = Object.freeze(parsed.data)
@@ -592,12 +594,20 @@ async function runAuthorizedOwnerSettlement(request, operation) {
         initial.grant.ownerId !== ownerId
       )
         throw permissionDenied()
+      if (resume) {
+        requireStructuralResumeEnabled()
+        await currentOwnerLink(binding)
+      }
+      // As with delegated mutation, renewal must precede the credential lease.
+      const token = resume ? await getOwnerToken(ownerId) : null
       return TokenManager.withCredentialLease(ownerId, async owner => {
         const reauthorize = async () => {
+          if (resume) requireStructuralResumeEnabled()
           const { link, grant } = await readDispatchGrant(binding)
           requireNoPersonalMerge(link)
           const current = await currentProjectAccess(projectId)
           if (
+            (resume && !isDeepStrictEqual(grant, initial.grant)) ||
             link._id.toString() !== linkId ||
             grant.ownerId !== ownerId ||
             current.access.getOwnerId().toString() !== ownerId ||
@@ -614,13 +624,54 @@ async function runAuthorizedOwnerSettlement(request, operation) {
             revision: expectedRevision,
           }
         }
+        const scope = await reauthorize()
+        if (resume) {
+          if (!token) throw permissionDenied()
+          const budget = 10_250
+          const deadlines = await Promise.all([
+            project.assertHeldFor(budget),
+            owner.assertHeldFor(budget),
+          ])
+          const deadline = Math.min(...deadlines)
+          if (deadline - performance.now() < budget) throw permissionDenied()
+          await requirePersonalRepositoryWrite(token, scope)
+          if (
+            !isDeepStrictEqual(scope, await reauthorize()) ||
+            performance.now() >= deadline
+          )
+            throw permissionDenied()
+        }
         return operation(
-          await reauthorize(),
+          scope,
           Object.freeze({ project, owner, reauthorize, binding })
         )
       })
     }
   )
+}
+
+function requireStructuralResumeEnabled() {
+  if (
+    Settings.githubSync?.projectDelegationEnabled !== true ||
+    Settings.githubSync?.projectDelegationWritesEnabled !== true ||
+    Settings.githubSync?.projectDelegationStructuralPullEnabled !== true
+  )
+    throw permissionDenied()
+}
+
+/** @template T @param {z.infer<typeof ownerSettlementRequest>} request
+ * @param {(scope: AuthorizedInstallation, leases: OwnerSettlementAuthority) => Promise<T>} operation */
+function runAuthorizedOwnerSettlement(request, operation) {
+  return runAuthorizedOwnerScoped(request, operation)
+}
+
+/** New local effects demand an active unchanged grant, current owner and
+ * owner personal repository authority. Observation-only recovery is separate.
+ * @template T @param {z.infer<typeof ownerSettlementRequest>} request
+ * @param {(scope: AuthorizedInstallation, leases: OwnerSettlementAuthority) => Promise<T>} operation */
+function runAuthorizedOwnerStructuralResume(request, operation) {
+  requireStructuralResumeEnabled()
+  return runAuthorizedOwnerScoped(request, operation, true)
 }
 
 /**
@@ -907,6 +958,7 @@ export default {
   runAuthorized,
   runAuthorizedMutation,
   runAuthorizedOwnerSettlement,
+  runAuthorizedOwnerStructuralResume,
   runAuthorizedOwnerRecovery,
   runAuthorizedPersonalAppendRecovery,
   runWithPersonalAppendProjectLease,

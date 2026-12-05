@@ -1,5 +1,6 @@
 // @ts-check
 
+import assert from 'node:assert/strict'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import mongoose from 'mongoose'
 import { Project } from '../../../../app/src/models/Project.mjs'
@@ -131,6 +132,193 @@ function stubCollection() {
 
 describe('Web project document retirement persistence', function () {
   beforeEach(() => vi.restoreAllMocks())
+
+  it('claims exact delegated admission before writing a new durable retirement', async function () {
+    const { read, write } = stubCollection()
+    read.mockResolvedValue(null)
+    write.mockResolvedValue(null)
+    const guarded = {
+      ...intent,
+      requiresDelegatedAuthority: /** @type {const} */ (true),
+    }
+    const guardedRecord = {
+      ...preparedRecord(),
+      requiresDelegatedAuthority: /** @type {const} */ (true),
+    }
+    read.mockResolvedValueOnce(projectFixture())
+    const authorize = vi.fn(async () => {})
+    write.mockImplementationOnce(async (_filter, update) => {
+      expect(authorize).toHaveBeenCalledExactlyOnceWith(10_000, {
+        action: 'delete-doc',
+        phase: 'admission',
+        structureVersionBefore: 7,
+        path: intent.path,
+        entityType: 'doc',
+        entityId: owner.docId,
+        parentFolderId: intent.folderId,
+        version: owner.version,
+        operationId: owner.operationId,
+      })
+      expect(
+        !Array.isArray(update) && update.$set?.[operationPath]
+      ).toMatchObject({ requiresDelegatedAuthority: true })
+      return withPrepared(projectFixture(), guardedRecord)
+    })
+    expect(await prepareDocumentRetirement(guarded, authorize)).toMatchObject({
+      status: 'prepared',
+      retirement: { requiresDelegatedAuthority: true },
+    })
+    expect(write).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not admit an unauthorized guarded retirement or mutate after denied admission', async function () {
+    const { read, write } = stubCollection()
+    read.mockResolvedValue(null)
+    write.mockResolvedValue(null)
+    const guarded = {
+      ...intent,
+      requiresDelegatedAuthority: /** @type {const} */ (true),
+    }
+    await assert.rejects(prepareDocumentRetirement(guarded), /authority/i)
+    read.mockResolvedValueOnce(projectFixture())
+    const authorize = vi.fn(async () => {
+      throw new Error('denied admission')
+    })
+    await assert.rejects(
+      prepareDocumentRetirement(guarded, authorize),
+      /denied admission/
+    )
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('cannot commit a persisted guarded retirement without current authorization', async function () {
+    const { read, write } = stubCollection()
+    read.mockResolvedValue(null)
+    write.mockResolvedValue(null)
+    const guardedRecord = {
+      ...preparedRecord(),
+      requiresDelegatedAuthority: /** @type {const} */ (true),
+    }
+    read.mockResolvedValue(withPrepared(projectFixture(), guardedRecord))
+    expect(await commitDocumentRetirement(owner, owner)).toEqual({
+      status: 'conflict',
+    })
+    const authorize = vi.fn(async () => {
+      throw new Error('denied publication')
+    })
+    await assert.rejects(
+      commitDocumentRetirement(
+        owner,
+        { ...owner, docstoreRev: 5 },
+        deletedAt,
+        authorize
+      ),
+      /denied publication/
+    )
+    expect(write).not.toHaveBeenCalled()
+  })
+
+  it('never re-admits an already prepared guarded retirement and keeps a lost publish receipt exact', async function () {
+    const { read, write } = stubCollection()
+    const guarded = {
+      ...intent,
+      requiresDelegatedAuthority: /** @type {const} */ (true),
+    }
+    const guardedRecord = {
+      ...preparedRecord(),
+      requiresDelegatedAuthority: true,
+    }
+    const prepared = withPrepared(projectFixture(), guardedRecord)
+    const committed = withCommitted()
+    const guardedCommitted = {
+      ...committed,
+      documentRetirements: {
+        [owner.operationId]: {
+          ...committed.documentRetirements[owner.operationId],
+          requiresDelegatedAuthority: true,
+        },
+      },
+    }
+    read
+      .mockResolvedValueOnce(prepared)
+      .mockResolvedValueOnce(prepared)
+      .mockResolvedValueOnce(guardedCommitted)
+      .mockResolvedValueOnce(guardedCommitted)
+    const authorize = vi.fn(async () => {})
+    expect(await prepareDocumentRetirement(guarded, authorize)).toEqual({
+      status: 'conflict',
+    })
+    expect(authorize).not.toHaveBeenCalled()
+    write.mockRejectedValueOnce(
+      new Error('simulated lost guarded commit reply')
+    )
+    expect(
+      await commitDocumentRetirement(
+        owner,
+        { ...owner, docstoreRev: 5 },
+        deletedAt,
+        authorize
+      )
+    ).toMatchObject({
+      status: 'committed',
+      retirement: { requiresDelegatedAuthority: true },
+    })
+    expect(await commitDocumentRetirement(owner, owner)).toMatchObject({
+      status: 'committed',
+    })
+    expect(write).toHaveBeenCalledTimes(1)
+    expect(authorize).toHaveBeenCalledTimes(1)
+  })
+
+  it('binds the same exact delegated retirement identity and current authorization at final CAS publication', async function () {
+    const { read, write } = stubCollection()
+    read.mockResolvedValue(null)
+    write.mockResolvedValue(null)
+    const guardedRecord = {
+      ...preparedRecord(),
+      requiresDelegatedAuthority: true,
+    }
+    const prepared = withPrepared(projectFixture(), guardedRecord)
+    const committed = withCommitted()
+    const guardedCommitted = {
+      ...committed,
+      documentRetirements: {
+        [owner.operationId]: {
+          ...committed.documentRetirements[owner.operationId],
+          requiresDelegatedAuthority: true,
+        },
+      },
+    }
+    read.mockResolvedValueOnce(prepared)
+    const authorize = vi.fn(async () => {})
+    write.mockImplementationOnce(async filter => {
+      expect(filter[`${operationPath}.requiresDelegatedAuthority`]).toBe(true)
+      expect(authorize).toHaveBeenCalledExactlyOnceWith(10_000, {
+        action: 'delete-doc',
+        phase: 'publication',
+        structureVersionBefore: 7,
+        path: intent.path,
+        entityType: 'doc',
+        entityId: owner.docId,
+        parentFolderId: intent.folderId,
+        version: owner.version,
+        operationId: owner.operationId,
+      })
+      return guardedCommitted
+    })
+    expect(
+      await commitDocumentRetirement(
+        owner,
+        { ...owner, docstoreRev: 5 },
+        deletedAt,
+        authorize
+      )
+    ).toMatchObject({
+      status: 'committed',
+      retirement: { requiresDelegatedAuthority: true },
+    })
+    expect(write).toHaveBeenCalledTimes(1)
+  })
 
   it('commits the sealed document replacement with the original Git blob and file identity', async function () {
     const { read, write } = stubCollection()
@@ -498,6 +686,35 @@ describe('Web project document retirement persistence', function () {
     expect(
       await prepareDocumentRetirement({ ...intent, baseStructureVersion: null })
     ).toEqual({ status: 'conflict' })
+    expect(write).toHaveBeenCalledTimes(1)
+  })
+
+  it('reports a truly absent legacy structure version as null during guarded retirement admission', async function () {
+    const { read, write } = stubCollection()
+    const project = projectFixture()
+    delete project.version
+    const guarded = {
+      ...intent,
+      baseStructureVersion: null,
+      requiresDelegatedAuthority: /** @type {const} */ (true),
+    }
+    const record = { ...preparedRecord(null), requiresDelegatedAuthority: true }
+    const authorize = vi.fn(async () => {})
+    read.mockResolvedValueOnce(project)
+    write.mockImplementationOnce(async filter => {
+      expect(filter).toMatchObject({ version: { $exists: false } })
+      expect(authorize).toHaveBeenCalledWith(
+        10_000,
+        expect.objectContaining({
+          phase: 'admission',
+          structureVersionBefore: null,
+        })
+      )
+      return withPrepared(project, record)
+    })
+    expect(await prepareDocumentRetirement(guarded, authorize)).toMatchObject({
+      status: 'prepared',
+    })
     expect(write).toHaveBeenCalledTimes(1)
   })
 

@@ -32,6 +32,7 @@ const DocumentRetirementSchema = new Schema(
     path: { type: String, required: true },
     editorVersion: { type: Number, required: true },
     baseStructureVersion: { type: Number },
+    requiresDelegatedAuthority: { type: Boolean },
     phase: {
       type: String,
       enum: ['prepared', 'committed', 'aborted'],

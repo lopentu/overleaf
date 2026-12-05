@@ -105,6 +105,9 @@ repos:
           test/unit/src/DocumentUpdater/DocumentUpdaterHandler.test.mjs
           test/unit/src/Editor/EditorController.test.mjs
           test/unit/src/Project/ProjectEntityUpdateHandler.test.mjs
+          test/unit/src/Project/ProjectEntityMongoUpdateHandler.test.mjs
+          test/unit/src/Project/ProjectDocumentRetirement.test.mjs
+          test/unit/src/Project/ProjectDocumentRetirementCoordinator.test.mjs
           test/unit/src/ThirdPartyDataStore/UpdateMerger.test.mjs
         language: system
         pass_filenames: false

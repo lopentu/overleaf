@@ -116,6 +116,41 @@ Do not substitute that result for a successful production image build.
   Changes to the guarded document write also run blocking Web and document
   updater suites. These cover stale versions, older updater responses, and
   the existing editor path.
+  The delegated structural pull planner checks complete immutable Git trees
+  against exact saved/current History leaves and emits ordered regular-file
+  additions, replacements, deletions and unique unchanged-content moves.
+  Ambiguous rename pairs become deletion/addition; prefix/file-folder exchanges,
+  case collisions, special Git objects and modified executable modes refuse.
+  The default-off guarded dispatcher executes a bounded ordered schedule of
+  editable/binary additions, canonical editable updates, guarded document and
+  nonlinked binary deletions, ordinary binary replacements, identity-preserving
+  leaf moves and explicit parent-folder additions. Each step requires exact
+  live parent/target identities, immutable Git content, authority, a durable
+  dispatch ticket, and verified History and project structure checkpoints.
+  Folder-only steps preserve History and advance structure; existing-document
+  edits preserve structure. Editable deletion requires the normal durable
+  retirement receipt and deterministic operation ID. Binary replacement retains
+  ordinary new-ID and incremented-revision semantics with exact old ID absence.
+  Noncanonical editable encodings/line endings, document conversion, and
+  file-folder exchanges remain unsupported. The existing edit-only flow is
+  unchanged. V1 stored recovery journals remain readable.
+  Owner recovery confirms an already-dispatched exact effect or aborts a
+  never-dispatched unchanged attempt. It never replays an uncertain operation.
+  A confirmed nonempty prefix can be continued explicitly by the current
+  project owner from recovery controls. New tickets identify that owner as
+  the actual actor, require the original active unchanged grant and current
+  provider authority, and reprove the immutable base, head, tree and full
+  live prefix before continuing the same scheduler. The ordinary observation
+  path remains available after grant revocation. An unresolved uncertain
+  ticket, changed authority/ref/checkpoint, or unavailable history blocks
+  new effects. Larger schedules may exceed the finite owner credential lease;
+  a fresh explicit resume may continue another fully verified prefix.
+  Aborting does not assert that unpublished docstore/blob staging never
+  occurred; ordinary storage cleanup remains separate and no uncertain
+  referenced entity is deleted by recovery.
+  The structural gate also requires the existing delegated writes gate, and
+  no deployment configuration enables it. Isolated browser and actual scoped
+  provider acceptance are required before enabling it.
 - Behavioral regressions: comment deletion permissions, chat API contracts,
   linked-file controllers/creation, plan telemetry, GitHub state, admin actions
   and template settings, including the admin all-project recovery endpoint. Unit tests do not replace actual migration or sandbox

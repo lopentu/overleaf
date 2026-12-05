@@ -743,6 +743,157 @@ describe('GitHub project sync access', function () {
     expect(fetchMock.callHistory.called(`${projectUrl}/merge`)).to.equal(false)
   })
 
+  it('requires explicit observation before exposing verified structural resume and never retries implicitly', async function () {
+    const recovery = `${projectUrl}/delegation/recovery`
+    const attempt = {
+      direction: 'incoming',
+      attemptId: '3aec54b7-9acb-4d4d-a692-d2f133742792',
+      expectedRevision: grantRevision,
+    }
+    const prefix = 'a'.repeat(64),
+      nextPrefix = 'b'.repeat(64),
+      linkId = 'd'.repeat(24)
+    let structural = {
+      attemptId: attempt.attemptId,
+      expectedRevision: grantRevision,
+      linkId,
+      intentDigest: 'c'.repeat(64),
+      prefixDigest: prefix,
+      verifiedCount: 1,
+      dispatchedCount: 2,
+      totalCount: 4,
+      remainingCount: 2,
+      pendingTicket: true,
+      canResume: false,
+    }
+    let checked = false
+    fetchMock.get(`${projectUrl}/state`, {
+      ...projectSyncState,
+      capability: {
+        personal: 'ready',
+        delegated: null,
+        manage: { revision: grantRevision, editorIds: [], mixedRecovery: true },
+      },
+    })
+    fetchMock.get(`${projectUrl}/merge/overview`, emptyPreview)
+    fetchMock.get(
+      recovery,
+      () => ({ attempts: [attempt], structural, personalSyncInFlight: false }),
+      { name: 'structural-preview' }
+    )
+    fetchMock.post(
+      recovery,
+      () => {
+        if (!checked) {
+          checked = true
+          structural = {
+            ...structural,
+            prefixDigest: nextPrefix,
+            verifiedCount: 2,
+            pendingTicket: false,
+            canResume: true,
+          }
+          return 409
+        }
+        return { outcome: 'settled' }
+      },
+      { name: 'structural-action' }
+    )
+    renderGitSyncModal()
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Manage editor access' })
+    )
+    const check = await screen.findByRole('button', {
+      name: t('github_sync_structural_recovery_check'),
+    })
+    const resumeName = t('github_sync_structural_recovery_resume', { count: 2 })
+    expect(screen.queryByRole('button', { name: resumeName })).to.equal(null)
+    expect(fetchMock.callHistory.called('structural-action')).to.equal(false)
+    fireEvent.click(check)
+    const resume = await screen.findByRole('button', { name: resumeName })
+    expect(
+      fetchMock.callHistory.lastCall('structural-action')?.options?.body
+    ).to.equal(JSON.stringify(attempt))
+    expect(fetchMock.callHistory.calls('structural-action')).to.have.length(1)
+    fireEvent.click(resume)
+    await screen.findByText(t('github_sync_structural_recovery_settled'))
+    expect(
+      fetchMock.callHistory.lastCall('structural-action')?.options?.body
+    ).to.equal(
+      JSON.stringify({
+        direction: 'structural-resume',
+        attemptId: attempt.attemptId,
+        expectedRevision: grantRevision,
+        linkId,
+        prefixDigest: nextPrefix,
+      })
+    )
+    expect(fetchMock.callHistory.calls('structural-action')).to.have.length(2)
+    expect(fetchMock.callHistory.called(`${projectUrl}/merge`)).to.equal(false)
+  })
+
+  it('shows only the observation action when a structural prefix cannot be resumed', async function () {
+    const recovery = `${projectUrl}/delegation/recovery`
+    const attempt = {
+      direction: 'incoming',
+      attemptId: '3aec54b7-9acb-4d4d-a692-d2f133742792',
+      expectedRevision: grantRevision,
+    }
+    fetchMock.get(`${projectUrl}/state`, {
+      ...projectSyncState,
+      capability: {
+        personal: 'ready',
+        delegated: null,
+        manage: { revision: grantRevision, editorIds: [], mixedRecovery: true },
+      },
+    })
+    fetchMock.get(`${projectUrl}/merge/overview`, emptyPreview)
+    fetchMock.get(recovery, {
+      attempts: [attempt],
+      structural: {
+        ...attempt,
+        linkId: 'd'.repeat(24),
+        intentDigest: 'a'.repeat(64),
+        prefixDigest: 'b'.repeat(64),
+        verifiedCount: 1,
+        dispatchedCount: 1,
+        totalCount: 3,
+        remainingCount: 2,
+        pendingTicket: false,
+        canResume: false,
+      },
+      personalSyncInFlight: false,
+    })
+    fetchMock.post(
+      recovery,
+      { outcome: 'settled' },
+      { name: 'structural-observe-only' }
+    )
+    renderGitSyncModal()
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Manage editor access' })
+    )
+    await screen.findByText(
+      t('github_sync_structural_recovery_observation_only')
+    )
+    expect(
+      screen.queryByRole('button', {
+        name: t('github_sync_structural_recovery_resume', { count: 2 }),
+      })
+    ).to.equal(null)
+    const check = await screen.findByRole('button', {
+      name: t('github_sync_structural_recovery_check'),
+    })
+    expect(fetchMock.callHistory.called('structural-observe-only')).to.equal(
+      false
+    )
+    fireEvent.click(check)
+    await screen.findByText(t('github_sync_structural_recovery_settled'))
+    expect(
+      fetchMock.callHistory.lastCall('structural-observe-only')?.options?.body
+    ).to.equal(JSON.stringify(attempt))
+  })
+
   it('recovers a personal append from the connection screen without a delegation revision', async function () {
     const user = userEvent.setup()
     let settled = false

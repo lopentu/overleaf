@@ -67,6 +67,9 @@ describe('UpdateMerger :', function () {
     ctx.EditorController = {
       promises: {
         deleteEntityWithPath: sinon.stub().resolves(new ObjectId()),
+        moveEntity: sinon.stub().resolves(),
+        addFolder: sinon.stub().resolves(),
+        renameEntity: sinon.stub().resolves(),
         upsertDocWithPath: sinon
           .stub()
           .resolves({ doc: ctx.doc, folder: ctx.folder }),
@@ -138,6 +141,256 @@ describe('UpdateMerger :', function () {
   })
 
   describe('guarded GitHub writes', function () {
+    it('returns a guarded binary replacement actual new identity, rev and hash', async function (ctx) {
+      ctx.file.hash = 'b'.repeat(40)
+      ctx.file.rev = 5
+      const guard = {
+        replace: true,
+        path: ctx.existingFilePath,
+        fileId: String(new ObjectId()),
+        parentFolderId: String(ctx.folder._id),
+        rev: 4,
+        oldContentHash: 'a'.repeat(40),
+        newContentHash: ctx.file.hash,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: true,
+        encoding: 'binary',
+      })
+      const result = await ctx.UpdateMerger.promises._mergeUpdate(
+        ctx.userId,
+        ctx.projectId,
+        ctx.existingFilePath,
+        ctx.fsPath,
+        'github',
+        guard
+      )
+      expect(
+        ctx.EditorController.promises.upsertFileWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        ctx.existingFilePath,
+        ctx.fsPath,
+        null,
+        'github',
+        ctx.userId,
+        guard
+      )
+      expect(result).to.deep.equal({
+        projectId: ctx.projectId,
+        entityType: 'file',
+        entityId: ctx.file._id,
+        rev: 5,
+        folderId: ctx.folder._id,
+        contentHash: ctx.file.hash,
+      })
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
+    })
+
+    it('creates exactly one guarded folder through the ordinary addFolder adapter', async function (ctx) {
+      const guard = {
+        vacant: true,
+        path: '/folder/new-folder',
+        folderId: String(ctx.folder._id),
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.EditorController.promises.addFolder.resolves(ctx.folder)
+      const result = await ctx.UpdateMerger.promises.createGuardedFolder(
+        ctx.userId,
+        ctx.projectId,
+        'github',
+        guard
+      )
+      expect(
+        ctx.EditorController.promises.addFolder
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        guard.folderId,
+        'new-folder',
+        'github',
+        ctx.userId,
+        guard
+      )
+      expect(result).to.equal(ctx.folder)
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
+      await assert.rejects(
+        ctx.UpdateMerger.promises.createGuardedFolder(
+          ctx.userId,
+          ctx.projectId,
+          'editor',
+          guard
+        ),
+        /guarded structural/i
+      )
+    })
+
+    it('uses ordinary rename or move with an exact guarded leaf without authorizing prematurely', async function (ctx) {
+      const guard = {
+        sourcePath: '/folder/a.tex',
+        path: '/folder/b.tex',
+        entityType: 'doc',
+        entityId: String(ctx.doc._id),
+        sourceParentFolderId: String(ctx.folder._id),
+        parentFolderId: String(ctx.folder._id),
+        versionOrRev: 1,
+        contentHash: 'a'.repeat(40),
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      await ctx.UpdateMerger.promises.moveUpdate(
+        ctx.userId,
+        ctx.projectId,
+        'github',
+        guard
+      )
+      expect(
+        ctx.EditorController.promises.renameEntity
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        guard.entityId,
+        'doc',
+        'b.tex',
+        ctx.userId,
+        'github',
+        guard
+      )
+      const crossParent = {
+        ...guard,
+        path: '/other/b.tex',
+        parentFolderId: String(new ObjectId()),
+      }
+      await ctx.UpdateMerger.promises.moveUpdate(
+        ctx.userId,
+        ctx.projectId,
+        'github',
+        crossParent
+      )
+      expect(
+        ctx.EditorController.promises.moveEntity
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        guard.entityId,
+        crossParent.parentFolderId,
+        'doc',
+        ctx.userId,
+        'github',
+        crossParent
+      )
+      expect(guard.authorizeStructureWrite).not.to.have.been.called
+      await assert.rejects(
+        ctx.UpdateMerger.promises.moveUpdate(
+          ctx.userId,
+          ctx.projectId,
+          'editor',
+          guard
+        ),
+        /guarded structural/i
+      )
+    })
+
+    it('forwards the exact guarded vacancy without authorizing before publication', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        vacant: true,
+        path: ctx.docPath,
+        folderId: ctx.folder._id.toString(),
+        authorizeStructureWrite,
+      }
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: false,
+        encoding: 'utf-8',
+      })
+      await ctx.UpdateMerger.promises._mergeUpdate(
+        ctx.userId,
+        ctx.projectId,
+        ctx.docPath,
+        ctx.fsPath,
+        'github',
+        expected
+      )
+      expect(
+        ctx.EditorController.promises.upsertDocWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        ctx.docPath,
+        ctx.docLines,
+        'github',
+        ctx.userId,
+        expected
+      )
+      expect(
+        ctx.FileTypeManager.promises.getType
+      ).to.have.been.calledWithExactly(ctx.docPath, ctx.fsPath, null)
+      expect(authorizeStructureWrite).not.to.have.been.called
+    })
+
+    it('refuses a guarded file deletion passed as an ordinary update', async function (ctx) {
+      const expected = {
+        fileId: ctx.file._id.toString(),
+        rev: ctx.file.rev,
+        contentHash: 'a'.repeat(40),
+        path: ctx.filePath,
+        authorizeStructureWrite: sinon.stub().resolves(),
+      }
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: true,
+        encoding: null,
+      })
+      await assert.rejects(
+        ctx.UpdateMerger.promises._mergeUpdate(
+          ctx.userId,
+          ctx.projectId,
+          ctx.filePath,
+          ctx.fsPath,
+          'github',
+          expected
+        ),
+        /guarded structural/i
+      )
+      expect(ctx.EditorController.promises.upsertFileWithPath).not.to.have.been
+        .called
+    })
+
+    it('passes a guarded document retirement through the ordinary delete adapter without consuming authority', async function (ctx) {
+      const authorizeStructureWrite = sinon.stub().resolves()
+      const expected = {
+        path: ctx.docPath,
+        docId: ctx.doc._id.toString(),
+        version: 0,
+        operationId: '92788a13-507e-4311-b3fd-2fe27a554cf6',
+        authorizeStructureWrite,
+      }
+      await ctx.UpdateMerger.promises.deleteUpdate(
+        ctx.userId,
+        ctx.projectId,
+        ctx.docPath,
+        'github',
+        expected
+      )
+      expect(
+        ctx.EditorController.promises.deleteEntityWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        ctx.docPath,
+        'github',
+        ctx.userId,
+        expected
+      )
+      expect(authorizeStructureWrite).not.to.have.been.called
+      await assert.rejects(
+        ctx.UpdateMerger.promises.deleteUpdate(
+          ctx.userId,
+          ctx.projectId,
+          ctx.docPath,
+          'github',
+          { ...expected, operationId: 'not-a-ticket' }
+        ),
+        /guarded structural/i
+      )
+      expect(ctx.EditorController.promises.deleteEntityWithPath).to.have.been
+        .calledOnce
+    })
+
     it('preserves the guard through the text-file adapter', async function (ctx) {
       const expected = { docId: ctx.doc._id.toString(), version: 0 }
       ctx.FileTypeManager.promises.getType.resolves({
@@ -206,6 +459,50 @@ describe('UpdateMerger :', function () {
       )
       expect(ctx.EditorController.promises.upsertFileWithPath).not.to.have.been
         .called
+    })
+
+    it('refuses a mismatched V2 editable canonical hash before conditional publication', async function (ctx) {
+      const authorizeWrite = sinon.stub().resolves()
+      ctx.FileTypeManager.promises.getType.resolves({
+        binary: false,
+        encoding: 'utf-8',
+      })
+      const expected = {
+        docId: ctx.doc._id.toString(),
+        version: 0,
+        authorizeWrite,
+        expectedContentHash: 'a'.repeat(40),
+      }
+      const args = [
+        ctx.userId,
+        ctx.projectId,
+        ctx.docPath,
+        ctx.fsPath,
+        'github',
+      ]
+      await assert.rejects(
+        ctx.UpdateMerger.promises._mergeUpdate(...args, expected),
+        /canonical content/i
+      )
+      expect(ctx.EditorController.promises.upsertDocWithPath).not.to.have.been
+        .called
+      expect(authorizeWrite).not.to.have.been.called
+      const actual = blobHashFromString(ctx.docLines.join('\n'))
+      const result = await ctx.UpdateMerger.promises._mergeUpdate(...args, {
+        ...expected,
+        expectedContentHash: actual,
+      })
+      expect(result.contentHash).to.equal(actual)
+      expect(
+        ctx.EditorController.promises.upsertDocWithPath
+      ).to.have.been.calledWithExactly(
+        ctx.projectId,
+        ctx.docPath,
+        ctx.docLines,
+        'github',
+        ctx.userId,
+        { docId: expected.docId, version: 0, authorizeWrite }
+      )
     })
 
     it('returns the hash of normalized editable bytes for the GitHub comparison', async function (ctx) {

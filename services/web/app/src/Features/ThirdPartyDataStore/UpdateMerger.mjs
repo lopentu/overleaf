@@ -1,4 +1,5 @@
 import { callbackify } from 'node:util'
+import path from 'node:path'
 import _ from 'lodash'
 import fsPromises from 'node:fs/promises'
 import fs from 'node:fs'
@@ -8,6 +9,14 @@ import { blobHashFromString } from 'overleaf-editor-core/lib/blob_utils.js'
 import EditorController from '../Editor/EditorController.mjs'
 import FileTypeManager from '../Uploads/FileTypeManager.mjs'
 import ProjectEntityHandler from '../Project/ProjectEntityHandler.mjs'
+import {
+  guardedAddition,
+  guardedFolderAddition,
+  guardedFileReplacement,
+  guardedDeletion,
+  guardedMove,
+  guardedStructureChanged,
+} from '../Project/GuardedStructureWrite.mjs'
 import crypto from 'node:crypto'
 import Settings from '@overleaf/settings'
 import { pipeline } from 'node:stream/promises'
@@ -87,11 +96,16 @@ async function _determineFileType(path, fsPath, existingFileType) {
 }
 
 /** @typedef {import('../DocumentUpdater/DocumentUpdaterHandler.mjs').AuthorizeDocumentWrite} AuthorizeDocumentWrite */
-/** @typedef {{docId: string, version: number, authorizeWrite?: AuthorizeDocumentWrite}} ExpectedDocument */
+/** @typedef {{docId: string, version: number, authorizeWrite?: AuthorizeDocumentWrite, expectedContentHash?: string}} ExpectedDocument */
 /** @typedef {ExpectedDocument & {operationId: string, sourceCommit: string, blobHash: string}} ExpectedDocumentReplacement */
 /** @typedef {{fileId: string, rev: number | undefined}} ExpectedFile */
+/** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedAddition} GuardedAddition */
+/** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedFileDeletion} GuardedFileDeletion */
+/** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedDocumentDeletion} GuardedDocumentDeletion */
 /** @typedef {ExpectedDocument | ExpectedDocumentReplacement | ExpectedFile | null} ExpectedEntity */
-/** @typedef {(ExpectedDocument & {operationId?: string}) | ExpectedFile} ExpectedDeletion */
+/** @typedef {import('../Project/GuardedStructureWrite.mjs').GuardedFileReplacement} GuardedFileReplacement */
+/** @typedef {ExpectedEntity | GuardedAddition | GuardedFileReplacement} ExpectedUpdate */
+/** @typedef {(ExpectedDocument & {operationId?: string}) | ExpectedFile | GuardedFileDeletion | GuardedDocumentDeletion} ExpectedDeletion */
 
 /**
  * @param {ExpectedDocument | ExpectedDocumentReplacement} target
@@ -121,7 +135,7 @@ function hasGuardedBinaryReplacement(target) {
  * @param {string} path
  * @param {string} fsPath
  * @param {string} source
- * @param {ExpectedEntity} [expectedEntity] null requires an unused path
+ * @param {ExpectedUpdate} [expectedEntity] null requires an unused path
  */
 async function _mergeUpdate(
   userId,
@@ -131,11 +145,15 @@ async function _mergeUpdate(
   source,
   expectedEntity
 ) {
+  const binaryReplacement = guardedFileReplacement(expectedEntity, path, source)
+  const vacancy = binaryReplacement
+    ? null
+    : guardedAddition(expectedEntity, path, source)
   const expectedDocument = expectedEntity && 'docId' in expectedEntity
   let existingFileType
   if (expectedEntity === undefined) {
     existingFileType = await _findExistingFileType(projectId, path)
-  } else if (expectedEntity === null) {
+  } else if (expectedEntity === null || vacancy) {
     existingFileType = null
   } else {
     existingFileType = expectedDocument ? 'doc' : 'file'
@@ -144,6 +162,19 @@ async function _mergeUpdate(
   const authorizeWrite = expectedDocument
     ? expectedEntity.authorizeWrite
     : undefined
+  const expectedContentHash = expectedDocument
+    ? expectedEntity.expectedContentHash
+    : undefined
+  if (
+    expectedContentHash !== undefined &&
+    (source !== 'github' ||
+      typeof authorizeWrite !== 'function' ||
+      fileType !== 'doc')
+  ) {
+    throw new OError('Guarded GitHub editable canonical content changed', {
+      status: 409,
+    })
+  }
   if (authorizeWrite !== undefined && fileType !== 'doc') {
     throw new OError(
       'Authorized GitHub updates require existing editable documents',
@@ -176,6 +207,14 @@ async function _mergeUpdate(
       userId,
       expectedEntity
     )
+    if (
+      binaryReplacement &&
+      (file.hash !== binaryReplacement.newContentHash ||
+        file.rev !== binaryReplacement.rev + 1 ||
+        String(file._id) === binaryReplacement.fileId ||
+        String(folder._id) !== binaryReplacement.parentFolderId)
+    )
+      throw guardedStructureChanged()
     if (replacement && file.hash !== replacement.blobHash) {
       throw new OError(
         'The binary replacement did not match the GitHub blob.',
@@ -190,7 +229,9 @@ async function _mergeUpdate(
       entityId: file._id,
       rev: file.rev,
       folderId: folder._id,
-      ...(replacement ? { contentHash: file.hash } : {}),
+      ...(replacement || vacancy || binaryReplacement
+        ? { contentHash: file.hash }
+        : {}),
     }
   } else if (fileType === 'doc') {
     const { doc, folder, contentHash } = await _processDoc(
@@ -204,6 +245,9 @@ async function _mergeUpdate(
             docId: expectedEntity.docId,
             version: expectedEntity.version,
             ...(authorizeWrite === undefined ? {} : { authorizeWrite }),
+            ...(expectedContentHash === undefined
+              ? {}
+              : { expectedContentHash }),
           }
         : expectedEntity
     )
@@ -228,6 +272,7 @@ async function _mergeUpdate(
  * @param {ExpectedDeletion} [expectedEntity]
  */
 async function deleteUpdate(userId, projectId, path, source, expectedEntity) {
+  guardedDeletion(expectedEntity, path, source)
   try {
     return await EditorController.promises.deleteEntityWithPath(
       projectId,
@@ -254,6 +299,24 @@ async function _processDoc(
   expectedDocument
 ) {
   const docLines = await _readFileIntoTextArray(fsPath)
+  const contentHash =
+    expectedDocument === undefined
+      ? undefined
+      : blobHashFromString(docLines.join('\n'))
+  let conditional = expectedDocument
+  if (expectedDocument && 'expectedContentHash' in expectedDocument) {
+    const { expectedContentHash, ...documentGuard } = expectedDocument
+    if (
+      source !== 'github' ||
+      typeof documentGuard.authorizeWrite !== 'function' ||
+      expectedContentHash !== contentHash
+    ) {
+      throw new OError('Guarded GitHub editable canonical content changed', {
+        status: 409,
+      })
+    }
+    conditional = documentGuard
+  }
   logger.debug({ docLines }, 'processing doc update from tpds')
   const result = await EditorController.promises.upsertDocWithPath(
     projectId,
@@ -261,10 +324,10 @@ async function _processDoc(
     docLines,
     source,
     userId,
-    ...(expectedDocument !== undefined ? [expectedDocument] : [])
+    ...(conditional !== undefined ? [conditional] : [])
   )
   if (expectedDocument === undefined) return result
-  return { ...result, contentHash: blobHashFromString(docLines.join('\n')) }
+  return { ...result, contentHash }
 }
 
 async function _processFile(
@@ -305,6 +368,50 @@ async function createFolder(projectId, path, userId) {
   return folder
 }
 
+// Explicit single folder creation. Git does not track empty directories;
+// the structural journal must claim each parent separately, never recurse.
+/** @param {string} userId @param {string} projectId @param {string} source @param {import('../Project/GuardedStructureWrite.mjs').GuardedAddition} expected */
+async function createGuardedFolder(userId, projectId, source, expected) {
+  const guard = guardedFolderAddition(expected, source)
+  if (!guard) throw guardedStructureChanged()
+  return EditorController.promises.addFolder(
+    projectId,
+    guard.folderId,
+    path.basename(guard.path),
+    source,
+    userId,
+    guard
+  )
+}
+
+// This entry point is server-internal and requires a guarded existing leaf.
+// Keep the ordinary editor notification and project history path.
+/** @param {string} userId @param {string} projectId @param {string} source @param {import('../Project/GuardedStructureWrite.mjs').GuardedMove} expected */
+async function moveUpdate(userId, projectId, source, expected) {
+  const guard = guardedMove(expected, source)
+  if (!guard) throw guardedStructureChanged()
+  if (guard.sourceParentFolderId === guard.parentFolderId) {
+    return EditorController.promises.renameEntity(
+      projectId,
+      guard.entityId,
+      guard.entityType,
+      path.basename(guard.path),
+      userId,
+      source,
+      guard
+    )
+  }
+  return EditorController.promises.moveEntity(
+    projectId,
+    guard.entityId,
+    guard.parentFolderId,
+    guard.entityType,
+    userId,
+    source,
+    guard
+  )
+}
+
 export default {
   mergeUpdate: callbackify(mergeUpdate),
   _mergeUpdate: callbackify(_mergeUpdate),
@@ -315,6 +422,8 @@ export default {
     _mergeUpdate, // applies a previously staged update
     writeUpdateToDisk,
     deleteUpdate,
+    moveUpdate,
     createFolder,
+    createGuardedFolder,
   },
 }

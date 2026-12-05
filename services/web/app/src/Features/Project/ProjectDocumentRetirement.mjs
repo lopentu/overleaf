@@ -2,6 +2,12 @@
 
 import mongoose from 'mongoose'
 import { Project } from '../../models/Project.mjs'
+import {
+  observedStructureVersion,
+  structureWriteBudgetMs,
+} from './GuardedStructureWrite.mjs'
+
+/** @typedef {import('./GuardedStructureWrite.mjs').AuthorizeStructureWrite} AuthorizeStructureWrite */
 
 const { ObjectId } = mongoose.Types
 
@@ -10,12 +16,12 @@ const { ObjectId } = mongoose.Types
 /** @typedef {{projectId: string, docId: string, operationId: string, version: number}} RetirementOwner */
 /** @typedef {{sourceCommit: string, fileId: string, hash: string, name: string, created: Date}} RetirementReplacement */
 /** @typedef {Omit<RetirementReplacement, 'fileId'> & {fileId: BsonObjectId}} StoredReplacement */
-/** @typedef {RetirementOwner & {folderId: string, path: string, baseStructureVersion: number | null, userId: string, completedAt?: Date, replacement?: RetirementReplacement}} RetirementIntent */
+/** @typedef {RetirementOwner & {folderId: string, path: string, baseStructureVersion: number | null, userId: string, completedAt?: Date, replacement?: RetirementReplacement, requiresDelegatedAuthority?: true}} RetirementIntent */
 /** @typedef {RetirementIntent & {committedStructureVersion: number, deletedAt: Date, docstoreRev?: number}} CommittedRetirement */
 /** @typedef {{status: 'prepared', retirement: RetirementIntent} | {status: 'committed', retirement: CommittedRetirement} | {status: 'aborted', retirement: RetirementIntent} | {status: 'missing' | 'unknown' | 'conflict'}} RetirementResult */
 /** @typedef {{_id: BsonObjectId, name: string}} TreeEntity */
 /** @typedef {TreeEntity & {folders?: (TreeFolder | null)[], docs?: (TreeEntity | null)[]}} TreeFolder */
-/** @typedef {{docId: BsonObjectId, folderId: BsonObjectId, userId: BsonObjectId, path: string, editorVersion: number, baseStructureVersion: number | null, phase: 'prepared' | 'committed' | 'aborted', committedStructureVersion?: number, deletedAt?: Date, completedAt?: Date, replacement?: StoredReplacement, docstoreRev?: number}} StoredRetirement */
+/** @typedef {{docId: BsonObjectId, folderId: BsonObjectId, userId: BsonObjectId, path: string, editorVersion: number, baseStructureVersion: number | null, phase: 'prepared' | 'committed' | 'aborted', committedStructureVersion?: number, deletedAt?: Date, completedAt?: Date, replacement?: StoredReplacement, docstoreRev?: number, requiresDelegatedAuthority?: boolean}} StoredRetirement */
 /** @typedef {{_id: BsonObjectId, rootFolder?: (TreeFolder | null)[], version?: number, rootDoc_id?: BsonObjectId, mainBibliographyDoc_id?: BsonObjectId, documentRetirements?: Record<string, StoredRetirement>, activeDocumentRetirement?: string}} ProjectSnapshot */
 /** @typedef {import('mongoose').FilterQuery<ProjectSnapshot>} ProjectFilter */
 /** @typedef {import('mongoose').UpdateQuery<ProjectSnapshot>} ProjectUpdate */
@@ -93,6 +99,7 @@ function sameIntent(first, second) {
     first.userId === second.userId &&
     first.path === second.path &&
     first.baseStructureVersion === second.baseStructureVersion &&
+    first.requiresDelegatedAuthority === second.requiresDelegatedAuthority &&
     // Upload retries produce new provisional file IDs. Reuse the file identity
     // already recorded for the same source commit, path and blob.
     first.replacement?.sourceCommit === second.replacement?.sourceCommit &&
@@ -121,8 +128,10 @@ function resolveReceipt(project, owner) {
     return { status: 'conflict' }
   }
   if (
-    stored.baseStructureVersion !== null &&
-    !isRevision(stored.baseStructureVersion)
+    (stored.baseStructureVersion !== null &&
+      !isRevision(stored.baseStructureVersion)) ||
+    (stored.requiresDelegatedAuthority !== undefined &&
+      stored.requiresDelegatedAuthority !== true)
   ) {
     return { status: 'unknown' }
   }
@@ -130,7 +139,11 @@ function resolveReceipt(project, owner) {
     ...stored.replacement,
     fileId: stored.replacement.fileId.toHexString(),
   }
-  if (replacement && !validReplacement(replacement, owner.docId)) {
+  if (
+    replacement &&
+    (!validReplacement(replacement, owner.docId) ||
+      stored.requiresDelegatedAuthority === true)
+  ) {
     return { status: 'unknown' }
   }
   const retirement = {
@@ -142,6 +155,9 @@ function resolveReceipt(project, owner) {
     path: stored.path,
     userId: stored.userId.toHexString(),
     baseStructureVersion: stored.baseStructureVersion,
+    ...(stored.requiresDelegatedAuthority === true
+      ? /** @type {const} */ ({ requiresDelegatedAuthority: true })
+      : {}),
     ...(replacement ? { replacement } : {}),
     ...(stored.completedAt instanceof Date && {
       completedAt: stored.completedAt,
@@ -237,8 +253,14 @@ async function loadProject(owner, includeTree) {
   )
 }
 
-/** @param {RetirementOwner} owner @param {ProjectFilter} filter @param {ProjectUpdate} update @param {'prepare' | 'commit' | 'abort'} action @returns {Promise<RetirementResult>} */
-async function persistRetirement(owner, filter, update, action) {
+/** @param {RetirementOwner} owner @param {ProjectFilter} filter @param {ProjectUpdate} update @param {'prepare' | 'commit' | 'abort'} action @param {boolean} [guarded] @returns {Promise<RetirementResult>} */
+async function persistRetirement(
+  owner,
+  filter,
+  update,
+  action,
+  guarded = false
+) {
   /** @param {RetirementResult} result */
   const confirmsOutcome = result =>
     result.status === 'committed' ||
@@ -251,6 +273,7 @@ async function persistRetirement(owner, filter, update, action) {
         new: true,
         fields: receiptProjection,
         writeConcern: { w: 'majority' },
+        ...(guarded ? { maxTimeMS: 3_000 } : {}),
       })
         .lean()
         .exec()
@@ -306,9 +329,41 @@ export async function readActiveDocumentRetirement(projectId) {
   return state
 }
 
-/** Record the intent before fencing the live writer. @param {RetirementIntent} intent @returns {Promise<RetirementResult>} */
-export async function prepareDocumentRetirement(intent) {
+/** @param {RetirementIntent} intent @param {'admission' | 'publication'} phase @param {AuthorizeStructureWrite} authorize @param {number | null} structureVersionBefore */
+async function authorizeRetirement(
+  intent,
+  phase,
+  authorize,
+  structureVersionBefore
+) {
+  // The candidate operation ID is the caller's already planned durable ticket.
+  // Reauthorization at publication must check the same dispatched ticket.
+  await authorize(
+    structureWriteBudgetMs,
+    Object.freeze({
+      action: 'delete-doc',
+      structureVersionBefore,
+      phase,
+      path: intent.path,
+      entityType: 'doc',
+      entityId: intent.docId,
+      parentFolderId: intent.folderId,
+      version: intent.version,
+      operationId: intent.operationId,
+    })
+  )
+}
+
+/** Record the intent before fencing the live writer. @param {RetirementIntent} intent @param {AuthorizeStructureWrite} [authorize] @returns {Promise<RetirementResult>} */
+export async function prepareDocumentRetirement(intent, authorize) {
   validateOwner(intent)
+  const guarded = intent.requiresDelegatedAuthority === true
+  if (
+    (intent.requiresDelegatedAuthority !== undefined && !guarded) ||
+    (authorize !== undefined) !== guarded ||
+    (guarded && (typeof authorize !== 'function' || intent.replacement))
+  )
+    throw new Error('Invalid delegated retirement authority')
   if (
     !isId(intent.folderId) ||
     !isId(intent.userId) ||
@@ -324,8 +379,16 @@ export async function prepareDocumentRetirement(intent) {
   if (project === undefined) return { status: 'unknown' }
   if (project === null) return { status: 'missing' }
   const prior = resolveReceipt(project, intent)
-  if ('retirement' in prior)
-    return sameIntent(prior.retirement, intent) ? prior : { status: 'conflict' }
+  if ('retirement' in prior) {
+    // A previous guarded dispatch is not a new admission, even if the stored
+    // prepared identity matches. Recovery can settle its exact known outcome.
+    if (
+      !sameIntent(prior.retirement, intent) ||
+      (guarded && prior.status === 'prepared')
+    )
+      return { status: 'conflict' }
+    return prior
+  }
   if (prior.status !== 'missing') return prior
   const target = locateDocument(project, intent)
   if (!target || project.version !== (intent.baseStructureVersion ?? undefined))
@@ -339,6 +402,7 @@ export async function prepareDocumentRetirement(intent) {
     editorVersion: intent.version,
     baseStructureVersion: intent.baseStructureVersion,
     phase: 'prepared',
+    ...(guarded ? { requiresDelegatedAuthority: true } : {}),
     ...(intent.replacement
       ? {
           replacement: {
@@ -348,11 +412,22 @@ export async function prepareDocumentRetirement(intent) {
         }
       : {}),
   }
+  // The callback must durably admit the exact candidate before this write.
+  const structureVersionBefore = authorize
+    ? observedStructureVersion(project)
+    : intent.baseStructureVersion
+  if (authorize)
+    await authorizeRetirement(
+      intent,
+      'admission',
+      authorize,
+      structureVersionBefore
+    )
   const result = await persistRetirement(
     intent,
     {
       _id: project._id,
-      version: versionPredicate(intent.baseStructureVersion),
+      version: versionPredicate(structureVersionBefore),
       activeDocumentRetirement: { $exists: false },
       historyResyncReservation: { $exists: false },
       [marker]: { $exists: false },
@@ -361,7 +436,8 @@ export async function prepareDocumentRetirement(intent) {
     {
       $set: { [marker]: record, activeDocumentRetirement: intent.operationId },
     },
-    'prepare'
+    'prepare',
+    guarded
   )
   return 'retirement' in result && !sameIntent(result.retirement, intent)
     ? { status: 'conflict' }
@@ -375,14 +451,16 @@ export async function prepareDocumentRetirement(intent) {
  * @param {RetirementOwner} owner
  * @param {RetirementOwner & {docstoreRev?: number}} verifiedFence
  * @param {Date} [now]
+ * @param {AuthorizeStructureWrite} [authorize]
  * @returns {Promise<RetirementResult>}
  */
 export function commitDocumentRetirement(
   owner,
   verifiedFence,
-  now = new Date()
+  now = new Date(),
+  authorize
 ) {
-  return commitRetirement(owner, verifiedFence, now, 'remove')
+  return commitRetirement(owner, verifiedFence, now, 'remove', authorize)
 }
 
 /**
@@ -405,9 +483,10 @@ export function commitDocumentReplacement(
  * @param {RetirementOwner & {docstoreRev?: number}} verifiedFence
  * @param {Date} now
  * @param {'remove' | 'replace'} action
+ * @param {AuthorizeStructureWrite} [authorize]
  * @returns {Promise<RetirementResult>}
  */
-async function commitRetirement(owner, verifiedFence, now, action) {
+async function commitRetirement(owner, verifiedFence, now, action, authorize) {
   validateOwner(owner)
   if (
     !sameOwner(owner, verifiedFence) ||
@@ -427,6 +506,16 @@ async function commitRetirement(owner, verifiedFence, now, action) {
   }
   if (result.status !== 'prepared') return result
   const intent = result.retirement
+  const guarded = intent.requiresDelegatedAuthority === true
+  if (
+    (authorize !== undefined) !== guarded ||
+    (guarded &&
+      (typeof authorize !== 'function' ||
+        action !== 'remove' ||
+        verifiedFence.docstoreRev === undefined))
+  ) {
+    return { status: 'conflict' }
+  }
   const target = locateDocument(project, intent)
   const next = (intent.baseStructureVersion ?? 0) + 1
   if (
@@ -437,12 +526,18 @@ async function commitRetirement(owner, verifiedFence, now, action) {
     return { status: 'conflict' }
   const marker = `documentRetirements.${owner.operationId}`
   const actor = new ObjectId(intent.userId)
+  const structureVersionBefore = authorize
+    ? observedStructureVersion(project)
+    : intent.baseStructureVersion
   /** @type {ProjectFilter} */
   const filter = {
     _id: project._id,
-    version: versionPredicate(intent.baseStructureVersion),
+    version: versionPredicate(structureVersionBefore),
     activeDocumentRetirement: owner.operationId,
     [`${marker}.phase`]: 'prepared',
+    [`${marker}.requiresDelegatedAuthority`]: guarded
+      ? true
+      : { $exists: false },
     [`${marker}.docId`]: target.doc._id,
     [`${marker}.editorVersion`]: owner.version,
     [`${marker}.folderId`]: new ObjectId(intent.folderId),
@@ -489,7 +584,17 @@ async function commitRetirement(owner, verifiedFence, now, action) {
       filter[field] = { $ne: target.doc._id }
     }
   }
-  return persistRetirement(
+  // A stored guarded prepare is insufficient authority to delete. The
+  // publication callback must verify the same durable dispatch and current
+  // authorization immediately before the conditional structure update.
+  if (authorize)
+    await authorizeRetirement(
+      intent,
+      'publication',
+      authorize,
+      structureVersionBefore
+    )
+  const published = await persistRetirement(
     owner,
     filter,
     {
@@ -508,31 +613,66 @@ async function commitRetirement(owner, verifiedFence, now, action) {
       },
       ...(Object.keys(unset).length ? { $unset: unset } : {}),
     },
-    'commit'
+    'commit',
+    guarded
   )
+  if (
+    guarded &&
+    'retirement' in published &&
+    !sameIntent(published.retirement, intent)
+  )
+    return { status: 'unknown' }
+  return published
 }
 
 /**
  * Record a rollback only while the exact operation is still prepared.
  * Competing commits and uncertain replies are resolved by the stored outcome.
  * @param {RetirementOwner} owner
+ * @param {RetirementIntent} [guardedIntent]
  * @returns {Promise<RetirementResult>}
  */
-export async function abortDocumentRetirement(owner) {
+export async function abortDocumentRetirement(owner, guardedIntent) {
   validateOwner(owner)
+  if (
+    guardedIntent &&
+    (!sameOwner(owner, guardedIntent) ||
+      guardedIntent.requiresDelegatedAuthority !== true ||
+      guardedIntent.replacement)
+  )
+    return { status: 'conflict' }
   const marker = `documentRetirements.${owner.operationId}`
-  return persistRetirement(
+  /** @type {ProjectFilter} */
+  const filter = {
+    _id: new ObjectId(owner.projectId),
+    activeDocumentRetirement: owner.operationId,
+    [`${marker}.phase`]: 'prepared',
+    [`${marker}.docId`]: new ObjectId(owner.docId),
+    [`${marker}.editorVersion`]: owner.version,
+  }
+  if (guardedIntent)
+    Object.assign(filter, {
+      [`${marker}.requiresDelegatedAuthority`]: true,
+      [`${marker}.folderId`]: new ObjectId(guardedIntent.folderId),
+      [`${marker}.userId`]: new ObjectId(guardedIntent.userId),
+      [`${marker}.path`]: guardedIntent.path,
+      [`${marker}.baseStructureVersion`]:
+        guardedIntent.baseStructureVersion ?? { $type: 'null' },
+      [`${marker}.replacement`]: { $exists: false },
+    })
+  const result = await persistRetirement(
     owner,
-    {
-      _id: new ObjectId(owner.projectId),
-      activeDocumentRetirement: owner.operationId,
-      [`${marker}.phase`]: 'prepared',
-      [`${marker}.docId`]: new ObjectId(owner.docId),
-      [`${marker}.editorVersion`]: owner.version,
-    },
+    filter,
     { $set: { [`${marker}.phase`]: 'aborted' } },
     'abort'
   )
+  if (
+    guardedIntent &&
+    'retirement' in result &&
+    !sameIntent(result.retirement, guardedIntent)
+  )
+    return { status: 'unknown' }
+  return result
 }
 
 /**

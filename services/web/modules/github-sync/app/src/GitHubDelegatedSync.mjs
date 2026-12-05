@@ -18,6 +18,13 @@ const recoverBody = z.strictObject({
   attemptId: z.uuid(),
   expectedRevision: revision,
 })
+const structuralResumeBody = z.strictObject({
+  direction: z.literal('structural-resume'),
+  attemptId: z.uuid(),
+  expectedRevision: revision,
+  linkId: z.string().regex(/^[0-9a-f]{24}$/),
+  prefixDigest: z.string().regex(/^[0-9a-f]{64}$/),
+})
 const personalRecoverBody = z.strictObject({
   direction: z.literal('personal-append'),
   attemptId: z.uuid(),
@@ -493,6 +500,110 @@ async function personalAppendRecoveryItem(projectId, ownerId, link) {
   }
 }
 
+/**
+ * The owner-only GET exposes a bounded advisory status, not authority to
+ * dispatch the next ticket. The worker repeats every proof under its locks.
+ * @param {string} projectId @param {string} ownerId @param {Link} link
+ * @param {string} currentRevision
+ */
+async function structuralRecoveryItem(
+  projectId,
+  ownerId,
+  link,
+  currentRevision
+) {
+  const pending = link.pendingPull
+  if (
+    !pending ||
+    Object.hasOwn(pending, 'mixed') ||
+    Object.hasOwn(pending, 'recovery') ||
+    Object.hasOwn(pending, 'verified') ||
+    !pending.structural ||
+    !z.date().safeParse(pending.startedAt).success
+  )
+    return null
+  const {
+    readScheduledStructuralPullJournal,
+    scheduledStructuralPullPrefixDigest,
+  } = await import('./GitHubStructuralPullScheduleEvidence.mjs')
+  const journal = readScheduledStructuralPullJournal(pending.structural)
+  if (!journal) return null
+  const { intent } = journal
+  const { scope, plan, grant } = intent
+  const linkId = link._id.toString()
+  if (
+    intent.projectId !== projectId ||
+    intent.linkId !== linkId ||
+    intent.attemptId !== pending.attemptId ||
+    intent.editorId !== pending.editorId ||
+    plan.checkpoint.remoteCommit !== pending.remoteCommit ||
+    scope.repoId !== link.repoId ||
+    scope.repoFullName !== link.repoFullName ||
+    scope.defaultBranchName !== link.defaultBranchName ||
+    plan.checkpoint.baseCommit !== link.lastSyncCommit ||
+    plan.checkpoint.baseVersion !== link.lastSyncVersion
+  )
+    return null
+  const prefixDigest = scheduledStructuralPullPrefixDigest(journal)
+  if (!prefixDigest) return null
+  const dispatchedCount = journal.dispatches.length
+  const verifiedCount = journal.dispatches.filter(item => item.verified).length
+  const totalCount = plan.steps.length
+  const remainingCount = totalCount - dispatchedCount
+  const pendingTicket = dispatchedCount !== verifiedCount
+  const storedGrant = link.delegation
+  let canResume = false
+  if (
+    Settings.githubSync?.projectDelegationStructuralPullEnabled === true &&
+    isEnabled() &&
+    !journal.verified &&
+    verifiedCount > 0 &&
+    !pendingTicket &&
+    remainingCount > 0 &&
+    scope.revision === currentRevision &&
+    grant.ownerId === ownerId &&
+    storedGrant?.ownerId === ownerId &&
+    storedGrant.connectionGeneration === grant.connectionGeneration &&
+    (storedGrant.ownershipRevision ?? null) === grant.ownershipRevision &&
+    storedGrant.repoId === scope.repoId &&
+    storedGrant.repoFullName === scope.repoFullName &&
+    storedGrant.defaultBranchName === scope.defaultBranchName &&
+    storedGrant.installationId === scope.installationId &&
+    storedGrant.editorIds?.includes(intent.editorId) &&
+    link.mergeStatus === 'clean' &&
+    !Object.hasOwn(link, 'personalMergeId') &&
+    link.unmergedBranchName == null &&
+    link.unmergedBranchHead == null &&
+    link.conflictVersion == null
+  ) {
+    // Local generation checks are advisory and never require a provider call.
+    // If they are unavailable, retain the ordinary observation action only.
+    try {
+      const project = await ownedProject(projectId, ownerId)
+      canResume =
+        !!project &&
+        (project.ownershipRevision ?? null) === grant.ownershipRevision &&
+        (await TokenManager.getConnectionGeneration(ownerId)) ===
+          grant.connectionGeneration
+    } catch {
+      canResume = false
+    }
+  }
+  return {
+    attemptId: intent.attemptId,
+    expectedRevision: currentRevision,
+    linkId,
+    intentDigest: journal.intentDigest,
+    prefixDigest,
+    verifiedCount,
+    dispatchedCount,
+    totalCount,
+    remainingCount,
+    pendingTicket,
+    canResume,
+  }
+}
+
 /** @param {string} projectId @param {string} ownerId */
 async function recoveryState(projectId, ownerId) {
   requireFeature()
@@ -515,6 +626,14 @@ async function recoveryState(projectId, ownerId) {
     }
 
   const incoming = z.uuid().safeParse(link.pendingPull?.attemptId)
+  const structural = incoming.success
+    ? await structuralRecoveryItem(
+        projectId,
+        ownerId,
+        link,
+        currentRevision.data
+      )
+    : null
   if (incoming.success) {
     attempts.push({
       direction: Object.hasOwn(link.pendingPull ?? {}, 'mixed')
@@ -547,6 +666,7 @@ async function recoveryState(projectId, ownerId) {
   }
   return {
     attempts,
+    ...(structural ? { structural } : {}),
     personalSyncInFlight: Object.hasOwn(link, 'personalMergeId'),
   }
 }
@@ -554,7 +674,9 @@ async function recoveryState(projectId, ownerId) {
 /** @param {string} projectId @param {string} ownerId @param {unknown} body */
 async function recover(projectId, ownerId, body) {
   requireFeature()
-  const parsed = z.union([personalRecoverBody, recoverBody]).safeParse(body)
+  const parsed = z
+    .union([personalRecoverBody, structuralResumeBody, recoverBody])
+    .safeParse(body)
   if (!parsed.success)
     throw new OError('Invalid GitHub recovery request', { status: 400 })
   projectId = projectId.toLowerCase()
@@ -597,6 +719,46 @@ async function recover(projectId, ownerId, body) {
     })
 
   const input = { projectId, ownerId, attemptId, expectedRevision }
+  if (direction === 'structural-resume') {
+    const { linkId, prefixDigest } = parsed.data
+    if (
+      link._id.toString() !== linkId ||
+      link.pendingPull?.attemptId !== attemptId
+    )
+      return /** @type {const} */ ({
+        outcome: 'unresolved',
+        reason: 'attempt-changed',
+      })
+    const current = await structuralRecoveryItem(
+      projectId,
+      ownerId,
+      link,
+      expectedRevision
+    )
+    if (!current || current.prefixDigest !== prefixDigest)
+      return /** @type {const} */ ({
+        outcome: 'unresolved',
+        reason: 'attempt-changed',
+      })
+    if (!current.canResume)
+      return /** @type {const} */ ({
+        outcome: 'unresolved',
+        reason:
+          current.pendingTicket ||
+          current.verifiedCount === 0 ||
+          current.remainingCount === 0
+            ? 'verification-missing'
+            : 'attempt-changed',
+      })
+    const { resumeScheduledStructuralPull } =
+      await import('./GitHubDelegatedStructuralPull.mjs')
+    const { createGitHubAppSnapshotReader } =
+      await import('./GitHubAppSnapshotReader.mjs')
+    return resumeScheduledStructuralPull(
+      { ...input, linkId, prefixDigest },
+      createGitHubAppSnapshotReader(requireClient())
+    )
+  }
   if (direction === 'mixed') {
     if (link.pendingPull?.attemptId !== attemptId)
       return /** @type {const} */ ({
