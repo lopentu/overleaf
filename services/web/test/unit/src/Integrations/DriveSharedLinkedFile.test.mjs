@@ -108,13 +108,25 @@ describe('managed shared Drive linked files (synthetic responses only)', () => {
     assert.equal(await refresh(), 'second')
     assert.equal(fixture.legacyFetch.mock.calls.length, 0)
     assert.equal(fixture.fetch.mock.calls.length, 2)
+    const download = new URL(
+      'https://drive.usercontent.google.com/download?id=synthetic_fixture'
+    )
+    assert.throws(
+      () =>
+        withProviderHttpsAgent('drive', download, {
+          signal: AbortSignal.timeout(1000),
+        }),
+      /destination refused/
+    )
     for (const [url, options] of fixture.fetch.mock.calls) {
       assert.equal(String(url), shared)
       assert.equal(options.method, 'GET')
       assert.ok(options.signal instanceof AbortSignal)
       assert.equal(typeof options.agent, 'function')
       assert.ok(options.follow <= 3)
-      assert.ok(options.agent(new URL(shared)))
+      const initialAgent = options.agent(new URL(shared))
+      assert.ok(initialAgent)
+      assert.equal(options.agent(download), initialAgent)
       assert.throws(
         () => options.agent(new URL('https://example.invalid/other.png')),
         /destination refused/
@@ -189,6 +201,7 @@ describe('managed shared Drive linked files (synthetic responses only)', () => {
     for (const url of [
       'https://example.invalid/document.png',
       'https://drive.google.com/file/d/synthetic_fixture/view',
+      'https://drive.usercontent.google.com/download?id=synthetic_fixture',
       'https://drive.google.com/uc?export=download',
       'https://drive.google.com/uc?export=preview&id=synthetic_fixture',
     ]) {
