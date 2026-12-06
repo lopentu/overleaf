@@ -278,6 +278,7 @@
     "@types/mocha-each": "^2.0.4",
     "@types/multer": "^2.1.0",
     "@types/node": "^24.5.2",
+    "@types/node-fetch": "^2.6.13",
     "@types/path-browserify": "^1.0.3",
     "@types/qs": "6.15.0",
     "@types/react": "^18.3.20",

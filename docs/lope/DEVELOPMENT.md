@@ -97,7 +97,7 @@ Do not substitute that result for a successful production image build.
   checks the web-local helper and real loopback CONNECT/TLS regressions. The
   optional nonsecret `OVERLEAF_PROVIDER_HTTPS_PROXY` setting accepts only an
   HTTP(S) origin without userinfo, path, query or fragment. Unset preserves the
-  identical existing options/transport. When configured, only the GitHub/Zotero
+  identical existing GitHub/Zotero options/transport. When configured, their
   fetch callsites use it; internal/global agents stay unchanged. Both the initial
   URL and every redirect require HTTPS443 and exact provider hostnames (GitHub:
   `github.com`, `api.github.com`, `codeload.github.com`; Zotero: `www.zotero.org`,
@@ -110,6 +110,20 @@ Do not substitute that result for a successful production image build.
   disabled. A separately managed private allowlisted proxy and real provider
   qualification are still required; this source change deploys no proxy, network,
   service or credentials.
+- Managed shared Drive linked files reuse the ordinary URL Create/Refresh flow
+  and existing imported-file size limit. The source feature is default-off;
+  `OVERLEAF_ENABLE_MANAGED_DRIVE_LINKED_FILES=true` and the existing `url`
+  linked-file type are both required, with the reviewed managed HTTPS proxy.
+  Only the documented shared direct-download Drive form is supported, not
+  arbitrary URLs, OAuth, background synchronization or Drive writes. This
+  source admits only the exact initial `drive.google.com` host; any additional
+  redirect host must first be qualified against a disposable shared synthetic
+  file and the independent managed proxy policy. The full URL and provider
+  response/cause are excluded from application diagnostics, including failed
+  local file-store stat diagnostics. The blocking provider HTTPS types/test
+  hook includes synthetic mocked initial import and
+  refresh, default-off and no-fallback policy, bounds and error privacy. This
+  does not enable the feature or qualify a real Drive provider.
 - GitHub sync workflow checks also type the sync handler and run fixtures for
   private-by-default export, seeded commit ancestry, changed refs, conflict
   confirmation and already-merged provider responses.

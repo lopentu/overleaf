@@ -53,19 +53,20 @@ const FileStoreHandler = {
   ) {
     fs.lstat(fsPath, function (err, stat) {
       if (err) {
-        logger.warn({ err, projectId, fileArgs, fsPath }, 'error stating file')
+        // fileArgs may retain a capability-bearing linked-file URL.
+        logger.warn({ err, projectId, fsPath }, 'error stating file')
         callback(err)
       }
       if (!stat) {
         logger.warn(
-          { projectId, fileArgs, fsPath },
+          { projectId, fsPath },
           'stat is not available, can not check file from disk'
         )
         return callback(new Error('error getting stat, not available'))
       }
       if (!stat.isFile()) {
         logger.debug(
-          { projectId, fileArgs, fsPath },
+          { projectId, fsPath },
           'tried to upload symlink, not continuing'
         )
         return callback(new Error('can not upload symlink'))

@@ -10,6 +10,8 @@ let defaultFeatures, siteUrl
 // Make time interval config easier.
 const seconds = 1000
 const minutes = 60 * seconds
+const enableManagedDriveLinkedFiles =
+  process.env.OVERLEAF_ENABLE_MANAGED_DRIVE_LINKED_FILES === 'true'
 
 // These credentials are used for authenticating api requests
 // between services that may need to go over public channels
@@ -471,9 +473,11 @@ module.exports = {
   restrictedCountries: [],
   enableOnboardingEmails: process.env.ENABLE_ONBOARDING_EMAILS === 'true',
 
-  enabledLinkedFileTypes: (process.env.ENABLED_LINKED_FILE_TYPES || '').split(
-    ','
-  ),
+  // LOPE external linked files are managed shared Drive downloads only.
+  enableManagedDriveLinkedFiles,
+  enabledLinkedFileTypes: (process.env.ENABLED_LINKED_FILE_TYPES || '')
+    .split(',')
+    .filter(type => type !== 'url' || enableManagedDriveLinkedFiles),
 
   // i18n
   // ------
