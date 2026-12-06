@@ -2,7 +2,7 @@
 import crypto from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-/** @typedef {{ to: string, subject: string, html: string }} MailOptions */
+/** @typedef {{ to: string, subject: string, html: string, from?: string }} MailOptions */
 /** @typedef {{ promises: { sendEmail: (options: MailOptions, type: string) => Promise<void> } }} EmailSender */
 
 const modulePath = '../../../../app/src/Features/Email/EmailSender.mjs'
@@ -14,7 +14,7 @@ afterEach(() => {
 })
 
 describe('email transport credential logging', () => {
-  for (const transport of ['smtp', 'ses', 'disabled']) {
+  for (const transport of ['smtp', 'managed-smtp', 'ses', 'disabled']) {
     const sensitiveContent =
       transport === 'disabled'
         ? 'disabled message content'
@@ -43,8 +43,13 @@ describe('email transport credential logging', () => {
 
       const sendMail = vi.fn(async (/** @type {MailOptions} */ options) => {
         expect(options.to).toBe('recipient@example.invalid')
+        if (transport === 'managed-smtp') {
+          expect(options.from).toBe('sender@example.invalid')
+        }
       })
-      const createTransport = vi.fn(() => ({ sendMail }))
+      const createTransport = vi.fn((/** @type {unknown} */ _options) => ({
+        sendMail,
+      }))
       const SESv2Client = vi.fn(class {})
       vi.doMock('nodemailer', () => ({ default: { createTransport } }))
       vi.doMock('@aws-sdk/client-sesv2', () => ({
@@ -54,20 +59,29 @@ describe('email transport credential logging', () => {
       vi.doMock('@overleaf/settings', () => ({
         default: {
           email: {
-            driver: transport,
+            driver: transport === 'managed-smtp' ? 'smtp' : transport,
+            fromAddress: 'sender@example.invalid',
             parameters:
               transport === 'disabled'
                 ? undefined
-                : transport === 'smtp'
+                : transport === 'managed-smtp'
                   ? {
-                      host: 'smtp.example.invalid',
-                      auth: { user: 'fixture', pass: sentinel },
+                      host: 'smtp.gmail.com',
+                      port: '465',
+                      secure: true,
+                      managedSmtpProxy: 'http://192.168.224.5:3128',
+                      auth: { user: 'sender@example.invalid', pass: sentinel },
                     }
-                  : {
-                      region: 'test-region',
-                      AWSAccessKeyID: 'fixture-access',
-                      AWSSecretKey: sentinel,
-                    },
+                  : transport === 'smtp'
+                    ? {
+                        host: 'smtp.example.invalid',
+                        auth: { user: 'fixture', pass: sentinel },
+                      }
+                    : {
+                        region: 'test-region',
+                        AWSAccessKeyID: 'fixture-access',
+                        AWSSecretKey: sentinel,
+                      },
           },
         },
       }))
@@ -100,9 +114,51 @@ describe('email transport credential logging', () => {
       )
       expect(sendMail).toHaveBeenCalledTimes(transport === 'disabled' ? 0 : 1)
       expect(SESv2Client).toHaveBeenCalledTimes(transport === 'ses' ? 1 : 0)
+      if (transport === 'managed-smtp') {
+        expect(createTransport).toHaveBeenCalledWith(
+          expect.objectContaining({
+            proxy: 'http://192.168.224.5:3128',
+            host: 'smtp.gmail.com',
+            port: 465,
+            secure: true,
+            ignoreTLS: false,
+            logger: false,
+            tls: { rejectUnauthorized: true, servername: 'smtp.gmail.com' },
+          })
+        )
+      } else if (transport === 'smtp') {
+        expect(createTransport.mock.calls[0][0]).not.toHaveProperty('proxy')
+      }
       // Assert a boolean so failures never echo even the synthetic sentinel.
       expect(JSON.stringify(records).includes(sentinel)).toBe(false)
     })
+  }
+})
+
+it('admits only the configured managed relay with verified implicit TLS', async () => {
+  const { managedSmtpOptions } =
+    await import('../../../../app/src/Features/Email/ManagedSmtpOptions.mjs')
+  const parameters = {
+    managedSmtpProxy: 'http://192.168.224.5:3128',
+    host: 'smtp.gmail.com',
+    port: '465',
+    secure: true,
+    auth: { user: 'sender@example.invalid', pass: 'synthetic' },
+  }
+  expect(
+    managedSmtpOptions('smtp', { ...parameters, managedSmtpProxy: undefined })
+  ).toBeUndefined()
+  for (const change of [
+    { managedSmtpProxy: 'http://other.example.invalid:3128' },
+    { port: '587' },
+    { secure: false },
+    { tls: { rejectUnauthorized: false } },
+    { logger: true },
+    { auth: undefined },
+  ]) {
+    expect(() =>
+      managedSmtpOptions('smtp', { ...parameters, ...change })
+    ).toThrow('Invalid managed SMTP configuration')
   }
 })
 

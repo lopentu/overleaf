@@ -7,6 +7,7 @@ import { SESv2Client, SendEmailCommand } from '@aws-sdk/client-sesv2'
 import OError from '@overleaf/o-error'
 import { RateLimiter } from '../../infrastructure/RateLimiter.mjs'
 import _ from 'lodash'
+import { managedSmtpOptions } from './ManagedSmtpOptions.mjs'
 
 const EMAIL_SETTINGS = Settings.email || {}
 
@@ -28,7 +29,17 @@ function getClient() {
   let client
   if (EMAIL_SETTINGS.parameters) {
     const emailParameters = EMAIL_SETTINGS.parameters
-    if (emailParameters.AWSAccessKeyID || EMAIL_SETTINGS.driver === 'ses') {
+    const managedSmtp = managedSmtpOptions(
+      EMAIL_SETTINGS.driver,
+      emailParameters
+    )
+    if (managedSmtp) {
+      logger.debug('using managed smtp for email')
+      client = nodemailer.createTransport(managedSmtp)
+    } else if (
+      emailParameters.AWSAccessKeyID ||
+      EMAIL_SETTINGS.driver === 'ses'
+    ) {
       logger.debug('using aws ses for email')
       const sesClient = new SESv2Client({
         region: emailParameters.region,
