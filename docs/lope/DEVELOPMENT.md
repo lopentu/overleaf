@@ -116,10 +116,11 @@ Do not substitute that result for a successful production image build.
   linked-file type are both required, with the reviewed managed HTTPS proxy.
   Only the documented shared direct-download Drive form is supported, not
   arbitrary URLs, OAuth, background synchronization or Drive writes. This
-  source admits only the exact initial `drive.google.com` host; any additional
-  redirect host must first be qualified against a disposable shared synthetic
-  file and the independent managed proxy policy. The full URL and provider
-  response/cause are excluded from application diagnostics, including failed
+  initial URL must use `drive.google.com`. The December 6 synthetic shared-file
+  download verified a 303 redirect to `drive.usercontent.google.com`, which
+  is admitted only for managed Drive redirects. Further redirect hosts need
+  separate fixture qualification and matching proxy policy. The full URL and
+  provider response/cause are excluded from application diagnostics, including failed
   local file-store stat diagnostics. The blocking provider HTTPS types/test
   hook includes synthetic mocked initial import and
   refresh, default-off and no-fallback policy, bounds and error privacy. This

@@ -11,8 +11,12 @@ const GITHUB_HOSTS = new Set([
   'codeload.github.com',
 ])
 const ZOTERO_HOSTS = new Set(['www.zotero.org', 'api.zotero.org'])
-// Add any additional exact download host only after synthetic qualification.
 const DRIVE_HOSTS = new Set(['drive.google.com'])
+// The shared-file fixture verified this exact Google download redirect.
+const DRIVE_REDIRECT_HOSTS = new Set([
+  ...DRIVE_HOSTS,
+  'drive.usercontent.google.com',
+])
 
 /** @param {unknown} value */
 function proxyOrigin(value) {
@@ -43,8 +47,12 @@ function proxyOrigin(value) {
   return proxy
 }
 
-/** @param {Provider} provider @param {string | {href: string}} value */
-function requireDestination(provider, value) {
+/**
+ * @param {Provider} provider
+ * @param {string | {href: string}} value
+ * @param {boolean} [isRedirect]
+ */
+function requireDestination(provider, value, isRedirect = false) {
   let target
   try {
     // node-fetch v2 supplies a legacy parsed URL; both URL forms expose href.
@@ -58,7 +66,9 @@ function requireDestination(provider, value) {
       : provider === 'zotero'
         ? ZOTERO_HOSTS
         : provider === 'drive'
-          ? DRIVE_HOSTS
+          ? isRedirect
+            ? DRIVE_REDIRECT_HOSTS
+            : DRIVE_HOSTS
           : undefined
   if (
     !hosts ||
@@ -97,7 +107,7 @@ export function withProviderHttpsAgent(provider, url, options) {
   return {
     ...options,
     agent: redirectUrl => {
-      requireDestination(provider, redirectUrl)
+      requireDestination(provider, redirectUrl, true)
       return agent
     },
   }
