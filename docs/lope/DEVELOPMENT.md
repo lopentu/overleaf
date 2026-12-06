@@ -280,3 +280,16 @@ an exhaustive TeX/Corepack tree proof. Removing files in the merged runtime does
 not erase old immutable layer bytes. No scanner report is waived or relabelled,
 and this cleanup makes no host-kernel, console-recovery or untrusted-compile
 acceptance claim.
+
+### Managed SMTP
+
+The optional `OVERLEAF_EMAIL_SMTP_MANAGED_PROXY` setting enables an explicit
+SMTP-only CONNECT route at `http://192.168.224.5:3128`. The managed relay is
+`smtp.gmail.com:465` (implicit TLS, certificate and hostname verification).
+Set the SMTP sender and username to the dedicated lab mailbox and read its
+app password from the protected `OVERLEAF_EMAIL_SMTP_PASS_FILE` bind mount.
+The setting is absent by default. The application accepts only the fixed
+managed proxy and relay; other existing SMTP and SES configurations retain
+their ordinary behavior when the managed setting is absent. The paired
+server-utils egress policy and delivery acceptance are required before
+enabling the managed route. Never log credentials or message content.

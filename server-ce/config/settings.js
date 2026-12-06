@@ -1,6 +1,4 @@
 /* eslint-disable
-    camelcase,
-    no-cond-assign,
     no-dupe-keys,
     no-unused-vars,
 */
@@ -30,8 +28,9 @@ const parse = function (option) {
     try {
       const opt = JSON.parse(option)
       return opt
-    } catch (err) {
-      throw new Error(`problem parsing ${option}, invalid JSON`)
+    } catch {
+      // JSON parsing diagnostics may contain private environment values.
+      throw new Error('Invalid JSON in environment setting')
     }
   }
 }
@@ -389,6 +388,7 @@ if (process.env.OVERLEAF_EMAIL_FROM_ADDRESS != null) {
 
       // SMTP Creds
       host: process.env.OVERLEAF_EMAIL_SMTP_HOST,
+      managedSmtpProxy: process.env.OVERLEAF_EMAIL_SMTP_MANAGED_PROXY,
       port: process.env.OVERLEAF_EMAIL_SMTP_PORT,
       secure: parse(process.env.OVERLEAF_EMAIL_SMTP_SECURE),
       ignoreTLS: parse(process.env.OVERLEAF_EMAIL_SMTP_IGNORE_TLS),
@@ -408,10 +408,12 @@ if (process.env.OVERLEAF_EMAIL_FROM_ADDRESS != null) {
   ) {
     settings.email.parameters.auth = {
       user: process.env.OVERLEAF_EMAIL_SMTP_USER,
-      pass: require("fs").readFileSync(process.env.OVERLEAF_EMAIL_SMTP_PASS_FILE, "utf8")
+      pass: require('fs').readFileSync(
+        process.env.OVERLEAF_EMAIL_SMTP_PASS_FILE,
+        'utf8'
+      ),
     }
-  }
-  else if (
+  } else if (
     process.env.OVERLEAF_EMAIL_SMTP_USER != null &&
     process.env.OVERLEAF_EMAIL_SMTP_PASS != null
   ) {
