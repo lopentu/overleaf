@@ -2,7 +2,7 @@
 import Settings from '@overleaf/settings'
 import { HttpsProxyAgent } from 'https-proxy-agent'
 
-/** @typedef {'github' | 'zotero'} Provider */
+/** @typedef {'github' | 'zotero' | 'drive'} Provider */
 /** @typedef {NonNullable<Parameters<typeof import('@overleaf/fetch-utils').fetchJson>[1]>} RequestOptions */
 
 const GITHUB_HOSTS = new Set([
@@ -11,6 +11,8 @@ const GITHUB_HOSTS = new Set([
   'codeload.github.com',
 ])
 const ZOTERO_HOSTS = new Set(['www.zotero.org', 'api.zotero.org'])
+// Add any additional exact download host only after synthetic qualification.
+const DRIVE_HOSTS = new Set(['drive.google.com'])
 
 /** @param {unknown} value */
 function proxyOrigin(value) {
@@ -55,7 +57,9 @@ function requireDestination(provider, value) {
       ? GITHUB_HOSTS
       : provider === 'zotero'
         ? ZOTERO_HOSTS
-        : undefined
+        : provider === 'drive'
+          ? DRIVE_HOSTS
+          : undefined
   if (
     !hosts ||
     target.protocol !== 'https:' ||
@@ -80,6 +84,8 @@ function requireDestination(provider, value) {
 export function withProviderHttpsAgent(provider, url, options) {
   const configured = Settings.providerHttpsProxy
   if (configured === undefined || configured === null || configured === '') {
+    if (provider === 'drive')
+      throw new Error('Managed Drive HTTPS proxy required')
     return options
   }
   const proxy = proxyOrigin(configured)

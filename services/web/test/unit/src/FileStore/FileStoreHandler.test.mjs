@@ -76,6 +76,9 @@ describe('FileStoreHandler', function () {
       },
     }
 
+    ctx.logger = { warn: sinon.stub(), debug: sinon.stub() }
+    vi.doMock('@overleaf/logger', () => ({ default: ctx.logger }))
+
     vi.doMock('@overleaf/settings', () => ({
       default: ctx.settings,
     }))
@@ -114,6 +117,55 @@ describe('FileStoreHandler', function () {
     vi.doMock('node:fs', () => ({ default: ctx.fs }))
 
     ctx.handler = (await import(MODULE_PATH)).default
+  })
+
+  describe('linked-file upload diagnostics', function () {
+    for (const scenario of ['stat error', 'missing stat', 'non-file']) {
+      it(`does not log the shared link on ${scenario}`, function (ctx) {
+        const fileArgs = {
+          name: 'synthetic.png',
+          linkedFileData: {
+            provider: 'url',
+            url: 'https://drive.google.com/uc?export=download&id=synthetic_fixture&resourcekey=synthetic_key',
+          },
+        }
+        const stat = scenario === 'non-file' ? { isFile: () => false } : null
+        const error =
+          scenario === 'stat error' ? new Error('synthetic stat error') : null
+        ctx.fs.lstat = sinon.stub().callsArgWith(1, error, stat)
+        const callback = sinon.stub()
+        ctx.handler.uploadFileFromDiskWithHistoryId(
+          ctx.projectId,
+          ctx.historyId,
+          fileArgs,
+          ctx.fsPath,
+          callback
+        )
+        expect(callback.called).to.equal(true)
+        const logs = [
+          ...ctx.logger.warn.getCalls(),
+          ...ctx.logger.debug.getCalls(),
+        ]
+        expect(logs.length).to.be.greaterThan(0)
+        for (const call of logs) {
+          expect(call.args[0]).not.to.have.property('fileArgs')
+          expect(JSON.stringify(call.args)).not.to.contain('synthetic_key')
+        }
+      })
+    }
+
+    it('retains linked-file metadata in the successful file reference', async function (ctx) {
+      ctx.fileArgs.linkedFileData = {
+        provider: 'url',
+        url: 'https://drive.google.com/uc?export=download&id=synthetic_fixture&resourcekey=synthetic_key',
+      }
+      const { fileRef } = await ctx.handler.promises.uploadFileFromDisk(
+        ctx.projectId,
+        ctx.fileArgs,
+        ctx.fsPath
+      )
+      expect(fileRef.linkedFileData).to.deep.equal(ctx.fileArgs.linkedFileData)
+    })
   })
 
   describe('uploadFileFromDisk', function () {

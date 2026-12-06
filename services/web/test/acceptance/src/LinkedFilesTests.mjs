@@ -5,9 +5,6 @@ import timekeeper from 'timekeeper'
 import Settings from '@overleaf/settings'
 import { CacheFlow } from 'cache-flow'
 import UserHelper from './helpers/User.mjs'
-import express from 'express'
-import { plainTextResponse } from '../../../app/src/infrastructure/Response.mjs'
-import { parseReq, z, handleValidationError } from '@overleaf/validation-tools'
 import { expectValidationErrorRaw } from '@overleaf/validation-tools/testUtils.js'
 import Features from '../../../app/src/infrastructure/Features.mjs'
 import { db } from '../../../app/src/infrastructure/mongodb.mjs'
@@ -16,27 +13,6 @@ import MockProjectHistoryApiClass from './mocks/MockProjectHistoryApi.mjs'
 import MockV1HistoryApiClass from './mocks/MockV1HistoryApi.mjs'
 
 const User = UserHelper.promises
-
-const linkedUrlProxySchema = z.object({
-  query: z.object({
-    url: z.string(),
-  }),
-})
-
-const LinkedUrlProxy = express()
-LinkedUrlProxy.get('/', (req, res, next) => {
-  const { query } = parseReq(req, linkedUrlProxySchema)
-  if (query.url === 'http://example.com/foo') {
-    return plainTextResponse(res, 'foo foo foo')
-  } else if (query.url === 'http://example.com/bar') {
-    return plainTextResponse(res, 'bar bar bar')
-  } else if (query.url === 'http://example.com/large') {
-    return plainTextResponse(res, 'x'.repeat(Settings.maxUploadSize + 1))
-  } else {
-    return res.sendStatus(404)
-  }
-})
-LinkedUrlProxy.use(handleValidationError)
 
 // history-v1 addresses blobs by the git-style sha1 of their content.
 function blobHash(content) {
@@ -119,14 +95,6 @@ describe('LinkedFiles', function () {
     MockDocstoreApi = MockDocstoreApiClass.instance()
     MockProjectHistoryApi = MockProjectHistoryApiClass.instance()
     MockV1HistoryApi = MockV1HistoryApiClass.instance()
-  })
-
-  let server
-  before(function (done) {
-    server = LinkedUrlProxy.listen(6543, done)
-  })
-  after(function (done) {
-    server.close(done)
   })
 
   beforeEach(async function () {
@@ -532,177 +500,25 @@ describe('LinkedFiles', function () {
       projectOneRootFolderId = projectOne.rootFolder[0]._id.toString()
     })
 
-    it('should download, create and replace a file', async function () {
-      // downloading the initial file
-      let { response, body } = await owner.doRequest('post', {
+    // The LOPE URL provider is default-off. The old arbitrary URL proxy
+    // fixture no longer represents a supported production transport; the
+    // managed shared Drive create/refresh and exact synthetic bytes are
+    // exercised in DriveSharedLinkedFile.test.mjs without network I/O.
+    it('does not create external linked files by default', async function () {
+      const { response } = await owner.doRequest('post', {
         url: `/project/${projectOneId}/linked_file`,
         json: {
           provider: 'url',
           data: {
-            url: 'http://example.com/foo',
+            url: 'https://drive.google.com/uc?export=download&id=synthetic_fixture',
           },
           parent_folder_id: projectOneRootFolderId,
           name: 'url-test-file-1',
         },
       })
-      expect(response.statusCode).to.equal(200)
-
-      let updatedProject = await owner.getProject(projectOneId)
-      let file = updatedProject.rootFolder[0].fileRefs[0]
-      expect(file.linkedFileData).to.deep.equal({
-        provider: 'url',
-        url: 'http://example.com/foo',
-        importedAt: new Date().toISOString(),
-      })
-      ;({ response, body } = await owner.doRequest(
-        'get',
-        `/project/${projectOneId}/file/${file._id}`
-      ))
-      expect(response.statusCode).to.equal(200)
-      expect(body).to.equal('foo foo foo')
-
-      // replacing the file
-      ;({ response, body } = await owner.doRequest('post', {
-        url: `/project/${projectOneId}/linked_file`,
-        json: {
-          provider: 'url',
-          data: {
-            url: 'http://example.com/foo',
-          },
-          parent_folder_id: projectOneRootFolderId,
-          name: 'url-test-file-2',
-        },
-      }))
-      expect(response.statusCode).to.equal(200)
-      ;({ response, body } = await owner.doRequest('post', {
-        url: `/project/${projectOneId}/linked_file`,
-        json: {
-          provider: 'url',
-          data: {
-            url: 'http://example.com/bar',
-          },
-          parent_folder_id: projectOneRootFolderId,
-          name: 'url-test-file-2',
-        },
-      }))
-      expect(response.statusCode).to.equal(200)
-
-      updatedProject = await owner.getProject(projectOneId)
-      file = updatedProject.rootFolder[0].fileRefs[1]
-      expect(file.linkedFileData).to.deep.equal({
-        provider: 'url',
-        url: 'http://example.com/bar',
-        importedAt: new Date().toISOString(),
-      })
-      ;({ response, body } = await owner.doRequest(
-        'get',
-        `/project/${projectOneId}/file/${file._id}`
-      ))
-      expect(response.statusCode).to.equal(200)
-      expect(body).to.equal('bar bar bar')
-    })
-
-    it('should return an error if the file exceeds the maximum size', async function () {
-      // download does not succeed
-      const { response, body } = await owner.doRequest('post', {
-        url: `/project/${projectOneId}/linked_file`,
-        json: {
-          provider: 'url',
-          data: {
-            url: 'http://example.com/large',
-          },
-          parent_folder_id: projectOneRootFolderId,
-          name: 'url-large-file-1',
-        },
-      })
-      expect(response.statusCode).to.equal(422)
-      expect(body).to.equal('File too large')
-    })
-
-    it("should return an error if the file can't be downloaded", async function () {
-      // download does not succeed
-      let { response, body } = await owner.doRequest('post', {
-        url: `/project/${projectOneId}/linked_file`,
-        json: {
-          provider: 'url',
-          data: {
-            url: 'http://example.com/does-not-exist',
-          },
-          parent_folder_id: projectOneRootFolderId,
-          name: 'url-test-file-3',
-        },
-      })
-      expect(response.statusCode).to.equal(422) // unprocessable
-      expect(body).to.equal(
-        'Your URL could not be reached (404 status code). Please check it and try again.'
-      )
-
-      // url is invalid
-      ;({ response, body } = await owner.doRequest('post', {
-        url: `/project/${projectOneId}/linked_file`,
-        json: {
-          provider: 'url',
-          data: {
-            url: '!^$%',
-          },
-          parent_folder_id: projectOneRootFolderId,
-          name: 'url-test-file-4',
-        },
-      }))
-      expect(response.statusCode).to.equal(422) // unprocessable
-      expect(body).to.equal(
-        'Your URL is not valid. Please check it and try again.'
-      )
-
-      // URL is non-http
-      ;({ response, body } = await owner.doRequest('post', {
-        url: `/project/${projectOneId}/linked_file`,
-        json: {
-          provider: 'url',
-          data: {
-            url: 'ftp://127.0.0.1',
-          },
-          parent_folder_id: projectOneRootFolderId,
-          name: 'url-test-file-5',
-        },
-      }))
-      expect(response.statusCode).to.equal(422) // unprocessable
-      expect(body).to.equal(
-        'Your URL is not valid. Please check it and try again.'
-      )
-    })
-
-    it('should accept a URL withuot a leading http://, and add it', async function () {
-      let { response, body } = await owner.doRequest('post', {
-        url: `/project/${projectOneId}/linked_file`,
-        json: {
-          provider: 'url',
-          data: {
-            url: 'example.com/foo',
-          },
-          parent_folder_id: projectOneRootFolderId,
-          name: 'url-test-file-6',
-        },
-      })
-      expect(response.statusCode).to.equal(200)
-
+      expect(response.statusCode).to.equal(400)
       const updatedProject = await owner.getProject(projectOneId)
-
-      const file = _.find(
-        updatedProject.rootFolder[0].fileRefs,
-        file => file.name === 'url-test-file-6'
-      )
-      expect(file.linkedFileData).to.deep.equal({
-        provider: 'url',
-        url: 'http://example.com/foo',
-        importedAt: new Date().toISOString(),
-      })
-      ;({ response, body } = await owner.doRequest(
-        'get',
-        `/project/${projectOneId}/file/${file._id}`
-      ))
-      expect(response.statusCode).to.equal(200)
-      expect(body).to.equal('foo foo foo')
+      expect(updatedProject.rootFolder[0].fileRefs).to.have.length(0)
     })
 
     it('should reject an unrecognized field in the linked file data', async function () {
