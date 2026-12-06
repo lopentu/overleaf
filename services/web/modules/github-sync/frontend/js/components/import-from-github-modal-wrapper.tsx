@@ -1,4 +1,4 @@
-import React, { useEffect } from 'react'
+import React, { useEffect, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import useAsync from '@/shared/hooks/use-async'
 import { debugConsole } from '@/utils/debugging'
@@ -12,6 +12,7 @@ import {
   OLModalTitle,
 } from '@/shared/components/ol/ol-modal'
 import OLButton from '@/shared/components/ol/ol-button'
+import OLFormControl from '@/shared/components/ol/ol-form-control'
 import OLSpinner from '@/shared/components/ol/ol-spinner'
 import Notification from '@/shared/components/notification'
 
@@ -44,6 +45,13 @@ function ImportFromGitHubModalContent({
 
   const reposExist = data?.repos != null
   const repos = data?.repos ?? []
+  const [repositorySearch, setRepositorySearch] = useState('')
+  const query = repositorySearch.trim().toLowerCase()
+  const filteredRepos = repos.filter(
+    repo =>
+      repo.name.toLowerCase().includes(query) ||
+      repo.fullName.toLowerCase().includes(query)
+  )
 
   const {
     isLoading: isImporting,
@@ -125,38 +133,53 @@ function ImportFromGitHubModalContent({
                 <p className="text-center">
                   {t('select_github_repository', { appName })}
                 </p>
-                <div className="table-container table-container-bordered">
-                  <table className="table table-striped table-hover">
-                    <tbody>
-                      {repos.map(repo => (
-                        <tr key={repo.fullName}>
-                          <td>
-                            {repo.name}
-                            <div className="small">
-                              <a
-                                href={`https://github.com/${repo.fullName}`}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                              >
-                                {repo.fullName}
-                              </a>
-                            </div>
-                          </td>
-                          <td className="text-end">
-                            <OLButton
-                              variant="primary"
-                              onClick={() => handleImport(repo)}
-                            >
-                              {t('import_to_sharelatex', {
-                                appName: 'Overleaf',
-                              })}
-                            </OLButton>
-                          </td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
+                <div className="mb-3">
+                  <OLFormControl
+                    type="search"
+                    value={repositorySearch}
+                    onChange={event => setRepositorySearch(event.target.value)}
+                    placeholder={t('search_github_repositories')}
+                    aria-label={t('search_github_repositories')}
+                  />
                 </div>
+                {filteredRepos.length === 0 ? (
+                  <p className="text-center" role="status">
+                    {t('no_search_results')}
+                  </p>
+                ) : (
+                  <div className="table-container table-container-bordered">
+                    <table className="table table-striped table-hover">
+                      <tbody>
+                        {filteredRepos.map(repo => (
+                          <tr key={repo.fullName}>
+                            <td>
+                              {repo.name}
+                              <div className="small">
+                                <a
+                                  href={`https://github.com/${repo.fullName}`}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                >
+                                  {repo.fullName}
+                                </a>
+                              </div>
+                            </td>
+                            <td className="text-end">
+                              <OLButton
+                                variant="primary"
+                                onClick={() => handleImport(repo)}
+                              >
+                                {t('import_to_sharelatex', {
+                                  appName: 'Overleaf',
+                                })}
+                              </OLButton>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
               </>
             )}
           </div>

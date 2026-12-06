@@ -19,6 +19,7 @@ import GitSyncModal from '../../frontend/js/components/modals/git-sync-modal'
 import type { GitSyncModalStatus } from '../../frontend/js/types/git-sync-types'
 import GitSyncExportModal from '../../frontend/js/components/modals/git-sync-export-modal'
 import GitSyncMergeOverviewModal from '../../frontend/js/components/modals/git-sync-merge-overview-modal'
+import ImportFromGitHubModal from '../../frontend/js/components/import-from-github-modal-wrapper'
 
 const projectSyncState = {
   mergeStatus: 'clean' as const,
@@ -58,6 +59,41 @@ describe('GitHub sync modal response handling', function () {
     cleanup()
     fetchMock.removeRoutes().clearHistory()
     sinon.restore()
+  })
+
+  it('filters the GitHub import repository list by name or owner and restores it when cleared', async function () {
+    fetchMock.get('/user/github-sync/repos', {
+      repos: [
+        {
+          name: 'ROCLING-2026',
+          fullName: 'dachenlian/ROCLING-2026',
+          defaultBranchName: 'main',
+        },
+        {
+          name: 'paper',
+          fullName: 'lope-lab/paper',
+          defaultBranchName: 'main',
+        },
+      ],
+    })
+    render(<ImportFromGitHubModal onHide={() => {}} />)
+    const input = await screen.findByRole('searchbox', {
+      name: /search github repositories/i,
+    })
+    await screen.findByText('dachenlian/ROCLING-2026')
+    screen.getByText('lope-lab/paper')
+    fireEvent.change(input, { target: { value: '  rocling ' } })
+    screen.getByText('dachenlian/ROCLING-2026')
+    expect(screen.queryByText('lope-lab/paper')).to.equal(null)
+    fireEvent.change(input, { target: { value: 'LOPE-LAB' } })
+    screen.getByText('lope-lab/paper')
+    expect(screen.queryByText('dachenlian/ROCLING-2026')).to.equal(null)
+    fireEvent.change(input, { target: { value: 'missing' } })
+    screen.getByRole('status')
+    expect(screen.queryByText('lope-lab/paper')).to.equal(null)
+    fireEvent.change(input, { target: { value: '' } })
+    screen.getByText('dachenlian/ROCLING-2026')
+    screen.getByText('lope-lab/paper')
   })
 
   it('shows a translated export error', async function () {

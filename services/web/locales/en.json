@@ -2544,6 +2544,7 @@
   "search_by_citekey_author_year_title": "Search by citation key, author, title, year",
   "search_command_find": "Find",
   "search_command_replace": "Replace",
+  "search_github_repositories": "Search GitHub repositories",
   "search_in_all_projects": "Search in all projects",
   "search_in_archived_projects": "Search in archived projects",
   "search_in_library": "Search in your library",
