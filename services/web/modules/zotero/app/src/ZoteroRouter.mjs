@@ -1,5 +1,6 @@
 import AuthenticationController from '../../../../app/src/Features/Authentication/AuthenticationController.mjs'
 import ZoteroController from './ZoteroController.mjs'
+import { searchItems, getItem } from './ZoteroDirectReferences.mjs'
 
 export default {
   apply(webRouter) {
@@ -14,6 +15,17 @@ export default {
       '/user/zotero/collections',
       AuthenticationController.requireLogin(),
       ZoteroController.getCollections
+    )
+
+    webRouter.get(
+      '/user/zotero/items',
+      AuthenticationController.requireLogin(),
+      searchItems
+    )
+    webRouter.get(
+      '/user/zotero/item',
+      AuthenticationController.requireLogin(),
+      getItem
     )
 
     // Unlink Zotero account

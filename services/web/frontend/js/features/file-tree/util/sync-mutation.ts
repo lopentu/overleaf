@@ -74,10 +74,12 @@ type SyncCreateEntityReturn<T> = T extends NewDocEntity
 export function syncCreateEntity<T extends NewEntity>(
   projectId: string,
   parentFolderId: string,
-  newEntityData: T
+  newEntityData: T,
+  signal?: AbortSignal
 ): SyncCreateEntityReturn<T> {
   const { endpoint, ...newEntity } = newEntityData
   return postJSON(`/project/${projectId}/${endpoint}`, {
+    ...(signal ? { signal, swallowAbortError: false } : {}),
     body: {
       parent_folder_id: parentFolderId,
       ...newEntity,

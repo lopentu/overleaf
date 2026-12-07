@@ -307,8 +307,16 @@ export const EditorManagerProvider: FC<React.PropsWithChildren> = ({
   )
 
   const doOpenNewDocument = useCallback(
-    (doc: Doc) =>
-      new Promise<DocumentContainer>((resolve, reject) => {
+    async (doc: Doc) => {
+      const preJoinEpoch = ++editorOpenDocEpochRef.current
+      const reservation = openDocs.getBackgroundDocumentSettlement(doc._id)
+      if (reservation) {
+        await reservation
+        if (editorOpenDocEpochRef.current !== preJoinEpoch) {
+          throw new Error('another document was loaded')
+        }
+      }
+      return new Promise<DocumentContainer>((resolve, reject) => {
         debugConsole.log('[doOpenNewDocument] Opening...')
         const newDocument = openDocs.getDocument(doc._id)
         if (!newDocument) {
@@ -316,7 +324,6 @@ export const EditorManagerProvider: FC<React.PropsWithChildren> = ({
           reject(new Error('no open document found'))
           return
         }
-        const preJoinEpoch = ++editorOpenDocEpochRef.current
         newDocument.join(error => {
           if (error) {
             debugConsole.log(
@@ -338,7 +345,8 @@ export const EditorManagerProvider: FC<React.PropsWithChildren> = ({
           bindToDocumentEvents(doc, newDocument)
           resolve(newDocument)
         })
-      }),
+      })
+    },
     [bindToDocumentEvents, openDocs]
   )
 

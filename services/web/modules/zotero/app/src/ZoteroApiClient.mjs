@@ -16,14 +16,16 @@ import {
 import TokenManager from './TokenManager.mjs'
 import { getRequestErrorInfo } from './ZoteroRequestError.mjs'
 
-const ZOTERO_API_URL = 'https://api.zotero.org'
-const REQUEST_TIMEOUT_MS = 60 * 1000
+export const ZOTERO_API_URL = 'https://api.zotero.org'
+export const REQUEST_TIMEOUT_MS = 60 * 1000
 // TODO: implement conditional requests
 
 /**
  * Build a header for Zotero API request.
+ * @param {string} apiKey
+ * @param {Record<string, string>} [opts]
  */
-function buildHeaders(apiKey, opts = {}) {
+export function buildHeaders(apiKey, opts = {}) {
   const headers = {
     'Zotero-API-Version': '3',
     'Zotero-API-Key': apiKey,
@@ -94,8 +96,10 @@ async function getGroupsForUser(userId) {
 /**
  * Return the Zotero path for a personal or group library.
  * Identifiers are validated before they become URL path components.
+ * @param {string} zoteroUserId
+ * @param {string} [groupId]
  */
-function getLibraryPath(zoteroUserId, groupId) {
+export function getLibraryPath(zoteroUserId, groupId) {
   const id = groupId || zoteroUserId
   if (!/^\d+$/.test(String(id))) {
     throw new OError('Invalid Zotero library ID', { status: 400 })
@@ -284,7 +288,12 @@ async function unlinkAccount(userId) {
   }
 }
 
-function normalizeApiError(err, operation) {
+/**
+ * @param {unknown} err
+ * @param {import('./ZoteroRequestError.mjs').ZoteroOperation} operation
+ * @returns {never}
+ */
+export function normalizeApiError(err, operation) {
   const info = getRequestErrorInfo(err, operation)
   logger.error(info, 'Zotero API request failed')
 

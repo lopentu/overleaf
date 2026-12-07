@@ -248,6 +248,8 @@ repos:
           test/frontend/features/ide-react/context/editor-manager-initial-document.test.tsx
           test/frontend/features/review-panel/review-mode-switcher.test.tsx
           modules/github-sync/test/frontend/modal-state.test.tsx
+          modules/reference-picker/test/frontend/*.test.ts
+          modules/reference-picker/test/frontend/*.test.tsx
           test/frontend/modules/admin-tools/unit/*.test.ts
           test/frontend/modules/template-gallery/unit/*.test.tsx
         language: system
