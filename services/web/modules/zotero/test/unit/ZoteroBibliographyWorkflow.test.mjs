@@ -15,7 +15,7 @@ const STABLE = '@book{lopeStable2026,\n  title = {Unchanged reference}\n}\n'
 
 /** @typedef {{provider: string, group_id: null, collection_key: string, importedAt: string, format: string, importer_id?: string, importer_name?: string}} LinkData */
 /** @typedef {{content: string, metadata: LinkData}} StoredBibliography */
-/** @typedef {{body: string, total: string | null} | Error} ExportPage */
+/** @typedef {{body: string, total: string | null, version?: string} | Error} ExportPage */
 
 async function setup() {
   /** @type {typeof import('@overleaf/fetch-utils')} */
@@ -46,6 +46,9 @@ async function setup() {
       /** @type {Record<string, string>} */
       const headers = {}
       if (page.total !== null) headers['Total-Results'] = page.total
+      if (page.version !== undefined) {
+        headers['Last-Modified-Version'] = page.version
+      }
       return { body: page.body, response: new Response(page.body, { headers }) }
     }
   )
@@ -169,8 +172,8 @@ function refresh() {
 describe('Zotero bibliography import and refresh workflow (offline boundaries)', () => {
   it('persists exact citation keys and complete paginated content across two imports', async () => {
     fixture.pages.push(
-      { body: INITIAL, total: '101' },
-      { body: STABLE, total: '101' }
+      { body: INITIAL, total: '101', version: '10' },
+      { body: STABLE, total: '101', version: '10' }
     )
     assert.equal(
       await fixture.agent.promises.createLinkedFile(
@@ -191,8 +194,8 @@ describe('Zotero bibliography import and refresh workflow (offline boundaries)',
     )
 
     fixture.pages.push(
-      { body: UPDATED, total: '101' },
-      { body: STABLE, total: '101' }
+      { body: UPDATED, total: '101', version: '11' },
+      { body: STABLE, total: '101', version: '11' }
     )
     assert.equal(await refresh(), FILE)
     assert.equal(fixture.stored().content, UPDATED + STABLE)
@@ -232,12 +235,61 @@ describe('Zotero bibliography import and refresh workflow (offline boundaries)',
   it('does not publish a partial bibliography when a later export page fails', async () => {
     await initialImport()
     const before = fixture.stored()
-    fixture.pages.push({ body: UPDATED, total: '101' }, fixture.failure(503))
+    fixture.pages.push(
+      { body: UPDATED, total: '101', version: '11' },
+      fixture.failure(503)
+    )
     await assert.rejects(refresh(), fixture.errors.RemoteServiceError)
     assert.deepEqual(fixture.stored(), before)
     assert.equal(fixture.importContent.mock.calls.length, 1)
     assert.equal(fixture.fetchStringWithResponse.mock.calls.length, 3)
     assert.equal(fixture.pages.length, 0)
+  })
+
+  it('preserves the existing bibliography when the export count changes', async () => {
+    await initialImport()
+    const before = fixture.stored()
+    fixture.pages.push(
+      { body: UPDATED, total: '101', version: '11' },
+      { body: '', total: '100', version: '11' }
+    )
+    await assert.rejects(refresh(), fixture.errors.RemoteServiceError)
+    assert.deepEqual(fixture.stored(), before)
+    assert.equal(fixture.importContent.mock.calls.length, 1)
+    assert.equal(fixture.pages.length, 0)
+  })
+
+  it('preserves the bibliography if the library version changes at the same count', async () => {
+    await initialImport()
+    const before = fixture.stored()
+    fixture.pages.push(
+      { body: UPDATED, total: '101', version: '9007199254740992' },
+      { body: STABLE, total: '101', version: '9007199254740993' }
+    )
+    await assert.rejects(refresh(), fixture.errors.RemoteServiceError)
+    assert.deepEqual(fixture.stored(), before)
+    assert.equal(fixture.importContent.mock.calls.length, 1)
+    assert.equal(fixture.pages.length, 0)
+  })
+
+  it.each([
+    { label: 'missing version on the first page', versions: [undefined, '11'] },
+    {
+      label: 'missing version on the second page',
+      versions: ['11', undefined],
+    },
+    { label: 'invalid version on the second page', versions: ['11', '1e1'] },
+  ])('preserves the bibliography with $label', async ({ versions }) => {
+    await initialImport()
+    const before = fixture.stored()
+    const [first, second] = versions
+    fixture.pages.push(
+      { body: UPDATED, total: '101', ...(first && { version: first }) },
+      { body: STABLE, total: '101', ...(second && { version: second }) }
+    )
+    await assert.rejects(refresh(), fixture.errors.RemoteServiceError)
+    assert.deepEqual(fixture.stored(), before)
+    assert.equal(fixture.importContent.mock.calls.length, 1)
   })
 
   it.each([null, 'invalid', '-1'])(
