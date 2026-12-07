@@ -31,7 +31,12 @@ async function setup() {
     async (url, options) => {
       const target = new URL(url)
       assert.equal(target.origin, 'https://api.zotero.org')
-      assert.equal(target.pathname, '/users/123/collections/ABC12345/items')
+      assert.equal(
+        target.pathname,
+        metadata.collection_key === 'publications'
+          ? '/users/123/publications/items'
+          : '/users/123/collections/ABC12345/items'
+      )
       assert.equal(target.searchParams.get('format'), 'bibtex')
       assert.equal(target.searchParams.get('limit'), '100')
       assert.equal(target.searchParams.get('includeTrashed'), '0')
@@ -219,6 +224,41 @@ describe('Zotero bibliography import and refresh workflow (offline boundaries)',
       ['0', '100', '0', '100']
     )
     assert.equal(fixture.pages.length, 0)
+  })
+
+  it('refreshes both pages of My Publications from one library version', async () => {
+    fixture.metadata.collection_key = 'publications'
+    await initialImport()
+    fixture.pages.push(
+      { body: UPDATED, total: '101', version: '12' },
+      { body: STABLE, total: '101', version: '12' }
+    )
+
+    assert.equal(await refresh(), FILE)
+    assert.equal(fixture.stored().content, UPDATED + STABLE)
+    assert.equal(fixture.stored().metadata.collection_key, 'publications')
+    assert.equal(fixture.importContent.mock.calls.length, 2)
+    assert.deepEqual(
+      fixture.fetchStringWithResponse.mock.calls.map(([url]) =>
+        new URL(url).searchParams.get('start')
+      ),
+      ['0', '0', '100']
+    )
+  })
+
+  it('preserves My Publications if the version changes at the same count', async () => {
+    fixture.metadata.collection_key = 'publications'
+    await initialImport()
+    const before = fixture.stored()
+    fixture.pages.push(
+      { body: UPDATED, total: '101', version: '12' },
+      { body: STABLE, total: '101', version: '13' }
+    )
+
+    await assert.rejects(refresh(), fixture.errors.RemoteServiceError)
+    assert.deepEqual(fixture.stored(), before)
+    assert.equal(fixture.importContent.mock.calls.length, 1)
+    assert.equal(fixture.fetchStringWithResponse.mock.calls.length, 3)
   })
 
   it('preserves the existing bibliography when the provider denies refresh', async () => {
