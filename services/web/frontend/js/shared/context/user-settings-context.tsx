@@ -9,6 +9,7 @@ import {
 } from 'react'
 import { UserSettings } from '../../../../types/user-settings'
 import getMeta from '@/utils/meta'
+import { defaultFontFamily } from '@/shared/utils/styles'
 
 export const defaultSettings: UserSettings = {
   pdfViewer: 'pdfjs',
@@ -22,7 +23,7 @@ export const defaultSettings: UserSettings = {
   overallTheme: '',
   mode: 'default',
   fontSize: 12,
-  fontFamily: 'monaco',
+  fontFamily: defaultFontFamily,
   lineHeight: 'normal',
   mathPreview: true,
   editorTabs: true,

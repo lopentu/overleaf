@@ -12,6 +12,10 @@ export default function FontFamilySetting() {
       label={t('editor_font_family')}
       options={[
         {
+          value: 'sourcecodepro',
+          label: 'Source Code Pro',
+        },
+        {
           value: 'monaco',
           label: 'Monaco / Menlo / Consolas',
         },

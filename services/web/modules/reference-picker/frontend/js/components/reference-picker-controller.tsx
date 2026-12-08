@@ -89,6 +89,7 @@ export default function ReferencePickerController() {
     if (!view) return
 
     const open = (event: Event) => {
+      if (view.state.readOnly) return
       const detail = (event as CustomEvent).detail
       const range = detail?.braceFrom != null ? detail : citationRange(view)
       const from = range?.braceFrom ?? view.state.selection.main.head
@@ -105,6 +106,7 @@ export default function ReferencePickerController() {
         docId: live.current.currentDocumentId,
         importedKeys: new Set<string>(),
       }
+      event.preventDefault()
       pickerRef.current = next
       setPicker(next)
     }
@@ -143,7 +145,7 @@ export default function ReferencePickerController() {
   }
 
   function save(keys: string[]) {
-    if (!picker || !view) return false
+    if (!picker || !view || view.state.readOnly) return false
     // Preserve the ordinary local-only workflow. Once a Zotero key was
     // imported, its original citation range is never reused in a changed doc.
     if (keys.some(key => picker.importedKeys.has(key)) && !originCurrent())

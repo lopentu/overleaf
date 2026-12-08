@@ -158,7 +158,9 @@ export const ToolbarItems: FC<{
                   id="toolbar-cite"
                   label={t('toolbar_insert_citation')}
                   command={commands.insertCite}
-                  icon="book_5"
+                  icon={t('citation')}
+                  textIcon
+                  className="ol-cm-toolbar-button-wide"
                 />
               </div>
             )}

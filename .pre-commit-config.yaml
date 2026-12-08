@@ -220,6 +220,7 @@ repos:
           test/unit/src/History/RestoreManager.test.mjs
           test/unit/src/LinkedFiles/LinkedFilesController.test.mjs
           test/unit/src/Subscription/CustomerIoPlanHelpers.test.mjs
+          test/unit/src/Project/UserSettingsHelper.test.mjs
           test/unit/src/infrastructure/DependencySecurity.test.mjs
           test/unit/src/infrastructure/SendClientDisconnect.test.mjs
           test/unit/src/infrastructure/SystemInformationLinux.test.mjs
@@ -247,6 +248,8 @@ repos:
           test/frontend/features/history/components/restore-selected-file.test.tsx
           test/frontend/features/ide-react/context/editor-manager-initial-document.test.tsx
           test/frontend/features/review-panel/review-mode-switcher.test.tsx
+          test/frontend/features/ide-settings/settings/font-family-setting.test.tsx
+          test/frontend/features/source-editor/commands/insert-citation.test.ts
           modules/github-sync/test/frontend/modal-state.test.tsx
           modules/reference-picker/test/frontend/*.test.ts
           modules/reference-picker/test/frontend/*.test.tsx
