@@ -8,11 +8,61 @@ import { debugConsole } from '@/utils/debugging'
 import { Socket } from '@/features/ide-react/connection/types/socket'
 import { IdeEventEmitter } from '@/features/ide-react/create-ide-event-emitter'
 import EditorWatchdogManager from '@/features/ide-react/connection/editor-watchdog-manager'
+import { OfflineDocBackup } from './offline-doc-backup'
+import getMeta from '@/utils/meta'
 
 export class OpenDocuments {
   private openDocs = new Map<string, DocumentContainer>()
+  private backgroundDocs = new Map<string, Promise<void>>()
 
-  // eslint-disable-next-line no-useless-constructor
+  /** A background append must not share or replace a visible editor instance. */
+  async withBackgroundDocument<T>(
+    docId: string,
+    action: (doc: DocumentContainer) => Promise<T>
+  ): Promise<T> {
+    if (
+      this.openDocs.has(docId) ||
+      this.backgroundDocs.has(docId) ||
+      OfflineDocBackup.readRecoverable(getMeta('ol-project_id'), docId)
+    ) {
+      throw new Error('bibliography document is already in use')
+    }
+    const { promise, resolve } = Promise.withResolvers<void>()
+    this.backgroundDocs.set(docId, promise)
+    let document: DocumentContainer | undefined
+    let joined = false
+    try {
+      this.createDoc(docId)
+      document = this.openDocs.get(docId)
+      if (!document) throw new Error('background document unavailable')
+      const current = document
+      await new Promise<void>((resolve, reject) => {
+        current.join(error => (error ? reject(error) : resolve()))
+      })
+      joined = true
+      return await action(current)
+    } finally {
+      try {
+        if (document && this.openDocs.get(docId) === document) {
+          if (joined) {
+            // Wait for the ordinary OT flush/leave barrier. Never discard
+            // outstanding operations to release an editor reservation early.
+            await document.leaveAndCleanUpPromise()
+          } else {
+            document.cleanUp()
+          }
+        }
+      } finally {
+        this.backgroundDocs.delete(docId)
+        resolve()
+      }
+    }
+  }
+
+  getBackgroundDocumentSettlement(docId: string) {
+    return this.backgroundDocs.get(docId)
+  }
+
   constructor(
     private readonly socket: Socket,
     private readonly globalEditorWatchdogManager: EditorWatchdogManager,
@@ -20,6 +70,9 @@ export class OpenDocuments {
   ) {}
 
   getDocument(docId: string) {
+    if (this.backgroundDocs.has(docId)) {
+      throw new Error('background document reservation not settled')
+    }
     // Try to clean up existing docs before reopening them. If the doc has no
     // buffered ops then it will be deleted by _cleanup() and a new instance
     // of the document created below. This prevents us trying to follow the

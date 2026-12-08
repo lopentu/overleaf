@@ -16,6 +16,9 @@ import MaterialIcon from '@/shared/components/material-icon'
 import { useReferencesContext } from '@/features/ide-react/context/references-context'
 import { useTranslation } from 'react-i18next'
 import type { Bib2JsonEntry } from '@/features/ide-react/references/types'
+import ZoteroReferenceSearch, {
+  type ZoteroImporter,
+} from './zotero-reference-search'
 
 type FocusArea = 'search' | 'list' | 'footer'
 
@@ -100,16 +103,29 @@ export default function ReferencePickerModal({
   onClose,
   onApply,
   initialKeys,
+  zoteroEnabled = false,
+  zoteroCanWrite = false,
+  zoteroTargetName = null,
+  onZoteroImport,
 }: {
   show: boolean
   onClose: () => void
-  onApply: (selectedKeys: string[]) => void
+  onApply: (selectedKeys: string[]) => boolean | void
   initialKeys: string[]
+  zoteroEnabled?: boolean
+  zoteroCanWrite?: boolean
+  zoteroTargetName?: string | null
+  onZoteroImport?: ZoteroImporter
 }) {
   const { t } = useTranslation()
   const { searchLocalReferences } = useReferencesContext()
 
   const [query, setQuery] = useState('')
+  const [zoteroActive, setZoteroActive] = useState(false)
+  const [zoteroBusy, setZoteroBusy] = useState(false)
+  const [applyError, setApplyError] = useState(false)
+  const [importedKeys, setImportedKeys] = useState<string[]>([])
+  const zoteroButtonRef = useRef<HTMLButtonElement | null>(null)
   const [selectedKeys, setSelectedKeys] = useState<string[]>(initialKeys)
   type Hit = { _source: Bib2JsonEntry }
   const [allResults, setAllResults] = useState<Hit[]>([])
@@ -117,8 +133,12 @@ export default function ReferencePickerModal({
   const search = query.trim()
   const results = search ? filteredResults : allResults
   const knownKeys = useMemo(
-    () => new Set(allResults.map(hit => hit._source.EntryKey)),
-    [allResults]
+    () =>
+      new Set([
+        ...allResults.map(hit => hit._source.EntryKey),
+        ...importedKeys,
+      ]),
+    [allResults, importedKeys]
   )
 
   const [drag, setDrag] = useState<BadgeDrag | null>(null)
@@ -231,7 +251,10 @@ export default function ReferencePickerModal({
   }, [])
 
   const handleApply = useCallback(() => {
-    onApply(selectedKeys)
+    if (onApply(selectedKeys) === false) {
+      setApplyError(true)
+      return
+    }
     onClose()
   }, [selectedKeys, onApply, onClose])
 
@@ -245,6 +268,7 @@ export default function ReferencePickerModal({
 
   const onKeyDown = useCallback(
     (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (zoteroActive) return
       if (focusArea === 'search') {
         if (event.key === 'ArrowDown') {
           event.preventDefault()
@@ -296,7 +320,9 @@ export default function ReferencePickerModal({
             } else {
               setFocusArea('search')
               setFocusedIndex(null)
-              searchRef.current?.focus()
+              if (zoteroEnabled && onZoteroImport)
+                zoteroButtonRef.current?.focus()
+              else searchRef.current?.focus()
               return
             }
           }
@@ -304,9 +330,13 @@ export default function ReferencePickerModal({
 
         if (isShift) {
           if (focusArea === 'search') {
-            setFocusArea('footer')
-            setFocusedIndex(null)
-            saveButtonRef.current?.focus()
+            if (zoteroEnabled && onZoteroImport)
+              zoteroButtonRef.current?.focus()
+            else {
+              setFocusArea('footer')
+              setFocusedIndex(null)
+              saveButtonRef.current?.focus()
+            }
             return
           }
           if (focusArea === 'list') {
@@ -328,7 +358,16 @@ export default function ReferencePickerModal({
         }
       }
     },
-    [focusArea, filteredKeys, focusedIndex, toggleKey, handleApply]
+    [
+      focusArea,
+      filteredKeys,
+      focusedIndex,
+      toggleKey,
+      handleApply,
+      zoteroActive,
+      zoteroEnabled,
+      onZoteroImport,
+    ]
   )
 
   useEffect(() => {
@@ -351,23 +390,46 @@ export default function ReferencePickerModal({
       <OLModalHeader>
         <OLModalTitle>{t('references_picker_title')}</OLModalTitle>
       </OLModalHeader>
+      {zoteroEnabled && onZoteroImport && (
+        <div className="px-3 pt-2">
+          <OLButton
+            ref={zoteroButtonRef}
+            variant="secondary"
+            disabled={zoteroBusy}
+            aria-pressed={zoteroActive}
+            onClick={() => {
+              setZoteroActive(active => !active)
+              setFocusArea('search')
+              setFocusedIndex(null)
+            }}
+          >
+            {t(
+              zoteroActive
+                ? 'zotero_picker_project_references'
+                : 'zotero_picker_search'
+            )}
+          </OLButton>
+        </div>
+      )}
       <div onKeyDown={onKeyDown}>
         <OLModalBody className="references-search-modal">
           <div className="container-fluid">
-            <OLRow>
-              <OLFormGroup>
-                <OLFormControl
-                  name="search"
-                  aria-label={t('search_references')}
-                  type="search"
-                  value={query}
-                  onChange={e => setQuery(e.target.value)}
-                  placeholder={t('search_references')}
-                  prepend={<MaterialIcon type="search" />}
-                  ref={searchRef}
-                />
-              </OLFormGroup>
-            </OLRow>
+            {!zoteroActive && (
+              <OLRow>
+                <OLFormGroup>
+                  <OLFormControl
+                    name="search"
+                    aria-label={t('search_references')}
+                    type="search"
+                    value={query}
+                    onChange={e => setQuery(e.target.value)}
+                    placeholder={t('search_references')}
+                    prepend={<MaterialIcon type="search" />}
+                    ref={searchRef}
+                  />
+                </OLFormGroup>
+              </OLRow>
+            )}
 
             <OLRow>
               <div
@@ -427,93 +489,111 @@ export default function ReferencePickerModal({
               </div>
             </OLRow>
 
-            <OLRow className="search-results">
-              <OLCol md={12} className="search-results-scroll-container">
-                <ul className="list-unstyled">
-                  {results.map((hit, index) => {
-                    const key = hit._source.EntryKey
-                    const {
-                      title = '',
-                      author = '',
-                      year = '',
-                      journal = '',
-                    } = hit._source.Fields ?? {}
+            {zoteroActive && onZoteroImport ? (
+              <ZoteroReferenceSearch
+                onImport={onZoteroImport}
+                canWrite={zoteroCanWrite}
+                targetName={zoteroTargetName}
+                onBusyChange={setZoteroBusy}
+                onImported={key => {
+                  setImportedKeys(keys =>
+                    keys.includes(key) ? keys : [...keys, key]
+                  )
+                  setSelectedKeys(keys =>
+                    keys.includes(key) ? keys : [...keys, key]
+                  )
+                }}
+              />
+            ) : (
+              <OLRow className="search-results">
+                <OLCol md={12} className="search-results-scroll-container">
+                  <ul className="list-unstyled">
+                    {results.map((hit, index) => {
+                      const key = hit._source.EntryKey
+                      const {
+                        title = '',
+                        author = '',
+                        year = '',
+                        journal = '',
+                      } = hit._source.Fields ?? {}
 
-                    return (
-                      <li
-                        key={key}
-                        id={`reference-picker-item-${index}`}
-                        tabIndex={-1}
-                        draggable
-                        onDragStart={event => {
-                          const index = selectedKeys.indexOf(key)
-                          startDrag(event, {
-                            key,
-                            from: index === -1 ? null : index,
-                            source: 'row',
-                          })
-                          const label =
-                            event.currentTarget.querySelector<HTMLElement>(
-                              '.reference-result-key'
-                            )
-                          if (label) {
-                            label.classList.add('drag-image')
-                            event.dataTransfer.setDragImage(
-                              label,
-                              8,
-                              label.offsetHeight / 2
-                            )
-                          }
-                        }}
-                        onDragEnd={event => {
-                          event.currentTarget
-                            .querySelector('.reference-result-key')
-                            ?.classList.remove('drag-image')
-                          endDrag()
-                        }}
-                        onClick={() => {
-                          setFocusArea('list')
-                          setFocusedIndex(index)
-                          toggleKey(key)
-                        }}
-                        className={`search-result-hit ${
-                          focusedIndex === index ? 'focused' : ''
-                        } ${selectedKeys.includes(key) ? 'selected-search-result-hit' : ''}`}
-                      >
-                        <OLRow>
-                          <OLCol md={12}>
-                            <span className="hit-title">
-                              {highlight(title, tokens)}
-                            </span>
-                            <span className="float-end reference-result-key">
-                              {highlight(key, tokens)}
-                            </span>
-                          </OLCol>
-                        </OLRow>
+                      return (
+                        <li
+                          key={key}
+                          id={`reference-picker-item-${index}`}
+                          tabIndex={-1}
+                          draggable
+                          onDragStart={event => {
+                            const index = selectedKeys.indexOf(key)
+                            startDrag(event, {
+                              key,
+                              from: index === -1 ? null : index,
+                              source: 'row',
+                            })
+                            const label =
+                              event.currentTarget.querySelector<HTMLElement>(
+                                '.reference-result-key'
+                              )
+                            if (label) {
+                              label.classList.add('drag-image')
+                              event.dataTransfer.setDragImage(
+                                label,
+                                8,
+                                label.offsetHeight / 2
+                              )
+                            }
+                          }}
+                          onDragEnd={event => {
+                            event.currentTarget
+                              .querySelector('.reference-result-key')
+                              ?.classList.remove('drag-image')
+                            endDrag()
+                          }}
+                          onClick={() => {
+                            setFocusArea('list')
+                            setFocusedIndex(index)
+                            toggleKey(key)
+                          }}
+                          className={`search-result-hit ${
+                            focusedIndex === index ? 'focused' : ''
+                          } ${selectedKeys.includes(key) ? 'selected-search-result-hit' : ''}`}
+                        >
+                          <OLRow>
+                            <OLCol md={12}>
+                              <span className="hit-title">
+                                {highlight(title, tokens)}
+                              </span>
+                              <span className="float-end reference-result-key">
+                                {highlight(key, tokens)}
+                              </span>
+                            </OLCol>
+                          </OLRow>
 
-                        <OLRow>
-                          <OLCol md={12}>
-                            {[
-                              highlight(author, tokens),
-                              highlight(journal, tokens),
-                              highlight(year, tokens),
-                            ]
-                              .filter(Boolean)
-                              .reduce<React.ReactNode[]>(
-                                (acc, val, i) =>
-                                  i === 0
-                                    ? [val]
-                                    : acc.concat('\u00A0—\u00A0', val),
-                                []
-                              )}
-                          </OLCol>
-                        </OLRow>
-                      </li>
-                    )
-                  })}
-                </ul>
-              </OLCol>
-            </OLRow>
+                          <OLRow>
+                            <OLCol md={12}>
+                              {[
+                                highlight(author, tokens),
+                                highlight(journal, tokens),
+                                highlight(year, tokens),
+                              ]
+                                .filter(Boolean)
+                                .reduce<React.ReactNode[]>(
+                                  (acc, val, i) =>
+                                    i === 0
+                                      ? [val]
+                                      : acc.concat('\u00A0—\u00A0', val),
+                                  []
+                                )}
+                            </OLCol>
+                          </OLRow>
+                        </li>
+                      )
+                    })}
+                  </ul>
+                </OLCol>
+              </OLRow>
+            )}
+            {applyError && <p role="alert">{t('zotero_picker_stale')}</p>}
           </div>
         </OLModalBody>
 
@@ -521,7 +601,12 @@ export default function ReferencePickerModal({
           <OLButton variant="secondary" onClick={onClose} ref={cancelButtonRef}>
             {t('cancel')}
           </OLButton>
-          <OLButton variant="primary" onClick={handleApply} ref={saveButtonRef}>
+          <OLButton
+            variant="primary"
+            onClick={handleApply}
+            ref={saveButtonRef}
+            disabled={zoteroBusy}
+          >
             {t('apply')}
           </OLButton>
         </OLModalFooter>

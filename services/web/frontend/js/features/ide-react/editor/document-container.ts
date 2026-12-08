@@ -1,7 +1,7 @@
-/* eslint-disable camelcase */
 // Migrated from services/web/frontend/js/ide/editor/Document.js
 
 import RangesTracker from '@overleaf/ranges-tracker'
+import { TextOperation } from 'overleaf-editor-core'
 import { OTType, ShareJsDoc, applyOpsToSnapshot } from './share-js-doc'
 import { debugConsole } from '@/utils/debugging'
 import { Socket } from '@/features/ide-react/connection/types/socket'
@@ -199,6 +199,62 @@ export class DocumentContainer extends EventEmitter {
 
   submitOp(...ops: AnyOperation[]) {
     this.doc?.submitOp(ops)
+  }
+
+  /** Append to a reserved, headless document through the ordinary OT path. */
+  appendAcknowledged(expected: string, insert: string, signal: AbortSignal) {
+    if (
+      signal.aborted ||
+      !this.connected ||
+      !this.joined ||
+      this.cm6 ||
+      this.track_changes_as ||
+      this.hasBufferedOps() ||
+      this.getSnapshot() !== expected ||
+      !insert
+    ) {
+      throw new Error('background append no longer safe')
+    }
+    const share = this.shareDoc
+    // Do not translate visible offsets through hidden tracked deletions.
+    // Refuse rather than silently bypass the project's review semantics.
+    if (
+      share.otType === 'history-ot' &&
+      share.snapshot.getStringLength() !== expected.length
+    ) {
+      throw new Error('background append has tracked deletions')
+    }
+    return new Promise<void>((resolve, reject) => {
+      const cleanup = () => {
+        this.off('error.backgroundAppend', fail)
+        signal.removeEventListener('abort', abort)
+      }
+      const fail = () => {
+        cleanup()
+        reject(new Error('background append not confirmed'))
+      }
+      const abort = fail
+      this.on('error.backgroundAppend', fail)
+      signal.addEventListener('abort', abort, { once: true })
+      try {
+        const ack = (error?: unknown) => {
+          if (error || signal.aborted || !this.joined) return fail()
+          cleanup()
+          resolve()
+        }
+        if (share.otType === 'history-ot') {
+          const operation = new TextOperation()
+          if (expected.length) operation.retain(expected.length)
+          operation.insert(insert, {})
+          share.submitOp([operation], ack)
+        } else {
+          share.submitOp([{ p: expected.length, i: insert }], ack)
+        }
+        this.flush()
+      } catch {
+        fail()
+      }
+    })
   }
 
   private checkConsistency = (editor: EditorFacade) => {

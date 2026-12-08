@@ -4,7 +4,7 @@ import { RequestFailedError } from '@overleaf/fetch-utils'
 /**
  * @typedef {'getRequestToken' | 'exchangeRequestTokenForAccessToken' |
  *   'getConnectionStatus' | 'getGroupsForUser' | 'getCollectionsForLibrary' |
- *   '_fetchBibtex' | 'unlinkAccount'} ZoteroOperation
+ *   '_fetchBibtex' | 'unlinkAccount' | 'searchReferences' | 'exportReference'} ZoteroOperation
  */
 
 /**

@@ -117,3 +117,22 @@ acceptance includes the chosen deployment's persistence and recovery behavior.
 The pinned compiler archive passed offline admission. The production compiler,
 restored project, provider integrations and hosted migration have gates in the
 server-utils release checklist.
+
+## December 7 — individual Zotero citation import candidate
+
+The reference picker keeps project-local search as its default. An explicit
+Zotero tab searches the signed-in user's linked personal or group library,
+exports one selected reference in BibTeX or BibLaTeX, and adds it to an
+editable project bibliography before offering its citation key. Select the
+main bibliography in project settings when multiple editable bibliographies
+exist; otherwise the picker can use the sole bibliography or create a root
+`references.bib`. Existing linked read-only library import/refresh remains a
+separate workflow.
+
+The candidate uses the ordinary collaborative document edit path and waits
+for acknowledgement. It refuses ambiguous/read-only targets, active tracked
+edits, observed duplicate keys and stale citation ranges. Project-wide
+duplicate checking is optimistic under independent concurrent edits; a
+subsequently observed conflict blocks citing and does not trigger unsafe
+rollback. The candidate is not evidence of a live provider round-trip or the
+separate hosted account-level Library product.

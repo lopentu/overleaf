@@ -9,7 +9,7 @@ export interface ShareLatexOTShareDoc extends EventEmitter {
   getText: () => string
   insert: (pos: number, insert: string, fromUndo: boolean) => void
   del: (pos: number, length: number, fromUndo: boolean) => void
-  submitOp(op: any[]): void
+  submitOp(op: any[], callback?: (error?: unknown) => void): void
 }
 
 export interface HistoryOTShareDoc extends EventEmitter {
@@ -17,7 +17,7 @@ export interface HistoryOTShareDoc extends EventEmitter {
   snapshot: StringFileData
   detach_cm6?: () => void
   getText: () => string
-  submitOp(op: any[]): void
+  submitOp(op: any[], callback?: (error?: unknown) => void): void
 }
 
 export type ShareDoc = ShareLatexOTShareDoc | HistoryOTShareDoc
