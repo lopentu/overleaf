@@ -94,6 +94,16 @@ ${(
 }
 
 export const insertCite: Command = view => {
+  if (view.state.readOnly) return false
+  // Only a mounted reference picker claims the request. Otherwise preserve
+  // the ordinary citation snippet.
+  if (
+    !window.dispatchEvent(
+      new CustomEvent('reference:openPicker', { cancelable: true })
+    )
+  ) {
+    return true
+  }
   const { state, dispatch } = view
   const pos = state.selection.main.anchor
   const template = snippets.cite

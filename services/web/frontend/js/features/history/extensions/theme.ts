@@ -1,6 +1,11 @@
 import { EditorView } from '@codemirror/view'
 import { Compartment, TransactionSpec } from '@codemirror/state'
-import { FontFamily, LineHeight, userStyles } from '@/shared/utils/styles'
+import {
+  FontFamily,
+  LineHeight,
+  defaultFontFamily,
+  userStyles,
+} from '@/shared/utils/styles'
 import { ThemeCache } from '@/features/source-editor/utils/theme-cache'
 
 export type Options = {
@@ -20,7 +25,7 @@ const tooltipThemeCache = new ThemeCache()
 
 const createThemeFromOptions = ({
   fontSize = 12,
-  fontFamily = 'monaco',
+  fontFamily = defaultFontFamily,
   lineHeight = 'normal',
 }: Options) => {
   // Theme styles that depend on settings

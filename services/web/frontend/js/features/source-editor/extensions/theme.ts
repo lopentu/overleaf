@@ -3,7 +3,12 @@ import { Annotation, Compartment, TransactionSpec } from '@codemirror/state'
 import { syntaxHighlighting } from '@codemirror/language'
 import { classHighlighter } from './class-highlighter'
 import classNames from 'classnames'
-import { FontFamily, LineHeight, userStyles } from '@/shared/utils/styles'
+import {
+  FontFamily,
+  LineHeight,
+  defaultFontFamily,
+  userStyles,
+} from '@/shared/utils/styles'
 import { ActiveOverallTheme } from '@/shared/hooks/use-active-overall-theme'
 import { ThemeCache } from '../utils/theme-cache'
 import getMeta from '@/utils/meta'
@@ -56,7 +61,7 @@ const tooltipThemeCache = new ThemeCache()
 
 const createThemeFromOptions = ({
   fontSize = 12,
-  fontFamily = 'monaco',
+  fontFamily = defaultFontFamily,
   lineHeight = 'normal',
   activeOverallTheme = 'dark',
 }: Options) => {
@@ -308,9 +313,7 @@ const loadSelectedTheme = async (editorTheme: string) => {
 
     // We store these in a cache, so we'll reuse after the first load
     const extension = [
-      // eslint-disable-next-line @overleaf/no-generated-editor-themes
       EditorView.theme(theme, { dark }),
-      // eslint-disable-next-line @overleaf/no-generated-editor-themes
       EditorView.theme(highlightStyle, { dark }),
     ]
 

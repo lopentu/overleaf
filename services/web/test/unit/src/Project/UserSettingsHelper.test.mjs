@@ -8,6 +8,40 @@ describe('UserSettingsHelper', function () {
     ctx.UserSettingsHelper = (await import(modulePath)).default
   })
 
+  describe('editor font family', function () {
+    it('defaults an unset preference to Source Code Pro', async function (ctx) {
+      const user = { ace: {}, signUpDate: new Date('2026-03-16T00:00:00Z') }
+      const settings = await ctx.UserSettingsHelper.buildUserSettings(
+        ctx.req,
+        ctx.res,
+        user
+      )
+
+      expect(settings.fontFamily).toBe('sourcecodepro')
+    })
+
+    for (const fontFamily of [
+      'lucida',
+      'monaco',
+      'opendyslexicmono',
+      'sourcecodepro',
+    ]) {
+      it(`preserves the explicitly selected ${fontFamily} preference`, async function (ctx) {
+        const user = {
+          ace: { fontFamily },
+          signUpDate: new Date('2022-01-01'),
+        }
+        const settings = await ctx.UserSettingsHelper.buildUserSettings(
+          ctx.req,
+          ctx.res,
+          user
+        )
+
+        expect(settings.fontFamily).toBe(fontFamily)
+      })
+    }
+  })
+
   describe('overall theme', function () {
     it('should return the overall theme if set', async function (ctx) {
       const user = {
