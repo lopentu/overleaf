@@ -197,6 +197,8 @@ async function _fetchBibtex(apiKey, basePath, format) {
 
   try {
     let start = 0
+    /** @type {{total: number, version: string | null} | undefined} */
+    let snapshot
     const headers = buildHeaders(apiKey)
     while (true) {
       const url = `${ZOTERO_API_URL}${basePath}?format=${format}&limit=${limit}&start=${start}&includeTrashed=0`
@@ -207,13 +209,6 @@ async function _fetchBibtex(apiKey, basePath, format) {
           signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
         })
       )
-      const bibtex = bibtexFetched.replace(
-        /^@misc\{noauthor_notitle_nodate(?:-\d+)?,\r?\n\}\r?\n*/gm,
-        ''
-      )
-
-      if (bibtex.trim()) allBibtex += bibtex
-
       const totalResultsHeader = response.headers.get('Total-Results')
       const totalResults = Number(totalResultsHeader)
       if (
@@ -225,8 +220,29 @@ async function _fetchBibtex(apiKey, basePath, format) {
           status: 500,
         })
       }
+      // Multi-object responses report the library version. Keep it opaque:
+      // two different versions can round to the same JavaScript number.
+      const version = response.headers.get('Last-Modified-Version')
+      snapshot ??= { total: totalResults, version }
+      if (
+        totalResults !== snapshot.total ||
+        (snapshot.total > limit &&
+          (version === null ||
+            !/^\d+$/.test(version) ||
+            version !== snapshot.version))
+      ) {
+        throw new OError('Zotero export changed during pagination', {
+          status: 500,
+        })
+      }
+
+      const bibtex = bibtexFetched.replace(
+        /^@misc\{noauthor_notitle_nodate(?:-\d+)?,\r?\n\}\r?\n*/gm,
+        ''
+      )
+      if (bibtex.trim()) allBibtex += bibtex
       start += limit
-      if (start >= totalResults) {
+      if (start >= snapshot.total) {
         break
       }
     }
