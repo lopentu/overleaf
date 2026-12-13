@@ -1300,7 +1300,10 @@ async function wordCount(
     'wordcount'
   )
   url.searchParams.set('file', filename)
-  url.searchParams.set('image', req.compile.options.imageName)
+  const { imageName } = req.compile.options
+  if (imageName != null && imageName !== '') {
+    url.searchParams.set('image', imageName)
+  }
 
   const requestWordCount = async opts => {
     const { body } = await _makeRequestWithClsiServerId(
@@ -1370,7 +1373,9 @@ async function syncTeX(
     'compileFromClsiCache',
     compileFromClsiCache && ['alpha', 'priority'].includes(compileGroup)
   )
-  url.searchParams.set('imageName', imageName)
+  if (imageName != null && imageName !== '') {
+    url.searchParams.set('imageName', imageName)
+  }
   for (const [key, value] of Object.entries(validatedOptions)) {
     url.searchParams.set(key, value)
   }

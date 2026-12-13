@@ -1789,7 +1789,45 @@ describe('ClsiManager', function () {
     })
   })
 
+  describe('SyncTeX image selection', function () {
+    for (const direction of ['code', 'pdf']) {
+      for (const imageName of [undefined, 'mock-image-name']) {
+        it(`forwards ${direction} with ${imageName ?? 'the default image'}`, async function (ctx) {
+          await ctx.ClsiManager.promises.syncTeX(ctx.project._id, ctx.user_id, {
+            direction,
+            compileFromClsiCache: false,
+            limits: { compileBackendClass: 'free', compileGroup: 'standard' },
+            imageName,
+            validatedOptions: {},
+            clsiServerId: 'node-1',
+          })
+
+          const [url] = ctx.FetchUtils.fetchString.getCall(0).args
+          expect(url.pathname).to.equal(
+            `/project/${ctx.project._id}/user/${ctx.user_id}/sync/${direction}`
+          )
+          expect(url.searchParams.get('imageName')).to.equal(imageName ?? null)
+        })
+      }
+    }
+  })
+
   describe('wordCount', function () {
+    it('omits the image query parameter for a project using the default image', async function (ctx) {
+      delete ctx.project.imageName
+      await ctx.ClsiManager.promises.wordCount(
+        ctx.project._id,
+        ctx.user_id,
+        false,
+        { compileBackendClass: 'free', compileGroup: 'standard' },
+        'node-1',
+        { rootResourcePath: 'main.tex' }
+      )
+
+      const [url] = ctx.FetchUtils.fetchString.getCall(0).args
+      expect(url.searchParams.has('image')).to.equal(false)
+    })
+
     describe('with root file', function () {
       beforeEach(async function (ctx) {
         await ctx.ClsiManager.promises.wordCount(
