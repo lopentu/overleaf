@@ -63,9 +63,10 @@ export function buildLatexCommand(
   if (nestedSource) {
     // Load the project-root rc file first, then enter the source directory.
     // Latexmk's -cd would pass a basename that TeX can find in the output directory.
+    // Refresh Latexmk's cached cwd so it keeps the project-root output directory.
     command.push(
       '-e',
-      'chdir(File::Basename::dirname($ARGV[-1])) or die "Cannot enter the compile source directory"'
+      'chdir(File::Basename::dirname($ARGV[-1])) or die "Cannot enter the compile source directory"; cache_good_cwd()'
     )
   }
   mainFile = mainFile.replace(/\.(Rtex|md|Rmd|Rnw)$/, '.tex')
