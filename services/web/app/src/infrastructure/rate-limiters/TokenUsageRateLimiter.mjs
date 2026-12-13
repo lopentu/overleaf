@@ -87,6 +87,7 @@ export default class TokenUsageRateLimiter {
         },
       ],
       {
+        updatePipeline: true,
         new: true,
         upsert: true,
       }

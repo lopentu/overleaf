@@ -1,5 +1,5 @@
 import { callbackifyAll, promiseMapWithLimit } from '@overleaf/promise-utils'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Settings from '@overleaf/settings'
 import logger from '@overleaf/logger'
 import { fetchJson } from '@overleaf/fetch-utils'

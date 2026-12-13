@@ -1,43 +1,45 @@
 import OError from '@overleaf/o-error'
+import { callbackify } from 'node:util'
 import { db, ObjectId } from './mongodb.js'
 import * as HistoryStoreManager from './HistoryStoreManager.js'
 import * as UpdatesProcessor from './UpdatesProcessor.js'
 import * as WebApiManager from './WebApiManager.js'
 
-export function cloneLabels(sourceProjectId, targetProjectId, callback) {
-  db.projectHistoryLabels
-    .find({ project_id: new ObjectId(sourceProjectId) })
-    .project({ _id: 0, project_id: 0 })
-    .toArray((err, labels) => {
-      if (err) return callback(OError.tag(err))
-      if (labels.length === 0) return callback()
-      db.projectHistoryLabels.insertMany(
+export const cloneLabels = callbackify(
+  async (sourceProjectId, targetProjectId) => {
+    try {
+      const labels = await db.projectHistoryLabels
+        .find({ project_id: new ObjectId(sourceProjectId) })
+        .project({ _id: 0, project_id: 0 })
+        .toArray()
+      if (labels.length === 0) return
+      await db.projectHistoryLabels.insertMany(
         labels.map(label => ({
           ...label,
           project_id: new ObjectId(targetProjectId),
-        })),
-        err => {
-          if (err) return callback(OError.tag(err))
-          callback()
-        }
+        }))
       )
-    })
-}
+    } catch (error) {
+      throw OError.tag(error)
+    }
+  }
+)
 
 export function getLabels(projectId, callback) {
   _toObjectId(projectId, function (error, projectId) {
     if (error) {
       return callback(OError.tag(error))
     }
-    db.projectHistoryLabels
-      .find({ project_id: new ObjectId(projectId) })
-      .toArray(function (error, labels) {
-        if (error) {
-          return callback(OError.tag(error))
-        }
-        const formattedLabels = labels.map(_formatLabel)
-        callback(null, formattedLabels)
-      })
+    callbackify(async () => {
+      try {
+        const labels = await db.projectHistoryLabels
+          .find({ project_id: new ObjectId(projectId) })
+          .toArray()
+        return labels.map(_formatLabel)
+      } catch (error) {
+        throw OError.tag(error)
+      }
+    })(callback)
   })
 }
 
@@ -78,13 +80,15 @@ export function createLabel(
       if (userId) {
         label.user_id = userId
       }
-      db.projectHistoryLabels.insertOne(label, function (error, confirmation) {
-        if (error) {
-          return callback(OError.tag(error))
+      callbackify(async () => {
+        try {
+          const result = await db.projectHistoryLabels.insertOne(label)
+          label._id = result.insertedId
+          return _formatLabel(label)
+        } catch (error) {
+          throw OError.tag(error)
         }
-        label._id = confirmation.insertedId
-        callback(null, _formatLabel(label))
-      })
+      })(callback)
     })
   })
 }
@@ -98,14 +102,13 @@ export function deleteLabelForUser(projectId, userId, labelId, callback) {
       if (error) {
         return callback(OError.tag(error))
       }
-      db.projectHistoryLabels.deleteOne(
-        {
+      callbackify(async () =>
+        db.projectHistoryLabels.deleteOne({
           _id: new ObjectId(labelId),
           project_id: new ObjectId(projectId),
           user_id: new ObjectId(userId),
-        },
-        callback
-      )
+        })
+      )(callback)
     }
   )
 }
@@ -115,13 +118,12 @@ export function deleteLabel(projectId, labelId, callback) {
     if (error) {
       return callback(OError.tag(error))
     }
-    db.projectHistoryLabels.deleteOne(
-      {
+    callbackify(async () =>
+      db.projectHistoryLabels.deleteOne({
         _id: new ObjectId(labelId),
         project_id: new ObjectId(projectId),
-      },
-      callback
-    )
+      })
+    )(callback)
   })
 }
 
@@ -130,15 +132,12 @@ export function transferLabels(fromUserId, toUserId, callback) {
     if (error) {
       return callback(OError.tag(error))
     }
-    db.projectHistoryLabels.updateMany(
-      {
-        user_id: fromUserId,
-      },
-      {
-        $set: { user_id: toUserId },
-      },
-      callback
-    )
+    callbackify(async () =>
+      db.projectHistoryLabels.updateMany(
+        { user_id: fromUserId },
+        { $set: { user_id: toUserId } }
+      )
+    )(callback)
   })
 }
 

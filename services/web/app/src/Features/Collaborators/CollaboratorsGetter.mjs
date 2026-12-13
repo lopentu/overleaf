@@ -2,7 +2,7 @@
 import { callbackify } from 'node:util'
 
 import pLimit from 'p-limit'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import OError from '@overleaf/o-error'
 import { Project } from '../../models/Project.mjs'
 import UserGetter from '../User/UserGetter.mjs'
@@ -17,7 +17,7 @@ import Metrics from '@overleaf/metrics'
 
 const { ObjectId } = mongodb
 
-/** @import {ObjectId} from "mongodb-legacy" */
+/** @import {ObjectId} from "mongodb" */
 
 /** @import { PrivilegeLevel, Source, PublicAccessLevel } from "../Authorization/types" */
 

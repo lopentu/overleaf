@@ -5,7 +5,7 @@ import { setTimeout } from 'node:timers/promises'
 import pProps from 'p-props'
 import logger from '@overleaf/logger'
 import { expressify } from '@overleaf/promise-utils'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import ProjectDeleter from './ProjectDeleter.mjs'
 import { DeletedProjectReasons } from './DeletedProjectReasons.mjs'
 import ProjectDuplicator from './ProjectDuplicator.mjs'
@@ -808,7 +808,11 @@ const _ProjectController = {
         user
       )
 
-      if (!project.imageName) await EditorController.promises.setImageName(projectId, Settings.currentImageName)
+      if (!project.imageName)
+        await EditorController.promises.setImageName(
+          projectId,
+          Settings.currentImageName
+        )
 
       const privilegeLevel =
         await AuthorizationManager.promises.getPrivilegeLevelForProject(
@@ -933,7 +937,9 @@ const _ProjectController = {
       }
 
       const isAdminOrTemplateOwner =
-        hasAdminAccess(user) || Settings.templates?.nonAdminCanManage || Settings.templates?.user_id === userId
+        hasAdminAccess(user) ||
+        Settings.templates?.nonAdminCanManage ||
+        Settings.templates?.user_id === userId
       const showTemplatesServerPro =
         Features.hasFeature('templates-server-pro') && isAdminOrTemplateOwner
 

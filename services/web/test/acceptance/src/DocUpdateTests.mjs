@@ -2,7 +2,7 @@ import User from './helpers/User.mjs'
 import request from './helpers/request.js'
 import { expect } from 'chai'
 import settings from '@overleaf/settings'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const ObjectId = mongodb.ObjectId
 

@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
 import OError from '@overleaf/o-error'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const modulePath = '../../../../app/src/Features/Editor/EditorController'
 

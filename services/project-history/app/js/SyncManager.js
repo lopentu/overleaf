@@ -293,7 +293,7 @@ async function setResyncState(projectId, syncState, durable = false) {
         $slice: MAX_RESYNC_HISTORY_RECORDS,
       },
     },
-    $currentDate: { lastUpdated: true },
+    $currentDate: { lastUpdated: /** @type {const} */ (true) },
   }
 
   // handle different cases

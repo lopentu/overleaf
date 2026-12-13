@@ -1,4 +1,5 @@
 import { expect } from 'chai'
+import { callbackify } from 'node:util'
 import Settings from '@overleaf/settings'
 import RedisWrapper from '@overleaf/redis-wrapper'
 import { db, ObjectId } from '../../../../app/js/mongodb.js'
@@ -221,9 +222,9 @@ export async function setFailures(failureEntries) {
   return await db.projectHistoryFailures.insertMany(failureEntries)
 }
 
-export function getFailure(projectId, callback) {
-  db.projectHistoryFailures.findOne({ project_id: projectId }, callback)
-}
+export const getFailure = callbackify(function getFailure(projectId) {
+  return db.projectHistoryFailures.findOne({ project_id: projectId })
+})
 
 export async function clearFailure(projectId) {
   await db.projectHistoryFailures.deleteOne({ project_id: projectId })

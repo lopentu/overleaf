@@ -3,7 +3,7 @@ import sinon from 'sinon'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 import PrivilegeLevels from '../../../../app/src/Features/Authorization/PrivilegeLevels.mjs'
 import PublicAccessLevels from '../../../../app/src/Features/Authorization/PublicAccessLevels.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 const modulePath =
   '../../../../app/src/Features/Authorization/AuthorizationManager.mjs'
 
@@ -76,7 +76,7 @@ describe('AuthorizationManager', function () {
       moduleImportSequence: [],
     }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

@@ -3,7 +3,7 @@
 const Metrics = require('@overleaf/metrics')
 const MongoUtils = require('@overleaf/mongo-utils')
 const Settings = require('@overleaf/settings')
-const { MongoClient, ObjectId, ReadPreference } = require('mongodb-legacy')
+const { MongoClient, ObjectId, ReadPreference } = require('mongodb')
 
 const READ_PREFERENCE_SECONDARY = Settings.mongo.hasSecondaries
   ? ReadPreference.secondary.mode

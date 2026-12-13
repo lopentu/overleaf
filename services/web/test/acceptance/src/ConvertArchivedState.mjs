@@ -1,6 +1,6 @@
 import { expect } from 'chai'
 import { exec } from 'node:child_process'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import UserHelper from './helpers/User.mjs'
 
 const User = UserHelper.promises

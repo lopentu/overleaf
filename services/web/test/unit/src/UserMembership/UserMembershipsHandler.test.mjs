@@ -1,6 +1,6 @@
 import { beforeEach, describe, it, vi } from 'vitest'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const assertCalledWith = sinon.assert.calledWith
 const modulePath =

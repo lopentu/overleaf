@@ -1,6 +1,6 @@
 import sinon from 'sinon'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ObjectId } from 'mongodb-legacy'
+import { ObjectId } from 'mongodb'
 import Errors from '../../../app/js/Errors.js'
 import path from 'node:path'
 

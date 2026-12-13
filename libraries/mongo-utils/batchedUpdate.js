@@ -1,5 +1,4 @@
 // @ts-check
-/* eslint-disable no-console */
 const { ObjectId, ReadPreference } = require('mongodb')
 
 const READ_PREFERENCE_SECONDARY =
@@ -27,7 +26,6 @@ let BATCHED_UPDATE_RUNNING = false
 
 /**
  * @typedef {import("mongodb").Collection} Collection
- * @typedef {import("mongodb-legacy").Collection} LegacyCollection
  * @typedef {import("mongodb").Document} Document
  * @typedef {import("mongodb").FindOptions} FindOptions
  * @typedef {import("mongodb").UpdateFilter<Document>} UpdateDocument
@@ -81,7 +79,7 @@ function refreshGlobalOptionsForBatchedUpdate(options = {}) {
 }
 
 /**
- * @param {Collection | LegacyCollection} collection
+ * @param {Collection} collection
  * @param {Document} query
  * @param {ObjectId} start
  * @param {ObjectId} end
@@ -117,7 +115,7 @@ async function getNextBatch(
 }
 
 /**
- * @param {Collection | LegacyCollection} collection
+ * @param {Collection} collection
  * @param {Array<Document>} nextBatch
  * @param {UpdateDocument} update
  * @return {Promise<void>}
@@ -188,7 +186,7 @@ function getNextEnd(start) {
 }
 
 /**
- * @param {Collection | LegacyCollection} collection
+ * @param {Collection} collection
  * @return {Promise<ObjectId|null>}
  */
 async function getIdEdgePast(collection) {
@@ -205,7 +203,7 @@ async function getIdEdgePast(collection) {
 }
 
 /**
- * @param {Collection | LegacyCollection} collection
+ * @param {Collection} collection
  * @param {Document} query
  * @param {UpdateDocument | ((batch: Array<Document>) => Promise<void>)} update
  * @param {Document} [projection]
@@ -286,7 +284,7 @@ async function batchedUpdate(
 }
 
 /**
- * @param {Collection | LegacyCollection} collection
+ * @param {Collection} collection
  * @param {Document} query
  * @param {UpdateDocument | ((batch: Array<Object>) => Promise<void>)} update
  * @param {Document} [projection]

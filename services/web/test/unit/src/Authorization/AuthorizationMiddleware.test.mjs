@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { setReqValidationModeForTests } from '@overleaf/validation-tools'
 
 const { ObjectId } = mongodb
@@ -59,7 +59,7 @@ describe('AuthorizationMiddleware', function () {
       default: ctx.HttpErrorHandler,
     }))
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

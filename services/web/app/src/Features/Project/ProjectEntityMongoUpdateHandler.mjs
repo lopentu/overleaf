@@ -2,7 +2,7 @@ import { callbackify } from 'node:util'
 import { callbackifyMultiResult } from '@overleaf/promise-utils'
 import logger from '@overleaf/logger'
 import path from 'node:path'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Settings from '@overleaf/settings'
 import OError from '@overleaf/o-error'
 import {

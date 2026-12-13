@@ -1,5 +1,5 @@
 import { expect } from 'chai'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import nock from 'nock'
 import Core from 'overleaf-editor-core'
 import * as ProjectHistoryClient from './helpers/ProjectHistoryClient.js'

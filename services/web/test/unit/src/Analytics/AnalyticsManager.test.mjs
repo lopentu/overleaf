@@ -3,7 +3,7 @@ import path from 'node:path'
 import sinon from 'sinon'
 import MockRequest from '../helpers/MockRequest.mjs'
 import MockResponse from '../helpers/MockResponse.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const { ObjectId } = mongodb
 

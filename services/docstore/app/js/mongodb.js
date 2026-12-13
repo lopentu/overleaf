@@ -4,7 +4,7 @@ import Metrics from '@overleaf/metrics'
 
 import Settings from '@overleaf/settings'
 import MongoUtils from '@overleaf/mongo-utils'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const { MongoClient, ObjectId, BSON, ReadPreference } = mongodb
 

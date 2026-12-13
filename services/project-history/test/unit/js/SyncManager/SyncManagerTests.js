@@ -1,6 +1,6 @@
 import sinon from 'sinon'
 import { expect } from 'chai'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import tk from 'timekeeper'
 import {
   File,

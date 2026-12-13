@@ -161,7 +161,8 @@ describe('publishing a gallery template', function () {
       templateOwnerName: 'Existing owner',
     })
     let reservedVersion = 2
-    Template.findOneAndUpdate.mockImplementation((filter, update) => {
+    Template.findOneAndUpdate.mockImplementation((filter, update, options) => {
+      expect(options.updatePipeline).toBe(true)
       expect(filter).toEqual({
         _id: first._id,
         owner: first.owner,

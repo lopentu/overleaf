@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import NotificationsController from '../../../app/js/NotificationsController.ts'
 import Notifications from '../../../app/js/Notifications.js'
-import { ObjectId } from 'mongodb-legacy'
+import { ObjectId } from 'mongodb'
 const modulePath = '../../../app/js/NotificationsController.js'
 
 const userId = '51dc93e6fb625a261300003b'

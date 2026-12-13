@@ -1,5 +1,5 @@
 import chai, { expect } from 'chai'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Path from 'node:path'
 import fs from 'node:fs'
 import { Project } from '../../../app/src/models/Project.mjs'

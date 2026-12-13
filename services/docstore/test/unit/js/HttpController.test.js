@@ -1,7 +1,7 @@
 import sinon from 'sinon'
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest'
 import path from 'node:path'
-import { ObjectId } from 'mongodb-legacy'
+import { ObjectId } from 'mongodb'
 import Errors from '../../../app/js/Errors.js'
 
 const modulePath = path.join(

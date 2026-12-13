@@ -4,7 +4,7 @@
 
 import minimist from 'minimist'
 
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { db } from '../app/src/infrastructure/mongodb.mjs'
 import Errors from '../app/src/Features/Errors/Errors.js'
 import ProjectEntityMongoUpdateHandler from '../app/src/Features/Project/ProjectEntityMongoUpdateHandler.mjs'

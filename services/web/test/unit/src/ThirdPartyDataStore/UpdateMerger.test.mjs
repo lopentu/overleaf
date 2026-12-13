@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
 import { Writable } from 'node:stream'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { blobHashFromString } from 'overleaf-editor-core/lib/blob_utils.js'
 
 const { ObjectId } = mongodb

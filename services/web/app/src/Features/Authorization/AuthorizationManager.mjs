@@ -1,5 +1,5 @@
 import { callbackify } from 'node:util'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Features from '../../infrastructure/Features.mjs'
 import CollaboratorsGetter from '../Collaborators/CollaboratorsGetter.mjs'
 import CollaboratorsHandler from '../Collaborators/CollaboratorsHandler.mjs'

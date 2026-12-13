@@ -12,7 +12,13 @@ import async from 'async'
 import logger from '@overleaf/logger'
 import Settings from '@overleaf/settings'
 import redis from '@overleaf/redis-wrapper'
+import { callbackify } from 'node:util'
 import { db, ObjectId } from '../app/js/mongodb.js'
+
+const findProject = callbackify(db.projects.findOne.bind(db.projects))
+const deleteHistoryFailure = callbackify(
+  db.projectHistoryFailures.deleteOne.bind(db.projectHistoryFailures)
+)
 
 logger.logger.level('fatal')
 
@@ -34,7 +40,7 @@ function checkAndClear(project, callback) {
   console.log('checking project', projectId)
 
   function checkDeleted(cb) {
-    db.projects.findOne(
+    findProject(
       { _id: new ObjectId(projectId) },
       { projection: { overleaf: true } },
       (err, result) => {
@@ -99,13 +105,10 @@ function checkAndClear(project, callback) {
   function clearMongoEntry(cb) {
     if (force) {
       console.log('deleting key in mongo projectHistoryFailures', projectId)
-      db.projectHistoryFailures.deleteOne(
-        { project_id: projectId },
-        (err, result) => {
-          console.log('got result from remove', err, result)
-          cb(err)
-        }
-      )
+      deleteHistoryFailure({ project_id: projectId }, (err, result) => {
+        console.log('got result from remove', err, result)
+        cb(err)
+      })
     } else {
       console.log('would delete failure record for', projectId, 'from mongo')
       cb()

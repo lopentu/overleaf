@@ -1,5 +1,5 @@
 import { expect } from 'chai'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import nock from 'nock'
 import { expectValidationError } from '@overleaf/validation-tools/testUtils.js'
 import * as ProjectHistoryClient from './helpers/ProjectHistoryClient.js'

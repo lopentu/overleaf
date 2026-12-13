@@ -3,7 +3,7 @@ import settings from '@overleaf/settings'
 import { callbackify } from 'node:util'
 import { db, ObjectId } from '../../infrastructure/mongodb.mjs'
 import Errors from '../Errors/Errors.js'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import OError from '@overleaf/o-error'
 
 const { ReturnDocument } = mongodb

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
 import MockRequest from '../helpers/MockRequest.mjs'
 import MockResponse from '../helpers/MockResponse.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 import _ from 'lodash'
 

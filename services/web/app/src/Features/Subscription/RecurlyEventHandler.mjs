@@ -1,7 +1,7 @@
 import AnalyticsManager from '../Analytics/AnalyticsManager.mjs'
 import SubscriptionEmailHandler from './SubscriptionEmailHandler.mjs'
 import { AI_ADD_ON_CODE } from './AiHelper.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import SubscriptionLocator from './SubscriptionLocator.mjs'
 
 const { ObjectId } = mongodb

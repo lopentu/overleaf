@@ -12,7 +12,14 @@ import async from 'async'
 import logger from '@overleaf/logger'
 import Settings from '@overleaf/settings'
 import redis from '@overleaf/redis-wrapper'
+import { callbackify } from 'node:util'
 import { db, ObjectId } from '../app/js/mongodb.js'
+
+const findProject = callbackify(db.projects.findOne.bind(db.projects))
+const updateProject = callbackify(db.projects.updateOne.bind(db.projects))
+const deleteHistoryFailure = callbackify(
+  db.projectHistoryFailures.deleteOne.bind(db.projectHistoryFailures)
+)
 import { fetchStringWithResponse } from '@overleaf/fetch-utils'
 
 logger.logger.level('fatal')
@@ -38,7 +45,7 @@ function checkAndClear(project, callback) {
   // (unless they are v1 projects).
 
   function checkNotV1Project(cb) {
-    db.projects.findOne(
+    findProject(
       { _id: new ObjectId(projectId) },
       { projection: { overleaf: true } },
       (err, result) => {
@@ -105,7 +112,7 @@ function checkAndClear(project, callback) {
     if (force) {
       console.log('2. deleting overleaf.history.id in mongo project', projectId)
       // Accessing mongo projects collection directly - BE CAREFUL!
-      db.projects.updateOne(
+      updateProject(
         { _id: new ObjectId(projectId) },
         { $rename: { 'overleaf.history.id': 'overleaf.history.deleted_id' } },
         (err, result) => {
@@ -171,13 +178,10 @@ function checkAndClear(project, callback) {
   function clearMongoEntry(cb) {
     if (force) {
       console.log('5. deleting key in mongo projectHistoryFailures', projectId)
-      db.projectHistoryFailures.deleteOne(
-        { project_id: projectId },
-        (err, result) => {
-          console.log(' - got result from remove', err, result)
-          cb(err)
-        }
-      )
+      deleteHistoryFailure({ project_id: projectId }, (err, result) => {
+        console.log(' - got result from remove', err, result)
+        cb(err)
+      })
     } else {
       console.log('5. would delete failure record for', projectId, 'from mongo')
       cb()

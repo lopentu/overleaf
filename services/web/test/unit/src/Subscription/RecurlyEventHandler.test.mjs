@@ -1,5 +1,5 @@
 import { beforeEach, describe, it, vi } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import sinon from 'sinon'
 
 const { ObjectId } = mongodb
@@ -29,7 +29,7 @@ describe('RecurlyEventHandler', function () {
       },
     }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

@@ -1,7 +1,7 @@
 import { Project } from '../../models/Project.mjs'
 import PublicAccessLevels from '../Authorization/PublicAccessLevels.mjs'
 import PrivilegeLevels from '../Authorization/PrivilegeLevels.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Metrics from '@overleaf/metrics'
 import Settings from '@overleaf/settings'
 import logger from '@overleaf/logger'

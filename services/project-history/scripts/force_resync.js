@@ -11,7 +11,13 @@
 import async from 'async'
 import Settings from '@overleaf/settings'
 import redis from '@overleaf/redis-wrapper'
+import { callbackify } from 'node:util'
 import { db, ObjectId } from '../app/js/mongodb.js'
+
+const findProject = callbackify(db.projects.findOne.bind(db.projects))
+const findHistoryFailure = callbackify(
+  db.projectHistoryFailures.findOne.bind(db.projectHistoryFailures)
+)
 import * as SyncManager from '../app/js/SyncManager.js'
 import * as UpdatesProcessor from '../app/js/UpdatesProcessor.js'
 
@@ -39,7 +45,7 @@ function checkAndClear(project, callback) {
   // (unless they are v1 projects).
 
   function checkNotV1Project(cb) {
-    db.projects.findOne(
+    findProject(
       { _id: new ObjectId(projectId) },
       { projection: { overleaf: true } },
       (err, result) => {
@@ -132,7 +138,7 @@ function checkAndClear(project, callback) {
   function checkMongoFailureEntry(cb) {
     if (force) {
       console.log('5. checking key in mongo projectHistoryFailures', projectId)
-      db.projectHistoryFailures.findOne(
+      findHistoryFailure(
         { project_id: projectId },
         { projection: { _id: 1 } },
         (err, result) => {
