@@ -24,7 +24,7 @@ import {
 import { readScheduledStructuralPullJournal } from './GitHubStructuralPullScheduleEvidence.mjs'
 const { normalizeQuery } = Mongo
 
-/** @typedef {string | import('mongoose').Types.ObjectId | import('mongodb-legacy').ObjectId} ProjectId */
+/** @typedef {string | import('mongoose').Types.ObjectId | import('mongodb').ObjectId} ProjectId */
 /** @typedef {import('mongoose').InferSchemaType<typeof import('../models/githubSyncProjectStates.mjs').GitHubSyncProjectStatesSchema>} ProjectState */
 
 /**
@@ -895,7 +895,7 @@ async function releasePersonalMerge(projectId, linkId, attemptId, binding) {
 /**
  * @typedef {z.infer<typeof personalAppendIntent>} PersonalAppendIntent
  * @typedef {(intent: Readonly<PersonalAppendIntent>) => Promise<boolean>} AuthorizePersonalAppend
- * @typedef {import('mongoose').FilterQuery<import('mongoose').InferSchemaType<typeof GitHubSyncRefUpdateLedgers.schema>>} RefLedgerFilter
+ * @typedef {import('mongoose').QueryFilter<import('mongoose').InferSchemaType<typeof GitHubSyncRefUpdateLedgers.schema>>} RefLedgerFilter
  * @typedef {import('mongoose').UpdateQuery<import('mongoose').InferSchemaType<typeof GitHubSyncRefUpdateLedgers.schema>>} RefLedgerUpdate
  */
 
@@ -1429,7 +1429,7 @@ function matchRefUpdateIntent(prefix, intent) {
   return fields
 }
 
-/** @param {import('mongoose').FilterQuery<import('mongoose').InferSchemaType<typeof GitHubSyncRefUpdateLedgers.schema>>} filter */
+/** @param {RefLedgerFilter} filter */
 function readRefUpdateLedger(filter) {
   return GitHubSyncRefUpdateLedgers.findOne(filter)
     .read('primary')

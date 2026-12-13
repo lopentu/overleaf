@@ -1,6 +1,6 @@
 import AbstractMockApi from './AbstractMockApi.mjs'
 import _ from 'lodash'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { plainTextResponse } from '../../../../app/src/infrastructure/Response.mjs'
 import { parseReq, z, zz } from '@overleaf/validation-tools'
 

@@ -1,5 +1,5 @@
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import path from 'node:path'
 import { assert, beforeEach, describe, expect, it, vi } from 'vitest'
 import Errors from '../../../app/js/Errors.js'

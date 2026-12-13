@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
 import path from 'node:path'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import nock from 'nock'
 
 const { ObjectId } = mongodb

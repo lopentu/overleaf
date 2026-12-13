@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { callbackify } from '@overleaf/promise-utils'
 import { Institution } from '../../models/Institution.mjs'
 import { Subscription } from '../../models/Subscription.mjs'

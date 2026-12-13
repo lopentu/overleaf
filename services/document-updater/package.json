@@ -34,8 +34,7 @@
     "express": "4.22.1",
     "lodash": "^4.18.1",
     "minimist": "^1.2.8",
-    "mongodb": "6.12.0",
-    "mongodb-legacy": "6.1.3",
+    "mongodb": "7.9.1",
     "overleaf-editor-core": "workspace:*"
   },
   "devDependencies": {

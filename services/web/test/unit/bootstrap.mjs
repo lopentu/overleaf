@@ -6,7 +6,7 @@ import Metrics from '@overleaf/metrics'
 import sinonChai from 'sinon-chai'
 import chaiAsPromised from 'chai-as-promised'
 import mongoose from 'mongoose'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 mongodb.ObjectId.cacheHexString = true
 

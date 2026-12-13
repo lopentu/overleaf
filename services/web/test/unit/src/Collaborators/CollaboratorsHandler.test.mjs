@@ -3,7 +3,7 @@ import path from 'node:path'
 import sinon from 'sinon'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 import { Project } from '../../../../app/src/models/Project.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { setTimeout } from 'node:timers/promises'
 
 const { ObjectId } = mongodb
@@ -1169,7 +1169,7 @@ describe('CollaboratorsHandler', function () {
               appended.requestedAt instanceof Date
             )
           }),
-          sinon.match({ returnDocument: 'before' })
+          sinon.match({ returnDocument: 'before', updatePipeline: true })
         )
         .chain('exec')
         // before-doc has no entry for this user -> isNew

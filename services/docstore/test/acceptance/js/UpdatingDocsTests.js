@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { expectValidationError } from '@overleaf/validation-tools/testUtils.js'
 import DocstoreApp from './helpers/DocstoreApp.js'
 import DocstoreClient from './helpers/DocstoreClient.js'

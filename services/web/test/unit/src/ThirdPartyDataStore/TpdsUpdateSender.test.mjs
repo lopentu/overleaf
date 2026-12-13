@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import path from 'node:path'
 import sinon from 'sinon'
 
@@ -76,7 +76,7 @@ describe('TpdsUpdateSender', function () {
       promises: { getUsers },
     }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
 import { RequestFailedError } from '@overleaf/fetch-utils'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 vi.mock('../../../../app/src/Features/Errors/Errors.js', () =>
   vi.importActual('../../../../app/src/Features/Errors/Errors.js')

@@ -1,5 +1,5 @@
 import { afterEach, chai, vi } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import chaiAsPromised from 'chai-as-promised'
 
 // Chai configuration

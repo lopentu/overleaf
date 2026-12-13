@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import sinon from 'sinon'
 import tk from 'timekeeper'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 const modulePath =
   '../../../../app/src/Features/Authentication/SessionManager.mjs'
 

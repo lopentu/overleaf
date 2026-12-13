@@ -105,8 +105,8 @@ function deleteTestSuite(deleteDoc) {
       setTimeout(done, 500)
     })
 
-    afterEach(function cleanupDoc(done) {
-      db.docs.deleteOne({ _id: this.doc_id }, done)
+    afterEach(async function cleanupDoc() {
+      await db.docs.deleteOne({ _id: this.doc_id })
     })
 
     it('should set the deleted flag in the doc', async function () {

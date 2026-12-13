@@ -1,6 +1,6 @@
 import sinon from 'sinon'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { ObjectId } from 'mongodb-legacy'
+import { ObjectId } from 'mongodb'
 import Errors from '../../../app/js/Errors.js'
 import * as StreamToBuffer from '../../../app/js/StreamToBuffer.js'
 

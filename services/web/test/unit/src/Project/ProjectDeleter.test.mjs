@@ -4,7 +4,7 @@ import tk from 'timekeeper'
 import moment from 'moment'
 import { Project } from '../../../../app/src/models/Project.mjs'
 import { DeletedProject } from '../../../../app/src/models/DeletedProject.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 const modulePath = '../../../../app/src/Features/Project/ProjectDeleter'
 

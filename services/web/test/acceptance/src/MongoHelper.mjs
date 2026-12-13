@@ -1,5 +1,5 @@
 import { expect } from 'chai'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import mongoose from 'mongoose'
 import { User as UserModel } from '../../../app/src/models/User.mjs'
 import { db } from '../../../app/src/infrastructure/mongodb.mjs'

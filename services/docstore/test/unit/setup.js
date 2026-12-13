@@ -2,7 +2,7 @@ import { afterEach, beforeEach, chai, vi } from 'vitest'
 import sinon from 'sinon'
 import sinonChai from 'sinon-chai'
 import chaiAsPromised from 'chai-as-promised'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 // ensure every ObjectId has the id string as a property for correct comparisons
 mongodb.ObjectId.cacheHexString = true

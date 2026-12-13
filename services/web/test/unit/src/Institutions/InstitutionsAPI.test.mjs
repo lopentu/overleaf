@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import path from 'node:path'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 import { RequestFailedError } from '@overleaf/fetch-utils'
 

@@ -5,7 +5,16 @@ import logger from '@overleaf/logger'
 import Settings from '@overleaf/settings'
 import redis from '@overleaf/redis-wrapper'
 import path from 'node:path'
+import { callbackify } from 'node:util'
 import { db, ObjectId } from '../app/js/mongodb.js'
+
+const findProject = callbackify(db.projects.findOne.bind(db.projects))
+const findDeletedProject = callbackify(
+  db.deletedProjects.findOne.bind(db.deletedProjects)
+)
+const deleteHistoryFailure = callbackify(
+  db.projectHistoryFailures.deleteOne.bind(db.projectHistoryFailures)
+)
 
 logger.logger.level('fatal')
 
@@ -20,7 +29,7 @@ let delay = 0
 function checkAndClear(project, callback) {
   const projectId = project.project_id
   function checkDeleted(cb) {
-    db.projects.findOne(
+    findProject(
       { _id: new ObjectId(projectId) },
       { projection: { _id: 1 } },
       (err, result) => {
@@ -38,7 +47,7 @@ function checkAndClear(project, callback) {
   }
 
   function checkRecoverable(cb) {
-    db.deletedProjects.findOne(
+    findDeletedProject(
       {
         // this condition makes use of the index
         'deleterData.deletedProjectId': new ObjectId(projectId),
@@ -86,7 +95,7 @@ function checkAndClear(project, callback) {
   function clearMongoEntry(cb) {
     if (force) {
       console.log('deleting key in mongo projectHistoryFailures', projectId)
-      db.projectHistoryFailures.deleteOne({ project_id: projectId }, cb)
+      deleteHistoryFailure({ project_id: projectId }, cb)
     } else {
       console.log('would delete failure record for', projectId, 'from mongo')
       cb()

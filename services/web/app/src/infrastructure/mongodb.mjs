@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import OError from '@overleaf/o-error'
 import Settings from '@overleaf/settings'
 import MongoUtils from '@overleaf/mongo-utils'
@@ -7,7 +7,7 @@ import { addConnectionDrainer } from './GracefulShutdown.mjs'
 import Metrics from '@overleaf/metrics'
 
 /**
- * @import { Collection, Document } from 'mongodb-legacy'
+ * @import { Collection, Document } from 'mongodb'
  */
 
 // Ensure Mongoose is using the same mongodb instance as the mongodb module,
@@ -148,6 +148,9 @@ export async function dropTestDatabase() {
 
 /**
  * WARNING: Consider using a pre-populated collection from `db` to avoid typos!
+ * @template {Document} [Schema=Document]
+ * @param {string} name
+ * @returns {Promise<Collection<Schema>>}
  */
 export async function getCollectionInternal(name) {
   const internalDb = mongoClient.db()
@@ -180,13 +183,7 @@ export async function startSession({ aux = false } = {}) {
     client = await connectionPromise
   }
 
-  // The session is a real mongodb ClientSession at runtime, but mongodb-legacy
-  // types its subclass via Omit, which drops ClientSession's private members and
-  // makes it structurally incompatible — hence the single cast here rather than
-  // at every call site.
-  return /** @type {import('mongodb').ClientSession} */ (
-    /** @type {unknown} */ (client.startSession())
-  )
+  return client.startSession()
 }
 
 export default {

@@ -1,5 +1,5 @@
 // @ts-check
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const { ObjectId } = mongodb
 

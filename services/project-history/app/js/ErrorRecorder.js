@@ -132,7 +132,7 @@ async function getLastFailure(projectId) {
   const result = await db.projectHistoryFailures.findOneAndUpdate(
     { project_id: projectId },
     { $inc: { requestCount: 1 } }, // increment the request count every time we check the last failure
-    { projection: { error: 1, ts: 1 } }
+    { projection: { error: 1, ts: 1 }, includeResultMetadata: true }
   )
   return result?.value && normalizeFailure(result.value)
 }

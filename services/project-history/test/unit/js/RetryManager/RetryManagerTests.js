@@ -1,6 +1,6 @@
 import sinon from 'sinon'
 import { expect } from 'chai'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { strict as esmock } from 'esmock'
 import { HistoryPublicationTransportUnavailableError } from '../../../../app/js/Errors.js'
 const { ObjectId } = mongodb

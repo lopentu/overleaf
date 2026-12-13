@@ -2,7 +2,7 @@ import { beforeEach, describe, it, vi, expect } from 'vitest'
 
 import path from 'node:path'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { FileTooLargeError } from '../../../../app/src/Features/Errors/Errors.js'
 const { ObjectId } = mongodb
 
@@ -265,7 +265,7 @@ describe('ProjectController', function () {
       },
     }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

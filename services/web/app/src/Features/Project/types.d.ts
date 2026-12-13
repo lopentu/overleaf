@@ -7,7 +7,7 @@ import {
   UserRef,
 } from '../../../../types/project/dashboard/api'
 import { Folder } from '../../../../types/folder'
-import { ObjectId } from 'mongodb-legacy'
+import { ObjectId } from 'mongodb'
 import { Source } from '../Authorization/types'
 
 export type GetProjectsRequest = express.Request<

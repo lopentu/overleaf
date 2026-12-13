@@ -3,7 +3,7 @@ import sinon from 'sinon'
 import tk from 'timekeeper'
 import MockRequest from '../helpers/MockRequest.mjs'
 import MockResponse from '../helpers/MockResponse.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import AuthenticationErrors from '../../../../app/src/Features/Authentication/AuthenticationErrors.mjs'
 import { setReqValidationModeForTests } from '@overleaf/validation-tools'
 const modulePath =

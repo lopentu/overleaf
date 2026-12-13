@@ -1,7 +1,7 @@
 import { expect } from 'chai'
 import settings from '@overleaf/settings'
 import { fetchNothing } from '@overleaf/fetch-utils'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import nock from 'nock'
 import * as ProjectHistoryClient from './helpers/ProjectHistoryClient.js'
 import * as ProjectHistoryApp from './helpers/ProjectHistoryApp.js'

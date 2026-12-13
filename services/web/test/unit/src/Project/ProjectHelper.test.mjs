@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const { ObjectId } = mongodb
 
@@ -57,7 +57,7 @@ describe('ProjectHelper', function () {
     ctx.req = {}
     ctx.res = {}
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

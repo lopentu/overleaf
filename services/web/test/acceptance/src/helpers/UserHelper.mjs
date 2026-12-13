@@ -7,7 +7,7 @@ import UserGetter from '../../../../app/src/Features/User/UserGetter.mjs'
 import UserUpdater from '../../../../app/src/Features/User/UserUpdater.mjs'
 import moment from 'moment'
 import fetch from 'node-fetch'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Crypto from 'node:crypto'
 
 import { UserAuditLogEntry } from '../../../../app/src/models/UserAuditLogEntry.mjs'

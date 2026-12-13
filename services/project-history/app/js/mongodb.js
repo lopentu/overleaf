@@ -1,11 +1,11 @@
 import Metrics from '@overleaf/metrics'
 import MongoUtils from '@overleaf/mongo-utils'
 import Settings from '@overleaf/settings'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 const { MongoClient, ObjectId } = mongodb
 
 /**
- * @import { ProjectHistoryFailure } from './mongo-types'
+ * @import { ProjectHistoryFailure, ProjectHistorySyncDocument } from './mongo-types'
  */
 
 export { ObjectId }
@@ -28,6 +28,7 @@ export const db = {
   /** @type {mongodb.Collection<ProjectHistoryFailure>} */
   projectHistoryFailures: mongoDb.collection('projectHistoryFailures'),
   projectHistoryLabels: mongoDb.collection('projectHistoryLabels'),
+  /** @type {mongodb.Collection<ProjectHistorySyncDocument>} */
   projectHistorySyncState: mongoDb.collection('projectHistorySyncState'),
   cleanupTestDatabase,
 }

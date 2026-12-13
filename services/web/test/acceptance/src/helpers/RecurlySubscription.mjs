@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Subscription from './Subscription.mjs'
 import MockRecurlyApiClass from '../mocks/MockRecurlyApi.mjs'
 import RecurlyWrapper from '../../../../app/src/Features/Subscription/RecurlyWrapper.mjs'

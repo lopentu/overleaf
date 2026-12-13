@@ -1,4 +1,5 @@
 import logger from '@overleaf/logger'
+import { callbackify } from 'node:util'
 import sinon from 'sinon'
 import User from './helpers/User.mjs'
 import Subscription from './helpers/Subscription.mjs'
@@ -16,6 +17,13 @@ import MockHistoryBackupDeletionApiClass from './mocks/MockHistoryBackupDeletion
 let MockDocstoreApi, MockChatApi, MockGitBridgeApi, MockHistoryBackupDeletionApi
 
 let spy
+
+const findDeletedUser = callbackify(async query =>
+  db.deletedUsers.findOne(query)
+)
+const findDeletedProject = callbackify(async query =>
+  db.deletedProjects.findOne(query)
+)
 
 before(function () {
   MockDocstoreApi = MockDocstoreApiClass.instance()
@@ -91,29 +99,24 @@ describe('Deleting a user', function () {
       expect(error).not.to.exist
       this.user.deleteUser(error => {
         expect(error).not.to.exist
-        db.deletedUsers.findOne(
-          { 'user.email': user.email },
-          (error, deletedUser) => {
-            expect(error).not.to.exist
-            expect(deletedUser).to.exist
-            // it should set the 'deleterData' correctly
-            expect(deletedUser.deleterData.deleterId.toString()).to.equal(
-              user._id.toString()
-            )
-            expect(deletedUser.deleterData.deletedUserId.toString()).to.equal(
-              user._id.toString()
-            )
-            expect(deletedUser.deleterData.deletedUserReferralId).to.equal(
-              user.referal_id
-            )
-            // it should set the 'user' correctly
-            expect(deletedUser.user._id.toString()).to.equal(
-              user._id.toString()
-            )
-            expect(deletedUser.user.email).to.equal(user.email)
-            done()
-          }
-        )
+        findDeletedUser({ 'user.email': user.email }, (error, deletedUser) => {
+          expect(error).not.to.exist
+          expect(deletedUser).to.exist
+          // it should set the 'deleterData' correctly
+          expect(deletedUser.deleterData.deleterId.toString()).to.equal(
+            user._id.toString()
+          )
+          expect(deletedUser.deleterData.deletedUserId.toString()).to.equal(
+            user._id.toString()
+          )
+          expect(deletedUser.deleterData.deletedUserReferralId).to.equal(
+            user.referal_id
+          )
+          // it should set the 'user' correctly
+          expect(deletedUser.user._id.toString()).to.equal(user._id.toString())
+          expect(deletedUser.user.email).to.equal(user.email)
+          done()
+        })
       })
     })
   })
@@ -167,7 +170,7 @@ describe('Deleting a user', function () {
     })
 
     it('Should remove the user data from mongo', function (done) {
-      db.deletedUsers.findOne(
+      findDeletedUser(
         { 'deleterData.deletedUserId': this.userId },
         (error, deletedUser) => {
           expect(error).not.to.exist
@@ -188,7 +191,7 @@ describe('Deleting a user', function () {
               expect(error).not.to.exist
               expect(res.statusCode).to.equal(204)
 
-              db.deletedUsers.findOne(
+              findDeletedUser(
                 { 'deleterData.deletedUserId': this.userId },
                 (error, deletedUser) => {
                   expect(error).not.to.exist
@@ -252,7 +255,7 @@ describe('Deleting a project', function () {
         this.user.deleteProject(this.projectId, error => {
           expect(error).not.to.exist
 
-          db.deletedProjects.findOne(
+          findDeletedProject(
             { 'deleterData.deletedProjectId': project._id },
             (error, deletedProject) => {
               expect(error).not.to.exist
@@ -389,7 +392,7 @@ describe('Deleting a project', function () {
       })
 
       it('Should remove the project data from mongo', function (done) {
-        db.deletedProjects.findOne(
+        findDeletedProject(
           { 'deleterData.deletedProjectId': new ObjectId(this.projectId) },
           (error, deletedProject) => {
             expect(error).not.to.exist
@@ -411,7 +414,7 @@ describe('Deleting a project', function () {
                 expect(error).not.to.exist
                 expect(res.statusCode).to.equal(200)
 
-                db.deletedProjects.findOne(
+                findDeletedProject(
                   {
                     'deleterData.deletedProjectId': new ObjectId(
                       this.projectId
@@ -477,7 +480,7 @@ describe('Deleting a project', function () {
               expect(
                 MockHistoryBackupDeletionApi.projects[this.projectId.toString()]
               ).to.exist
-              db.deletedProjects.findOne(
+              findDeletedProject(
                 {
                   'deleterData.deletedProjectId': new ObjectId(this.projectId),
                 },

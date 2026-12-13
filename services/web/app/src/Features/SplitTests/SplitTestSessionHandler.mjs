@@ -1,6 +1,6 @@
 import { callbackify } from 'node:util'
 import _ from 'lodash'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import logger from '@overleaf/logger'
 import Metrics from '@overleaf/metrics'
 import SessionManager from '../Authentication/SessionManager.mjs'

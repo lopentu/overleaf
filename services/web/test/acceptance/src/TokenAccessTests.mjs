@@ -1,4 +1,5 @@
 import { expect } from 'chai'
+import { callbackify } from 'node:util'
 import async from 'async'
 import User from './helpers/User.mjs'
 import request from './helpers/request.js'
@@ -1207,14 +1208,12 @@ describe('TokenAccess', function () {
             expect(err).not.to.exist
             this.tokens = project.tokens
             this.owner.makePrivate(this.projectId, () => {
-              db.projects.updateOne(
-                { _id: project._id },
-                { $set: { 'overleaf.id': 1234 } },
-                err => {
-                  expect(err).not.to.exist
-                  done()
-                }
-              )
+              callbackify(async () =>
+                db.projects.updateOne(
+                  { _id: project._id },
+                  { $set: { 'overleaf.id': 1234 } }
+                )
+              )(done)
             })
           })
         })

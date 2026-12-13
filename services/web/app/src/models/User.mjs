@@ -253,7 +253,7 @@ export const UserSchema = new Schema(
   { minimize: false }
 )
 
-function formatSplitTestsSchema(next) {
+function formatSplitTestsSchema() {
   if (this.splitTests) {
     for (const splitTestKey of Object.keys(this.splitTests)) {
       // Old splitTests can be a plain string - skip anything that isn't an array
@@ -267,7 +267,6 @@ function formatSplitTestsSchema(next) {
       }
     }
   }
-  next()
 }
 UserSchema.pre('save', formatSplitTestsSchema)
 

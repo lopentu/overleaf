@@ -1,6 +1,6 @@
 import OError from '@overleaf/o-error'
 import HttpErrorHandler from '../../Features/Errors/HttpErrorHandler.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import CollaboratorsHandler from './CollaboratorsHandler.mjs'
 import CollaboratorsGetter from './CollaboratorsGetter.mjs'
 import CollaboratorsInviteHandler from './CollaboratorsInviteHandler.mjs'

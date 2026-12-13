@@ -1,6 +1,6 @@
 import UserGetter from './UserGetter.mjs'
 import SessionManager from '../Authentication/SessionManager.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { expressify } from '@overleaf/promise-utils'
 import { z, zz, parseReq } from '../../infrastructure/Validation.mjs'
 

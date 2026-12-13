@@ -23,7 +23,7 @@ const { ObjectId } = mongoose.Types
 /** @typedef {TreeEntity & {folders?: (TreeFolder | null)[], docs?: (TreeEntity | null)[]}} TreeFolder */
 /** @typedef {{docId: BsonObjectId, folderId: BsonObjectId, userId: BsonObjectId, path: string, editorVersion: number, baseStructureVersion: number | null, phase: 'prepared' | 'committed' | 'aborted', committedStructureVersion?: number, deletedAt?: Date, completedAt?: Date, replacement?: StoredReplacement, docstoreRev?: number, requiresDelegatedAuthority?: boolean}} StoredRetirement */
 /** @typedef {{_id: BsonObjectId, rootFolder?: (TreeFolder | null)[], version?: number, rootDoc_id?: BsonObjectId, mainBibliographyDoc_id?: BsonObjectId, documentRetirements?: Record<string, StoredRetirement>, activeDocumentRetirement?: string}} ProjectSnapshot */
-/** @typedef {import('mongoose').FilterQuery<ProjectSnapshot>} ProjectFilter */
+/** @typedef {import('mongoose').QueryFilter<import('mongoose').InferSchemaType<typeof Project.schema>>} ProjectFilter */
 /** @typedef {import('mongoose').UpdateQuery<ProjectSnapshot>} ProjectUpdate */
 
 const receiptProjection = {

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import path from 'node:path'
 import { Tag } from '../../../../app/src/models/Tag.mjs'
 const { ObjectId } = mongodb

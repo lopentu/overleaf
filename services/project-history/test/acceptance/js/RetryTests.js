@@ -3,7 +3,7 @@ import nock from 'nock'
 import { expect } from 'chai'
 import { fetchStringWithResponse } from '@overleaf/fetch-utils'
 import assert from 'node:assert'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import * as ProjectHistoryClient from './helpers/ProjectHistoryClient.js'
 import * as ProjectHistoryApp from './helpers/ProjectHistoryApp.js'
 const { ObjectId } = mongodb
