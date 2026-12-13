@@ -256,6 +256,7 @@ test('a nested main file keeps its absolute argument after project settings load
     assert.equal(command.argv[1], '-cd-')
     assert.equal(command.argv.at(-3), '-e')
     assert.match(command.argv.at(-2) ?? '', /dirname\(\$ARGV\[-1\]\)/)
+    assert.match(command.argv.at(-2) ?? '', /; cache_good_cwd\(\)$/)
     assert.equal(command.argv.at(-1), '/compile/chapters/main.tex')
   })
 })
