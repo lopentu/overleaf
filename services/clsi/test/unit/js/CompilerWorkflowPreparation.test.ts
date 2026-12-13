@@ -1,5 +1,9 @@
 import { PreparedCompilerInput } from '../../../app/js/PreparedCompilerInput.ts'
-import { PreparedSyncTexInput } from '../../../app/js/PreparedSyncTexInput.ts'
+import {
+  PreparedSyncTexInput,
+  buildSyncTexCommand,
+} from '../../../app/js/PreparedSyncTexInput.ts'
+import { MAX_PROJECT_ARCHIVE_PATH_BYTES } from '../../../app/js/BoundedProjectArchive.ts'
 import assert from 'node:assert/strict'
 import fs from 'node:fs/promises'
 import path from 'node:path'
@@ -17,6 +21,22 @@ import {
 const projectId = '1234567890abcdef12345678'
 const prefix =
   '\\PassOptionsToPackage{draft}{graphicx}\\PassOptionsToPackage{draft}{graphics}'
+
+test('a SyncTeX label retains the raw byte limit and project path checks', () => {
+  const command = (file: string) =>
+    buildSyncTexCommand('/synthetic/synctex', {
+      kind: 'code',
+      file,
+      line: 4,
+      column: 2,
+    })
+  const nearLimit = 'x'.repeat(MAX_PROJECT_ARCHIVE_PATH_BYTES - 2)
+  assert.doesNotThrow(() => command(`a/${nearLimit}`))
+  assert.throws(() => command(`a/./${nearLimit}`), /label is too long/)
+  for (const file of ['/a/./文.tex', 'a/./../文.tex', 'a/././文.tex']) {
+    assert.throws(() => command(file), /noncanonical path/)
+  }
+})
 
 for (const kind of ['plain', 'draft', 'tikz', 'existing-output']) {
   test(`genuine bounded prepared input preserves ${kind} source semantics and expires after its joined callback`, async () => {

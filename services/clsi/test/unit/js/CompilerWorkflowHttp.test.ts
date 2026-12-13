@@ -50,10 +50,12 @@ const compileView = z.object({
     ),
   }),
 })
-test('actual workflow HTTP routes preserve compile URLs/conflicts, cached GET and POST wordcount, and owned reset', async () => {
+test('actual workflow HTTP routes preserve compile URLs/conflicts, wordcount, nested SyncTeX, and owned reset', async () => {
   let trustedStagingRoot = '',
     jobs = 0
   let expired: StdoutJobRequest | undefined
+  const sourceLabels = ['nested/文.tex', 'nested/./文.tex']
+  let viewJobs = 0
   const policy = () => ({
     trustedStagingRoot,
     allowedImages: [image],
@@ -180,18 +182,20 @@ test('actual workflow HTTP routes preserve compile URLs/conflicts, cached GET an
         )
         assert.equal(postCount.status, 200)
         assert.equal((await postCount.text()).includes('"textWords":3'), true)
-        const view = await fetch(
-          origin +
-            base +
-            '/sync/code?file=' +
-            encodeURIComponent('nested/文.tex') +
-            '&line=4&column=2&buildId=abcdef-654321'
-        )
-        assert.equal(view.status, 200)
-        assert.deepEqual(await view.json(), {
-          pdf: [{ page: 1, h: 2, v: 3, width: 4, height: 5 }],
-          downloadedFromCache: false,
-        })
+        for (const label of sourceLabels) {
+          const view = await fetch(
+            origin +
+              base +
+              '/sync/code?file=' +
+              encodeURIComponent(label) +
+              '&line=4&column=2&buildId=abcdef-654321'
+          )
+          assert.equal(view.status, 200)
+          assert.deepEqual(await view.json(), {
+            pdf: [{ page: 1, h: 2, v: 3, width: 4, height: 5 }],
+            downloadedFromCache: false,
+          })
+        }
         const edit = await fetch(
           origin + base + '/sync/pdf?page=1&h=2&v=3&buildId=abcdef-654321'
         )
@@ -206,7 +210,8 @@ test('actual workflow HTTP routes preserve compile URLs/conflicts, cached GET an
         assert.equal(reset.status, 204)
         const missing = await fetch(origin + base + '/wordcount?file=main.tex')
         assert.equal(missing.status, 404)
-        assert.equal(jobs, 6)
+        assert.equal(viewJobs, sourceLabels.length)
+        assert.equal(jobs, 7)
         assert.deepEqual(await fs.readdir(trustedStagingRoot), [])
       } finally {
         server.closeAllConnections()
@@ -283,7 +288,7 @@ test('actual workflow HTTP routes preserve compile URLs/conflicts, cached GET an
                   profile.tools.synctex,
                   'view',
                   '-i',
-                  '4:2:/compile/nested/文.tex',
+                  '4:2:/compile/' + sourceLabels[viewJobs++],
                   '-o',
                   '/compile/output.pdf',
                 ]
@@ -303,7 +308,7 @@ test('actual workflow HTTP routes preserve compile URLs/conflicts, cached GET an
             ? 'Words in text: 3\n'
             : request.argv[1] === 'view'
               ? 'Output:/compile/output.pdf\nPage:1\nh:2\nv:3\nW:4\nH:5\n'
-              : 'Output:/compile/output.pdf\nInput:/compile/nested/文.tex\nLine:4\nColumn:2\n'
+              : 'Output:/compile/output.pdf\nInput:/compile/nested/./文.tex\nLine:4\nColumn:2\n'
         return {
           exitCode: 0,
           stdout: Buffer.from(output),

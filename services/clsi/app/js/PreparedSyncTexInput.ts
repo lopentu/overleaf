@@ -9,7 +9,10 @@ import {
   withCompileInputSnapshot,
   type CompileInputSnapshotRequest,
 } from './CompileInputSnapshot.ts'
-import { canonicalProjectArchivePath } from './BoundedProjectArchive.ts'
+import {
+  canonicalProjectArchivePath,
+  MAX_PROJECT_ARCHIVE_PATH_BYTES,
+} from './BoundedProjectArchive.ts'
 export type SyncTexQuery =
   | {
       readonly kind: 'code'
@@ -25,7 +28,11 @@ export type SyncTexQuery =
     }
 function validateSyncTexQuery(query: SyncTexQuery): void {
   if (query.kind === 'code') {
-    canonicalProjectArchivePath(query.file, false)
+    // The editor includes one '/./' in the label for nested main files.
+    // Validate the underlying path and keep the label spelling for SyncTeX.
+    if (Buffer.byteLength(query.file) > MAX_PROJECT_ARCHIVE_PATH_BYTES)
+      throw new Error('SyncTeX source label is too long')
+    canonicalProjectArchivePath(query.file.replace('/./', '/'), false)
     if (
       !Number.isSafeInteger(query.line) ||
       !Number.isSafeInteger(query.column)
@@ -49,7 +56,7 @@ export function buildSyncTexCommand(
         executable,
         'view',
         '-i',
-        `${query.line}:${query.column}:${path.posix.join('/compile', query.file)}`,
+        `${query.line}:${query.column}:/compile/${query.file}`,
         '-o',
         '/compile/output.pdf',
       ]
