@@ -1789,7 +1789,49 @@ describe('ClsiManager', function () {
     })
   })
 
+  describe('SyncTeX image selection', function () {
+    for (const direction of ['code', 'pdf']) {
+      for (const imageName of [undefined, null, '', 'mock-image-name']) {
+        it(`forwards ${direction} with image ${JSON.stringify(imageName)}`, async function (ctx) {
+          await ctx.ClsiManager.promises.syncTeX(ctx.project._id, ctx.user_id, {
+            direction,
+            compileFromClsiCache: false,
+            limits: { compileBackendClass: 'free', compileGroup: 'standard' },
+            imageName,
+            validatedOptions: {},
+            clsiServerId: 'node-1',
+          })
+
+          const [url] = ctx.FetchUtils.fetchString.getCall(0).args
+          expect(url.pathname).to.equal(
+            `/project/${ctx.project._id}/user/${ctx.user_id}/sync/${direction}`
+          )
+          expect(url.searchParams.get('imageName')).to.equal(imageName || null)
+        })
+      }
+    }
+  })
+
   describe('wordCount', function () {
+    for (const imageName of [undefined, null, '', 'mock-image-name']) {
+      it(`passes image ${JSON.stringify(imageName)} in the query and snapshot when selected`, async function (ctx) {
+        ctx.project.imageName = imageName
+        await ctx.ClsiManager.promises.wordCount(
+          ctx.project._id,
+          ctx.user_id,
+          false,
+          { compileBackendClass: 'free', compileGroup: 'standard' },
+          'node-1',
+          { rootResourcePath: 'main.tex' }
+        )
+
+        const [url, options] = ctx.FetchUtils.fetchString.getCall(0).args
+        const body = JSON.parse(JSON.stringify(options.json))
+        expect(url.searchParams.get('image')).to.equal(imageName || null)
+        expect(body.compile.options.imageName).to.equal(imageName || undefined)
+      })
+    }
+
     describe('with root file', function () {
       beforeEach(async function (ctx) {
         await ctx.ClsiManager.promises.wordCount(
