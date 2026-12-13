@@ -203,7 +203,11 @@ export function createCompilerCommandPlanner(
             mainFile,
             actual,
             { latexmkCommandPrefix: profile.latexmkCommandPrefix ?? [] },
-            { directory: '/compile', executable: profile.tools.latexmk }
+            {
+              directory: '/compile',
+              executable: profile.tools.latexmk,
+              preserveNestedSource: true,
+            }
           )
         ),
         cwd: '/compile',

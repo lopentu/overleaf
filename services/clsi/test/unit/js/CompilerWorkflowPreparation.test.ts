@@ -200,6 +200,66 @@ test('only the actual prepared record authorizes its exact final compile command
   })
 })
 
+test('a nested main file keeps its absolute argument after project settings load', async () => {
+  await withSourceFixture(async (root, manager) => {
+    const mainFile = 'chapters/main.tex'
+    const lease = await manager.acquire({ projectId, kind: 'compile' })
+    const planner = createCompilerCommandPlanner(manager, {
+      profiles: [profile],
+      defaultImage: image,
+    })
+    const command = await lease.run(async scope => {
+      const plan = await parseFullSourcePlan(
+        scope,
+        Buffer.from(
+          JSON.stringify({
+            compile: {
+              rootResourcePath: mainFile,
+              resources: [
+                { path: mainFile, content: 'nested source' },
+                { path: 'main.tex', content: 'top-level decoy' },
+              ],
+            },
+          })
+        )
+      )
+      const stagingRoot = path.join(root, 'operations')
+      await materializeFullSource(scope, plan, { stagingRoot })
+      return await withPreparedCompileInput(
+        scope,
+        manager,
+        plan,
+        async prepared => {
+          const command = planner.compile(scope, {
+            mainFile,
+            compiler: 'pdflatex',
+            preparedInput: prepared,
+          })
+          const request = {
+            ...command,
+            inputDirectory: prepared.inputDirectory,
+            outputDirectory: prepared.outputDirectory,
+          }
+          const policy = {
+            trustedStagingRoot: stagingRoot,
+            allowedImages: [image],
+            allowedExecutables: [profile.tools.latexmk],
+            compilerProfiles: [profile],
+          }
+          await validateRequest(request, policy)
+          return command
+        }
+      )
+    })
+    await lease.closed
+    assert.equal(command.cwd, '/compile')
+    assert.equal(command.argv[1], '-cd-')
+    assert.equal(command.argv.at(-3), '-e')
+    assert.match(command.argv.at(-2) ?? '', /dirname\(\$ARGV\[-1\]\)/)
+    assert.equal(command.argv.at(-1), '/compile/chapters/main.tex')
+  })
+})
+
 test('a real preparation close failure retains its exact descriptor and active capacity through joined cleanup retry', async () => {
   await withSourceFixture(async (root, manager) => {
     const lease = await manager.acquire({ projectId, kind: 'compile' })

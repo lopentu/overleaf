@@ -223,7 +223,11 @@ export function selectedCompilerProfile(
       options.mainFile,
       options,
       { latexmkCommandPrefix: prefix },
-      { directory: '/compile', executable: profile.tools.latexmk }
+      {
+        directory: '/compile',
+        executable: profile.tools.latexmk,
+        preserveNestedSource: true,
+      }
     )
     if (
       argv.length !== expected.length ||
