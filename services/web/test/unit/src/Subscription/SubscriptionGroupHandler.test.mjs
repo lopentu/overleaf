@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import sinon from 'sinon'
 import MockRequest from '../helpers/MockRequest.mjs'
 import { InvalidEmailError } from '../../../../app/src/Features/Errors/Errors.js'

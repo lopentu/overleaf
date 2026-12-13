@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import {
   connectionPromise,
   db,

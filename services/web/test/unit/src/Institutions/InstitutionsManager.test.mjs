@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import path from 'node:path'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Features from '../../../../app/src/infrastructure/Features.mjs'
 const modulePath = path.join(
   import.meta.dirname,
@@ -174,7 +174,7 @@ describe('InstitutionsManager', function () {
       () => SubscriptionModel
     )
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: ctx.Mongo,
     }))
 

@@ -3,7 +3,7 @@ import sinon from 'sinon'
 import { setReqValidationModeForTests } from '@overleaf/validation-tools'
 import MockResponse from '../helpers/MockResponse.mjs'
 import MockRequest from '../helpers/MockRequest.mjs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const modulePath = '../../../../app/src/Features/User/UserInfoController.mjs'
 
@@ -19,7 +19,7 @@ describe('UserInfoController', function () {
       },
     }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

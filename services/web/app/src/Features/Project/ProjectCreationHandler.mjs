@@ -2,7 +2,7 @@ import OError from '@overleaf/o-error'
 import metrics from '@overleaf/metrics'
 import logger from '@overleaf/logger'
 import Settings from '@overleaf/settings'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Features from '../../infrastructure/Features.mjs'
 import { Project } from '../../models/Project.mjs'
 import { Folder } from '../../models/Folder.mjs'
@@ -274,7 +274,8 @@ async function _createBlankProject(
     _id: 1,
     ...SplitTestUserGetter.getProjection('history-ranges-support'),
   })
-  project.spellCheckLanguage = attributes.spellCheckLanguage || user.ace.spellCheckLanguage
+  project.spellCheckLanguage =
+    attributes.spellCheckLanguage || user.ace.spellCheckLanguage
   const historyRangesSupportAssignment =
     await SplitTestHandler.promises.getAssignmentForMongoUser(
       user,

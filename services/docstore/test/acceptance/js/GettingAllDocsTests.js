@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import async from 'async'
 import DocstoreApp from './helpers/DocstoreApp.js'
 import { callbackify } from 'node:util'

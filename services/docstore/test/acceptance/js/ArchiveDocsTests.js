@@ -84,20 +84,13 @@ describe('Archiving', function () {
       this.res.status.should.equal(204)
     })
 
-    it('should set inS3 and unset lines and ranges in each doc', function (done) {
-      const jobs = this.docs.map(doc =>
-        (
-          doc => callback =>
-            db.docs.findOne({ _id: doc._id }, (error, doc) => {
-              if (error) return callback(error)
-              expect(doc.lines).not.to.exist
-              expect(doc.ranges).not.to.exist
-              doc.inS3.should.equal(true)
-              callback()
-            })
-        )(doc)
-      )
-      async.series(jobs, done)
+    it('should set inS3 and unset lines and ranges in each doc', async function () {
+      for (const { _id } of this.docs) {
+        const doc = await db.docs.findOne({ _id })
+        expect(doc.lines).not.to.exist
+        expect(doc.ranges).not.to.exist
+        doc.inS3.should.equal(true)
+      }
     })
 
     it('should set the docs in s3 correctly', function (done) {
@@ -128,20 +121,13 @@ describe('Archiving', function () {
         }
       })
 
-      it('should restore the docs to mongo', function (done) {
-        const jobs = this.docs.map((doc, i) =>
-          (
-            (doc, i) => callback =>
-              db.docs.findOne({ _id: doc._id }, (error, doc) => {
-                if (error) return callback(error)
-                doc.lines.should.deep.equal(this.docs[i].lines)
-                doc.ranges.should.deep.equal(this.docs[i].ranges)
-                expect(doc.inS3).not.to.exist
-                callback()
-              })
-          )(doc, i)
-        )
-        async.series(jobs, done)
+      it('should restore the docs to mongo', async function () {
+        for (const expected of this.docs) {
+          const doc = await db.docs.findOne({ _id: expected._id })
+          doc.lines.should.deep.equal(expected.lines)
+          doc.ranges.should.deep.equal(expected.ranges)
+          expect(doc.inS3).not.to.exist
+        }
       })
     })
   })

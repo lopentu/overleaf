@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ObjectId } from 'mongodb-legacy'
+import { ObjectId } from 'mongodb'
 import assert from 'node:assert'
 const modulePath = '../../../app/js/Notifications.js'
 

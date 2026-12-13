@@ -11,7 +11,7 @@ import { InvalidTokenError } from './GitSyncErrors.mjs'
 import GitHubApiClient from './GitHubApiClient.mjs'
 import { storedGrant } from './GitHubOAuthGrant.mjs'
 
-/** @typedef {string | import('mongodb-legacy').ObjectId} UserId */
+/** @typedef {string | import('mongodb').ObjectId} UserId */
 /** @typedef {import('./GitHubOAuthGrant.mjs').OAuthGrant} OAuthGrant */
 
 const { normalizeQuery } = Mongo

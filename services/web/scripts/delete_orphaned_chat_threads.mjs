@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { promiseMapWithLimit } from '@overleaf/promise-utils'
 import { batchedUpdate } from '@overleaf/mongo-utils/batchedUpdate.js'
 import ChatApiHandler from '../app/src/Features/Chat/ChatApiHandler.mjs'

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import MongoHelpers from '../../../../app/src/Features/Helpers/Mongo.mjs'
 
 const assertCalledWith = sinon.assert.calledWith
@@ -16,7 +16,7 @@ describe('UserMembershipViewModel', function () {
   beforeEach(async function (ctx) {
     ctx.UserGetter = { promises: { getUsers: sinon.stub() } }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

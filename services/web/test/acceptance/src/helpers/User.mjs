@@ -6,7 +6,7 @@ import { db, ObjectId } from '../../../../app/src/infrastructure/mongodb.mjs'
 import { User as UserModel } from '../../../../app/src/models/User.mjs'
 import UserUpdater from '../../../../app/src/Features/User/UserUpdater.mjs'
 import AuthenticationManager from '../../../../app/src/Features/Authentication/AuthenticationManager.mjs'
-import { promisifyClass } from '@overleaf/promise-utils'
+import { callbackify, promisifyClass } from '@overleaf/promise-utils'
 import fs from 'node:fs'
 import Path from 'node:path'
 import { Cookie } from 'tough-cookie'
@@ -16,6 +16,13 @@ const COOKIE_DOMAIN = settings.cookieDomain
 const DEFAULT_COOKIE_URL = `https://${COOKIE_DOMAIN.replace(/^\./, '')}/`
 
 let count = settings.test.counterInit
+
+const findUser = callbackify(async (filter, options) =>
+  db.users.findOne(filter, options)
+)
+const updateProject = callbackify(async (filter, update) =>
+  db.projects.updateOne(filter, update)
+)
 
 class User {
   constructor(options) {
@@ -224,29 +231,22 @@ class User {
   }
 
   get(callback) {
-    db.users.findOne({ _id: new ObjectId(this._id) }, callback)
+    findUser({ _id: new ObjectId(this._id) }, callback)
   }
 
   getAuditLog(callback) {
-    this.get((error, user) => {
-      if (error) {
-        return callback(error)
-      }
-      if (!user) {
-        return callback(new Error('User not found'))
-      }
+    callbackify(async () => {
+      const userId = new ObjectId(this._id)
+      const user = await db.users.findOne({ _id: userId })
+      if (!user) throw new Error('User not found')
 
-      db.userAuditLogEntries
-        .find({ userId: new ObjectId(this._id) })
+      const auditLog = await db.userAuditLogEntries
+        .find({ userId })
         // Explicitly sort in ascending chronological order
         .sort({ timestamp: 1 })
-        .toArray((error, auditLog) => {
-          if (error) {
-            return callback(error)
-          }
-          callback(null, auditLog || [])
-        })
-    })
+        .toArray()
+      return auditLog || []
+    })(callback)
   }
 
   getAuditLogWithoutNoise(callback) {
@@ -264,7 +264,9 @@ class User {
   }
 
   mongoUpdate(updateOp, callback) {
-    db.users.updateOne({ _id: new ObjectId(this._id) }, updateOp, callback)
+    callbackify(async () =>
+      db.users.updateOne({ _id: new ObjectId(this._id) }, updateOp)
+    )(callback)
   }
 
   register(callback) {
@@ -322,7 +324,7 @@ class User {
                   )
                 }
 
-                db.users.findOne({ email: this.email }, (error, user) => {
+                findUser({ email: this.email }, (error, user) => {
                   if (error != null) {
                     return callback(error)
                   }
@@ -511,7 +513,7 @@ class User {
               )
             )
           }
-          db.users.findOne({ email: this.email }, (error, user) => {
+          findUser({ email: this.email }, (error, user) => {
             if (error != null) {
               return callback(error)
             }
@@ -590,7 +592,7 @@ class User {
   }
 
   getFeatures(callback) {
-    db.users.findOne(
+    findUser(
       { _id: new ObjectId(this.id) },
       { projection: { features: 1 } },
       (error, user) => callback(error, user && user.features)
@@ -598,21 +600,14 @@ class User {
   }
 
   fullDeleteUser(email, callback) {
-    db.users.findOne({ email }, (error, user) => {
-      if (error != null) {
-        return callback(error)
-      }
-      if (user == null) {
-        return callback()
-      }
-      const userId = user._id
-      db.projects.deleteMany({ owner_ref: new ObjectId(userId) }, err => {
-        if (err != null) {
-          callback(err)
-        }
-        db.users.deleteOne({ _id: new ObjectId(userId) }, callback)
-      })
-    })
+    callbackify(async () => {
+      const user = await db.users.findOne({ email })
+      if (!user) return
+
+      const userId = new ObjectId(user._id)
+      await db.projects.deleteMany({ owner_ref: userId })
+      return db.users.deleteOne({ _id: userId })
+    })(callback)
   }
 
   deleteUser(callback) {
@@ -645,11 +640,13 @@ class User {
   }
 
   getProject(projectId, callback) {
-    db.projects.findOne({ _id: new ObjectId(projectId.toString()) }, callback)
+    callbackify(async () =>
+      db.projects.findOne({ _id: new ObjectId(projectId.toString()) })
+    )(callback)
   }
 
   saveProject(project, callback) {
-    db.projects.updateOne({ _id: project._id }, { $set: project }, callback)
+    updateProject({ _id: project._id }, { $set: project }, callback)
   }
 
   createProject(name, options, callback) {
@@ -742,7 +739,9 @@ class User {
   }
 
   deleteProjects(callback) {
-    db.projects.deleteMany({ owner_ref: new ObjectId(this.id) }, callback)
+    callbackify(async () =>
+      db.projects.deleteMany({ owner_ref: new ObjectId(this.id) })
+    )(callback)
   }
 
   openProject(projectId, callback) {
@@ -998,13 +997,13 @@ class User {
         $addToSet: { reviewer_refs: userId },
       }
     }
-    db.projects.updateOne({ _id: new ObjectId(projectId) }, updateOp, callback)
+    updateProject({ _id: new ObjectId(projectId) }, updateOp, callback)
   }
 
   makePublic(projectId, level, callback) {
     // A fudge, to get around the fact that `readOnly` and `readAndWrite` are now disallowed
     // via the API, but we still need to test the behaviour of projects with these values set.
-    db.projects.updateOne(
+    updateProject(
       { _id: new ObjectId(projectId) },
       // NOTE: Yes, there is a typo in the db schema.
       { $set: { publicAccesLevel: level } },

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 import Settings from '@overleaf/settings'
 import {
@@ -202,7 +202,7 @@ describe('ProjectListController', function () {
       },
     }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

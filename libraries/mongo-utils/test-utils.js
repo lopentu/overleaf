@@ -2,7 +2,6 @@
 
 /**
  * @typedef {import('mongodb').MongoClient} MongoClient
- * @typedef {import('mongodb-legacy').MongoClient} LegacyMongoClient
  */
 
 /**
@@ -10,7 +9,7 @@
  *
  * This doesn't drop the collections, so indexes are preserved.
  *
- * @param {MongoClient | LegacyMongoClient} mongoClient
+ * @param {MongoClient} mongoClient
  */
 async function cleanupTestDatabase(mongoClient) {
   ensureTestDatabase(mongoClient)
@@ -27,7 +26,7 @@ async function cleanupTestDatabase(mongoClient) {
  *
  * This drops the whole database, including indexes.
  *
- * @param {MongoClient | LegacyMongoClient } mongoClient
+ * @param {MongoClient } mongoClient
  */
 async function dropTestDatabase(mongoClient) {
   ensureTestDatabase(mongoClient)
@@ -39,7 +38,7 @@ async function dropTestDatabase(mongoClient) {
  * This should be called before performing destructive operations on the test
  * database.
  *
- * @param {MongoClient | LegacyMongoClient } mongoClient
+ * @param {MongoClient } mongoClient
  */
 function ensureTestDatabase(mongoClient) {
   const dbName = mongoClient.db().databaseName

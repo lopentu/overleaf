@@ -1,6 +1,6 @@
 import path from 'node:path'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import { ObjectId } from 'mongodb-legacy'
+import { ObjectId } from 'mongodb'
 
 const modulePath = path.join(
   import.meta.dirname,

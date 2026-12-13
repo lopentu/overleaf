@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { Institution as InstitutionModel } from '../../../../app/src/models/Institution.mjs'
 
 const { ObjectId } = mongodb

@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import assert from 'node:assert'
 import moment from 'moment'
 import path from 'node:path'

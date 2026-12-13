@@ -1,6 +1,6 @@
 import DocstoreManager from '../app/src/Features/Docstore/DocstoreManager.mjs'
 import { promisify } from 'node:util'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import {
   db,
   READ_PREFERENCE_PRIMARY,

@@ -1,7 +1,7 @@
 // @ts-check
 import assert from 'node:assert/strict'
 import { Readable } from 'node:stream'
-import { ObjectId } from 'mongodb-legacy'
+import { ObjectId } from 'mongodb'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const projectId = '507f1f77bcf86cd799439011'

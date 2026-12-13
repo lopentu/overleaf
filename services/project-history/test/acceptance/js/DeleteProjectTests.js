@@ -1,6 +1,6 @@
 import { expect } from 'chai'
 import nock from 'nock'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import * as ProjectHistoryApp from './helpers/ProjectHistoryApp.js'
 import * as ProjectHistoryClient from './helpers/ProjectHistoryClient.js'
 const { ObjectId } = mongodb

@@ -24,7 +24,7 @@
     "@overleaf/validation-tools": "workspace:*",
     "async": "^3.2.5",
     "express": "4.22.1",
-    "mongodb": "6.12.0"
+    "mongodb": "7.9.1"
   },
   "devDependencies": {
     "@overleaf/migrations": "workspace:*",

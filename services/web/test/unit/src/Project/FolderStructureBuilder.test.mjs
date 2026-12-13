@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import sinon from 'sinon'
 
 const { ObjectId } = mongodb
@@ -9,7 +9,7 @@ const MODULE_PATH =
 
 describe('FolderStructureBuilder', function () {
   beforeEach(async function (ctx) {
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

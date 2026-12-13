@@ -4,7 +4,7 @@ import { parseHistoryUpdate } from '../../../../app/js/HistoryPublicationEnvelop
 import { convertToChanges } from '../../../../app/js/UpdateTranslator.js'
 import { strict as esmock } from 'esmock'
 import { randomUUID } from 'node:crypto'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 const { ObjectId } = mongodb
 
 const MODULE_PATH = '../../../../app/js/HttpController.js'

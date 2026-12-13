@@ -55,7 +55,7 @@ async function createProjectFromZipArchiveWithName(
 }
 
 /**
- * @param {string | import('mongodb-legacy').ObjectId} ownerId
+ * @param {string | import('mongodb').ObjectId} ownerId
  * @param {string} proposedName
  * @param {string} zipPath
  * @param {Record<string, unknown>} attributes

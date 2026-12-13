@@ -1,5 +1,5 @@
 import { expect } from 'chai'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Settings from '@overleaf/settings'
 import UserHelper from './helpers/User.mjs'
 

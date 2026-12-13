@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import path from 'node:path'
 
 const { ObjectId } = mongodb

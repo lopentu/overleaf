@@ -1,9 +1,12 @@
 import { expect } from 'chai'
+import { callbackify } from 'node:util'
 
 import _ from 'lodash'
 import { db, ObjectId } from '../../../../../app/src/infrastructure/mongodb.mjs'
 import User from '../../../../../test/acceptance/src/helpers/User.mjs'
 import MockV1HistoryApiClass from '../../../../../test/acceptance/src/mocks/MockV1HistoryApi.mjs'
+
+const updateProject = callbackify(db.projects.updateOne.bind(db.projects))
 
 let MockV1HistoryApi
 
@@ -25,7 +28,7 @@ describe('History', function () {
           return done(error)
         }
         this.v1_history_id = 42
-        db.projects.updateOne(
+        updateProject(
           {
             _id: new ObjectId(this.project_id),
           },
@@ -74,7 +77,7 @@ describe('History', function () {
             return done(error)
           }
           this.v1_history_id = 42
-          db.projects.updateOne(
+          updateProject(
             { _id: new ObjectId(this.project_id) },
             {
               $set: {
@@ -185,7 +188,7 @@ describe('History', function () {
         if (error) {
           return done(error)
         }
-        db.projects.updateOne(
+        updateProject(
           {
             _id: new ObjectId(this.project_id),
           },
@@ -261,7 +264,7 @@ describe('History', function () {
         }
         this.project_id = projectId
         this.v1_history_id = 42
-        db.projects.updateOne(
+        updateProject(
           {
             _id: new ObjectId(this.project_id),
           },
@@ -325,7 +328,7 @@ describe('History', function () {
         }
         this.project_id = projectId
         this.v1_history_id = 42
-        db.projects.updateOne(
+        updateProject(
           {
             _id: new ObjectId(this.project_id),
           },

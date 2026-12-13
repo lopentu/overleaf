@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import sinon from 'sinon'
 
 const { ObjectId } = mongodb
@@ -14,7 +14,7 @@ describe('ProjectCollabratecDetailsHandler', function () {
     ctx.userId2 = new ObjectId('5c1794b3f0e89b1d1c577eca')
     ctx.ProjectModel = {}
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

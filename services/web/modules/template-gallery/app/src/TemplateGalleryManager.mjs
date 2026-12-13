@@ -138,7 +138,7 @@ async function createTemplateFromProject({
           },
         },
       ],
-      { new: true, projection: { reservedVersion: 1 } }
+      { updatePipeline: true, new: true, projection: { reservedVersion: 1 } }
     )
       .lean()
       .exec()

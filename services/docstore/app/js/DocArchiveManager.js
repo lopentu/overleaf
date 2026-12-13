@@ -8,7 +8,7 @@ import RangeManager from './RangeManager.js'
 import PersistorManager from './PersistorManager.js'
 import pMap from 'p-map'
 import { streamToBuffer } from './StreamToBuffer.js'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const { BSON } = mongodb
 

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import Path from 'node:path'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { Project } from '../../../../app/src/models/Project.mjs'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 
@@ -74,7 +74,7 @@ describe('CollaboratorsGetter', function () {
       default: { inc: sinon.stub() },
     }))
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

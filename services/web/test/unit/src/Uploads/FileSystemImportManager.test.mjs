@@ -3,7 +3,7 @@ import sinon from 'sinon'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Settings from '@overleaf/settings'
 
 const { ObjectId } = mongodb

@@ -5,7 +5,7 @@ const SandboxedModule = require('sandboxed-module')
 const sinon = require('sinon')
 
 // ensure every ObjectId has the id string as a property for correct comparisons
-require('mongodb-legacy').ObjectId.cacheHexString = true
+require('mongodb').ObjectId.cacheHexString = true
 
 // Chai configuration
 chai.should()
@@ -30,7 +30,7 @@ const stubs = {
 SandboxedModule.configure({
   requires: {
     '@overleaf/logger': stubs.logger,
-    'mongodb-legacy': require('mongodb-legacy'), // for ObjectId comparisons
+    mongodb: require('mongodb'), // for ObjectId comparisons
     'overleaf-editor-core': require('overleaf-editor-core'), // does not play nice with sandbox
     // pulls in mongodb (via zod ObjectId helpers), which does not compile in
     // the sandbox (missing TextEncoder)

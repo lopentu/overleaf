@@ -94,8 +94,8 @@ async function findRootDocFileFromDirectory(directoryPath) {
 /**
  * Select an actual imported editable document, never a filesystem candidate or
  * a basename lookup. Retain the plain ZIP's best-effort root-folder fallback.
- * @param {string | import('mongodb-legacy').ObjectId} projectId
- * @param {{ doc: { _id: import('mongodb-legacy').ObjectId }, path: string, docLines: string }[]} docEntries
+ * @param {string | import('mongodb').ObjectId} projectId
+ * @param {{ doc: { _id: import('mongodb').ObjectId }, path: string, docLines: string }[]} docEntries
  * @param {string} preferredName
  * @param {boolean} allowFallback
  */

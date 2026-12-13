@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 import { Project } from '../../models/Project.mjs'
 import { callbackifyAll } from '@overleaf/promise-utils'

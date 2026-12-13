@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
 
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import Errors from '../../../../app/src/Features/Errors/Errors.js'
 const modulePath =
   '../../../../app/src/Features/Subscription/TeamInvitesHandler'
@@ -122,7 +122,7 @@ describe('TeamInvitesHandler', function () {
       },
     }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

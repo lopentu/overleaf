@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import _ from 'lodash'
 import { callbackify } from 'node:util'
 import logger from '@overleaf/logger'

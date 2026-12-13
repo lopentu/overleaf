@@ -1,6 +1,6 @@
 import sinon from 'sinon'
 import { expect } from 'chai'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import tk from 'timekeeper'
 import { strict as esmock } from 'esmock'
 const { ObjectId } = mongodb
@@ -42,7 +42,9 @@ describe('LabelsManager', function () {
     this.historyId = 123
     this.user_id = new ObjectId().toString()
     this.label_id = new ObjectId().toString()
-    this.callback = sinon.stub()
+    this.completion = new Promise(resolve => {
+      this.callback = sinon.stub().callsFake(resolve)
+    })
   })
 
   afterEach(function () {
@@ -60,13 +62,14 @@ describe('LabelsManager', function () {
       }
 
       this.db.projectHistoryLabels.find.returns({
-        toArray: sinon.stub().yields(null, [this.label]),
+        toArray: sinon.stub().resolves([this.label]),
       })
     })
 
     describe('with valid project id', function () {
-      beforeEach(function () {
+      beforeEach(async function () {
         this.LabelsManager.getLabels(this.project_id, this.callback)
+        await this.completion
       })
 
       it('gets the labels state from mongo', function () {
@@ -106,9 +109,9 @@ describe('LabelsManager', function () {
     })
 
     describe('with createdAt', function () {
-      beforeEach(function () {
+      beforeEach(async function () {
         this.createdAt = new Date(1)
-        this.db.projectHistoryLabels.insertOne.yields(null, {
+        this.db.projectHistoryLabels.insertOne.resolves({
           insertedId: new ObjectId(this.label_id),
         })
         this.LabelsManager.createLabel(
@@ -120,6 +123,7 @@ describe('LabelsManager', function () {
           true,
           this.callback
         )
+        await this.completion
       })
 
       it('flushes unprocessed updates', function () {
@@ -148,8 +152,7 @@ describe('LabelsManager', function () {
             version: this.version,
             user_id: new ObjectId(this.user_id),
             created_at: this.createdAt,
-          }),
-          sinon.match.any
+          })
         )
       })
 
@@ -165,8 +168,8 @@ describe('LabelsManager', function () {
     })
 
     describe('without createdAt', function () {
-      beforeEach(function () {
-        this.db.projectHistoryLabels.insertOne.yields(null, {
+      beforeEach(async function () {
+        this.db.projectHistoryLabels.insertOne.resolves({
           insertedId: new ObjectId(this.label_id),
         })
         this.LabelsManager.createLabel(
@@ -178,6 +181,7 @@ describe('LabelsManager', function () {
           true,
           this.callback
         )
+        await this.completion
       })
 
       it('create the label with the current date', function () {
@@ -194,9 +198,9 @@ describe('LabelsManager', function () {
     })
 
     describe('with shouldValidateExists = false', function () {
-      beforeEach(function () {
+      beforeEach(async function () {
         this.createdAt = new Date(1)
-        this.db.projectHistoryLabels.insertOne.yields(null, {
+        this.db.projectHistoryLabels.insertOne.resolves({
           insertedId: new ObjectId(this.label_id),
         })
         this.LabelsManager.createLabel(
@@ -208,6 +212,7 @@ describe('LabelsManager', function () {
           false,
           this.callback
         )
+        await this.completion
       })
 
       it('checks there is a chunk for the project + version', function () {
@@ -217,8 +222,8 @@ describe('LabelsManager', function () {
     })
 
     describe('with no userId', function () {
-      beforeEach(function () {
-        this.db.projectHistoryLabels.insertOne.yields(null, {
+      beforeEach(async function () {
+        this.db.projectHistoryLabels.insertOne.resolves({
           insertedId: new ObjectId(this.label_id),
         })
         const userId = undefined
@@ -231,6 +236,7 @@ describe('LabelsManager', function () {
           false,
           this.callback
         )
+        await this.completion
       })
 
       it('creates the label without user_id', function () {
@@ -248,46 +254,46 @@ describe('LabelsManager', function () {
   })
 
   describe('deleteLabelForUser', function () {
-    beforeEach(function () {
-      this.db.projectHistoryLabels.deleteOne.yields()
+    beforeEach(async function () {
+      this.db.projectHistoryLabels.deleteOne.resolves()
       this.LabelsManager.deleteLabelForUser(
         this.project_id,
         this.user_id,
         this.label_id,
         this.callback
       )
+      await this.completion
     })
 
     it('removes the label from the database', function () {
-      expect(this.db.projectHistoryLabels.deleteOne).to.have.been.calledWith(
-        {
-          _id: new ObjectId(this.label_id),
-          project_id: new ObjectId(this.project_id),
-          user_id: new ObjectId(this.user_id),
-        },
-        this.callback
-      )
+      expect(
+        this.db.projectHistoryLabels.deleteOne
+      ).to.have.been.calledOnceWithExactly({
+        _id: new ObjectId(this.label_id),
+        project_id: new ObjectId(this.project_id),
+        user_id: new ObjectId(this.user_id),
+      })
     })
   })
 
   describe('deleteLabel', function () {
-    beforeEach(function () {
-      this.db.projectHistoryLabels.deleteOne.yields()
+    beforeEach(async function () {
+      this.db.projectHistoryLabels.deleteOne.resolves()
       this.LabelsManager.deleteLabel(
         this.project_id,
         this.label_id,
         this.callback
       )
+      await this.completion
     })
 
     it('removes the label from the database', function () {
-      expect(this.db.projectHistoryLabels.deleteOne).to.have.been.calledWith(
-        {
-          _id: new ObjectId(this.label_id),
-          project_id: new ObjectId(this.project_id),
-        },
-        this.callback
-      )
+      expect(
+        this.db.projectHistoryLabels.deleteOne
+      ).to.have.been.calledOnceWithExactly({
+        _id: new ObjectId(this.label_id),
+        project_id: new ObjectId(this.project_id),
+      })
     })
   })
 })

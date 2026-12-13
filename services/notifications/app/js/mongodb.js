@@ -1,7 +1,7 @@
 import Metrics from '@overleaf/metrics'
 import MongoUtils from '@overleaf/mongo-utils'
 import Settings from '@overleaf/settings'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 export const mongoClient = new mongodb.MongoClient(
   Settings.mongo.url,

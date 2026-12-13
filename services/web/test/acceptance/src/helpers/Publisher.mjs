@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { Publisher as PublisherModel } from '../../../../app/src/models/Publisher.mjs'
 import { callbackifyClass } from '@overleaf/promise-utils'
 

@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import Settings from '@overleaf/settings'
 import { callbackify } from 'node:util'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import OError from '@overleaf/o-error'
 import { Project } from '../../models/Project.mjs'
 import ProjectGetter from '../Project/ProjectGetter.mjs'
@@ -580,7 +580,11 @@ async function requestAccess(projectId, userId, privilegeLevel) {
         },
       },
     ],
-    { projection: { editAccessRequests: 1 }, returnDocument: 'before' }
+    {
+      projection: { editAccessRequests: 1 },
+      returnDocument: 'before',
+      updatePipeline: true,
+    }
   ).exec()
   if (!before) {
     return { isNew: false }

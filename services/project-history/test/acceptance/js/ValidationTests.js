@@ -1,5 +1,5 @@
 import { expect } from 'chai'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { fetchNothing } from '@overleaf/fetch-utils'
 import { expectValidationError } from '@overleaf/validation-tools/testUtils.js'
 import * as ProjectHistoryApp from './helpers/ProjectHistoryApp.js'

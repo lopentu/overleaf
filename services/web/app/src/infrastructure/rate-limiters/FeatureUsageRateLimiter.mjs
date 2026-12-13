@@ -85,6 +85,7 @@ export default class FeatureUsageRateLimiter {
         },
       ],
       {
+        updatePipeline: true,
         new: true,
         upsert: true,
       }
@@ -163,6 +164,7 @@ export default class FeatureUsageRateLimiter {
         },
       ],
       {
+        updatePipeline: true,
         new: true,
         upsert: true,
       }

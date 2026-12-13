@@ -43,7 +43,7 @@ const UserRegistrationHandler = {
 
   /**
    * @param {Object} userDetails
-   * @return {Promise<{ _id: import('mongodb-legacy').ObjectId }>}
+   * @return {Promise<{ _id: import('mongodb').ObjectId }>}
    */
   async registerNewUser(userDetails) {
     const requestIsValid =

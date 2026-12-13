@@ -1,6 +1,6 @@
 import { beforeAll, beforeEach, describe, it, vi, expect } from 'vitest'
 import sinon from 'sinon'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { RequestFailedError } from '@overleaf/fetch-utils'
 import { FileTooLargeError } from '../../../../app/src/Features/Errors/Errors.js'
 import {

@@ -1,4 +1,4 @@
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
 
@@ -204,7 +204,7 @@ describe('auxiliary cluster support', function () {
       }
     }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ...mongodb, MongoClient: FakeMongoClient },
     }))
 

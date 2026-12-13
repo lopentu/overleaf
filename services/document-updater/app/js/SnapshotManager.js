@@ -1,8 +1,4 @@
-/* eslint-disable
-    no-return-assign,
-*/
 // TODO: This file was created by bulk-decaffeinate.
-// Fix any style issues and re-enable lint.
 /*
  * decaffeinate suggestions:
  * DS101: Remove unnecessary use of Array.from
@@ -10,29 +6,20 @@
  * DS207: Consider shorter variations of null checks
  * Full docs: https://github.com/decaffeinate/decaffeinate/blob/master/docs/suggestions.md
  */
-const { promisifyAll } = require('@overleaf/promise-utils')
+const { callbackify } = require('node:util')
 const { db, ObjectId } = require('./mongodb')
 
 const SnapshotManager = {
-  recordSnapshot(projectId, docId, version, pathname, lines, ranges, callback) {
-    try {
-      projectId = new ObjectId(projectId)
-      docId = new ObjectId(docId)
-    } catch (error) {
-      return callback(error)
-    }
-    db.docSnapshots.insertOne(
-      {
-        project_id: projectId,
-        doc_id: docId,
-        version,
-        lines,
-        pathname,
-        ranges: SnapshotManager.jsonRangesToMongo(ranges),
-        ts: new Date(),
-      },
-      callback
-    )
+  async recordSnapshot(projectId, docId, version, pathname, lines, ranges) {
+    return db.docSnapshots.insertOne({
+      project_id: new ObjectId(projectId),
+      doc_id: new ObjectId(docId),
+      version,
+      lines,
+      pathname,
+      ranges: SnapshotManager.jsonRangesToMongo(ranges),
+      ts: new Date(),
+    })
   },
   // Suggested indexes:
   //   db.docSnapshots.createIndex({project_id:1, doc_id:1})
@@ -77,7 +64,7 @@ const SnapshotManager = {
   },
 }
 
+const recordSnapshot = SnapshotManager.recordSnapshot
 module.exports = SnapshotManager
-module.exports.promises = promisifyAll(SnapshotManager, {
-  without: ['jsonRangesToMongo', '_safeObjectId'],
-})
+module.exports.recordSnapshot = callbackify(recordSnapshot)
+module.exports.promises = { recordSnapshot }

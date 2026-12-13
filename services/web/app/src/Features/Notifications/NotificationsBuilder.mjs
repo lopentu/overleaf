@@ -3,7 +3,7 @@ import { callbackifyAll } from '@overleaf/promise-utils'
 import { fetchJson } from '@overleaf/fetch-utils'
 import settings from '@overleaf/settings'
 import path from 'node:path'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 
 const { ObjectId } = mongodb
 

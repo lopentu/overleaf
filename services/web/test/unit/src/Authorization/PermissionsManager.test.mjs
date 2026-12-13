@@ -843,7 +843,7 @@ describe('PermissionsManager', function () {
     })
 
     it('should deduplicate users when _id is ObjectId vs string', async function (ctx) {
-      const mongodb = await import('mongodb-legacy')
+      const mongodb = await import('mongodb')
       const ObjectId = mongodb.default.ObjectId
       const userId = new ObjectId()
       const userList = [{ _id: userId }, { _id: userId.toString() }]

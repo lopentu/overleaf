@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import sinon from 'sinon'
-import mongodb, { ReadPreference } from 'mongodb-legacy'
+import mongodb, { ReadPreference } from 'mongodb'
 
 const { ObjectId } = mongodb
 
@@ -30,7 +30,7 @@ describe('InactiveProjectManager', function () {
     ctx.ProjectGetter = { promises: { getProject: sinon.stub() } }
     ctx.Modules = { promises: { hooks: { fire: sinon.stub() } } }
 
-    vi.doMock('mongodb-legacy', () => ({
+    vi.doMock('mongodb', () => ({
       default: { ObjectId },
     }))
 

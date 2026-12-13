@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import FileWriter from '../../infrastructure/FileWriter.mjs'
 import EditorController from '../Editor/EditorController.mjs'
 import ProjectLocator from '../Project/ProjectLocator.mjs'

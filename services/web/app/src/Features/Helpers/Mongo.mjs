@@ -1,5 +1,5 @@
 import OError from '@overleaf/o-error'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import { ObjectId as MongooseObjectId } from 'mongoose'
 
 const { ObjectId } = mongodb

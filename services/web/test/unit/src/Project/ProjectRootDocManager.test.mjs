@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
-import mongodb from 'mongodb-legacy'
+import mongodb from 'mongodb'
 import sinon from 'sinon'
 const modulePath =
   '../../../../app/src/Features/Project/ProjectRootDocManager.mjs'
