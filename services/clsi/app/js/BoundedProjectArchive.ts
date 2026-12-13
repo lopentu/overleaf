@@ -50,7 +50,7 @@ const OUTPUT_LIMITS: Readonly<ArchiveLimits> = Object.freeze({
   maxFileBytes: 16 * MiB,
   maxTotalBytes: 64 * MiB,
 })
-const MAX_PATH_BYTES = 4096
+export const MAX_PROJECT_ARCHIVE_PATH_BYTES = 4096
 const METADATA_WINDOW_BYTES = 64 * 1024
 const WIRE_CHUNK_BYTES = 16 * 1024
 
@@ -82,7 +82,8 @@ function containsControlCharacter(name: string): boolean {
   return false
 }
 function canonicalName(name: string, directory: boolean): string {
-  if (Buffer.byteLength(name) > MAX_PATH_BYTES) throw policy('path too long')
+  if (Buffer.byteLength(name) > MAX_PROJECT_ARCHIVE_PATH_BYTES)
+    throw policy('path too long')
   // TAR directory names conventionally have one trailing slash; files do not.
   const normalized = directory && name.endsWith('/') ? name.slice(0, -1) : name
   if (
@@ -462,7 +463,7 @@ async function extractArchive(
     const maxWireBytes =
       collection?.maxWireBytes ??
       limits.maxTotalBytes +
-        limits.maxEntries * (2 * MAX_PATH_BYTES + 1024) +
+        limits.maxEntries * (2 * MAX_PROJECT_ARCHIVE_PATH_BYTES + 1024) +
         1024
     if (!Number.isSafeInteger(maxWireBytes))
       throw policy('archive wire limit overflow')
