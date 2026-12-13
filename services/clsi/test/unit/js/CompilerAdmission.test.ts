@@ -215,6 +215,56 @@ describe('bounded compiler admission', () => {
     await turn()
     expect(executor.calls).toHaveLength(3)
   })
+  it('queues arrivals during a healthy sweep and dispatches them after readiness returns', async () => {
+    const held = gate()
+    api.listHold = held.promise
+    const sweeping = manager.reconcile()
+    const result = submit('during-sweep')
+    try {
+      expect(manager.status()).toMatchObject({
+        ready: false,
+        active: 0,
+        queued: 1,
+      })
+      expect(executor.calls).toHaveLength(0)
+    } finally {
+      held.release()
+      await sweeping
+    }
+    expect(executor.calls).toHaveLength(1)
+    executor.release(0)
+    expect(await result).toMatchObject({ exitCode: 0 })
+  })
+  it('keeps the healthy sweep queue bounded and rejects its arrivals if the sweep fails', async () => {
+    const held = gate()
+    api.listHold = held.promise
+    const sweeping = assert.rejects(manager.reconcile(), /reconcil|list/i)
+    const queued = Array.from({ length: 8 }, (_, i) => submit(`arrival-${i}`))
+    try {
+      expect(manager.status()).toMatchObject({
+        ready: false,
+        active: 0,
+        queued: 8,
+      })
+      expect(await submit('overflow')).toMatchObject({ code: 'OVERLOADED' })
+      expect(executor.calls).toHaveLength(0)
+    } finally {
+      api.failures.add('list')
+      held.release()
+      try {
+        await sweeping
+      } finally {
+        api.failures.clear()
+      }
+    }
+    expect(await Promise.all(queued)).toEqual(
+      Array.from({ length: 8 }, () =>
+        expect.objectContaining({ code: 'RECONCILIATION_FAILED' })
+      )
+    )
+    expect(executor.calls).toHaveLength(0)
+    expect(manager.status()).toMatchObject({ ready: false, queued: 0 })
+  })
   it('reconciles an ambiguous late create periodically without overlapping sweeps', async () => {
     await manager.close()
     lease = await CompilerLease.acquire(path.join(root, 'manager.sock'))
@@ -323,7 +373,14 @@ describe('bounded compiler admission', () => {
     executor.pending[0]?.fail(new Error('cleanup failed after container list'))
     await turn()
     expect(executor.calls).toHaveLength(2)
-    held.release()
+    const queuedBefore = manager.status().queued
+    const blocked = submit('blocked-during-cleanup')
+    try {
+      expect(manager.status().queued).toBe(queuedBefore)
+      expect(await blocked).toMatchObject({ code: 'NOT_READY' })
+    } finally {
+      held.release()
+    }
     await sweeping
     for (let n = 0; n < 50 && executor.calls.length < 3; n++)
       await new Promise<void>(resolve => setTimeout(resolve, 2))

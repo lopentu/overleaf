@@ -405,6 +405,7 @@ export class CompilerAdmission {
   private reconciliationError: unknown
   private cleanupRevision = 0
   private sweep: Promise<void> | undefined
+  private queueableSweepRevision: number | undefined
   private timer: ReturnType<typeof setInterval> | undefined
   private shutdown: Promise<void> | undefined
   constructor(
@@ -514,7 +515,12 @@ export class CompilerAdmission {
   ): Promise<WorkflowLease> {
     if (this.closing) throw new AdmissionError('CLOSED')
     this.reconciler.assertHeld()
-    if (!this.ready)
+    if (
+      !this.ready &&
+      (this.sweep === undefined ||
+        this.queueableSweepRevision !== this.cleanupRevision ||
+        this.reconciliationError !== undefined)
+    )
       throw new AdmissionError(
         this.reconciliationError === undefined
           ? 'NOT_READY'
@@ -535,6 +541,7 @@ export class CompilerAdmission {
     )
       throw new AdmissionError('PROJECT_BUSY')
     const canStart =
+      this.ready &&
       this.queue.length === 0 &&
       this.active.size < this.activeLimit &&
       !this.conflicts(meta, directories)
@@ -947,6 +954,7 @@ export class CompilerAdmission {
   }
   private failReconciliation(error: unknown): void {
     this.ready = false
+    this.queueableSweepRevision = undefined
     this.reconciliationError = error
     for (const e of this.queue.splice(0)) {
       this.detach(e)
@@ -956,8 +964,10 @@ export class CompilerAdmission {
   reconcile(): Promise<void> {
     if (this.closing) return Promise.reject(new AdmissionError('CLOSED'))
     if (this.sweep) return this.sweep
-    this.ready = false
     const revision = this.cleanupRevision
+    // A sweep that began ready can hold arrivals until its ownership checks finish.
+    this.queueableSweepRevision = this.ready ? revision : undefined
+    this.ready = false
     this.sweep = this.reconciler
       .sweep(this.activeIds, this.pendingCleanup)
       .then(
@@ -987,6 +997,7 @@ export class CompilerAdmission {
       )
       .finally(() => {
         this.sweep = undefined
+        this.queueableSweepRevision = undefined
         if (revision !== this.cleanupRevision && !this.closing)
           void this.reconcile().catch(() => {})
         else this.drain()
