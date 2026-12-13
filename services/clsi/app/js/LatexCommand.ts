@@ -12,6 +12,7 @@ export interface LatexCommandSettings {
 export interface LatexCommandContext {
   directory: string
   executable: string
+  preserveNestedSource?: boolean
 }
 const COMPILER_FLAGS: Readonly<Record<string, string>> = Object.freeze({
   latex: '-pdfdvi',
@@ -36,12 +37,14 @@ export function buildLatexCommand(
   const prefix =
     latexmkCommandPrefix === undefined ? undefined : [...latexmkCommandPrefix]
   const { directory, executable } = context
+  const nestedSource =
+    context.preserveNestedSource === true && path.dirname(mainFile) !== '.'
   const command: string[] = []
   if (strace) command.push('strace', '-o', 'strace', '-ff')
   if (prefix) command.push(...prefix)
   command.push(
     executable,
-    '-cd',
+    nestedSource ? '-cd-' : '-cd',
     '-jobname=output',
     `-auxdir=${directory}`,
     `-outdir=${directory}`,
@@ -57,6 +60,14 @@ export function buildLatexCommand(
       : COMPILER_FLAGS[compiler]
   if (!flag) throw new Error(`unknown compiler: ${compiler}`)
   command.push(flag)
+  if (nestedSource) {
+    // Load the project-root rc file first, then enter the source directory.
+    // Latexmk's -cd would pass a basename that TeX can find in the output directory.
+    command.push(
+      '-e',
+      'chdir(File::Basename::dirname($ARGV[-1])) or die "Cannot enter the compile source directory"'
+    )
+  }
   mainFile = mainFile.replace(/\.(Rtex|md|Rmd|Rnw)$/, '.tex')
   command.push(path.join(directory, mainFile))
   return command
