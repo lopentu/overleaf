@@ -687,7 +687,7 @@ describe('GitHub project sync access', function () {
     })
     expect(editor).to.have.property('checked', false)
     fireEvent.click(editor)
-    fireEvent.click(screen.getByRole('button', { name: t('save_changes') }))
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
     await waitFor(() =>
       expect(fetchMock.callHistory.lastCall('enable')?.options?.body).to.equal(
         JSON.stringify({

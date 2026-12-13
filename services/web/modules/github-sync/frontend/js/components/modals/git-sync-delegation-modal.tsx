@@ -154,7 +154,7 @@ export default function GitSyncDelegationModal({
           disabled={!canSave || isLoading || accessChanged}
           onClick={() => updateDelegation('save')}
         >
-          {t('save_changes')}
+          {t('save_changes', { defaultValue: 'Save Changes' })}
         </OLButton>
       </OLModalFooter>
     </>
