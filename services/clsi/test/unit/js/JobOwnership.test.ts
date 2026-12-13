@@ -5,9 +5,12 @@ import * as fs from 'node:fs/promises'
 import net from 'node:net'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type Docker from 'dockerode'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   CompilerLease,
+  JOB_MANAGER,
+  JOB_MANAGER_LABEL,
   OwnedJobReconciler,
 } from '../../../app/js/JobOwnership.ts'
 import { OwnershipApiFixture } from './OwnershipApiFixture.ts'
@@ -166,5 +169,101 @@ describe('guarded compiler ownership reconciliation', () => {
     } finally {
       await unexpected?.close()
     }
+  })
+})
+
+const listMethods = ['listContainers', 'listVolumes'] as const
+const filters = { label: [`${JOB_MANAGER_LABEL}=${JOB_MANAGER}`] }
+
+function reset() {
+  return Object.assign(new Error('socket hang up'), { code: 'ECONNRESET' })
+}
+
+function fixture() {
+  const assertHeld = vi.fn<() => void>()
+  const docker = {
+    listContainers: vi.fn(async () => []),
+    listVolumes: vi.fn(async () => ({ Volumes: [] })),
+    getContainer: vi.fn(),
+    getVolume: vi.fn(),
+  }
+  const reconciler = new OwnedJobReconciler(
+    docker as unknown as Docker,
+    { assertHeld } as unknown as CompilerLease
+  )
+  return { assertHeld, docker, reconciler }
+}
+
+describe('compiler ownership list transport failures', () => {
+  it.each(listMethods)(
+    'retries %s once after a transport reset',
+    async method => {
+      const { docker, reconciler } = fixture()
+      const list = docker[method]
+      list.mockRejectedValueOnce(reset())
+
+      await reconciler.sweep(new Set())
+
+      expect(list).toHaveBeenCalledTimes(2)
+      const options =
+        method === 'listContainers' ? { all: true, filters } : { filters }
+      expect(list).toHaveBeenNthCalledWith(1, options)
+      expect(list).toHaveBeenNthCalledWith(2, options)
+    }
+  )
+
+  it.each(listMethods)('surfaces the second reset from %s', async method => {
+    const { docker, reconciler } = fixture()
+    const error = reset()
+    const list = docker[method]
+    list.mockRejectedValueOnce(reset()).mockRejectedValueOnce(error)
+
+    await assert.rejects(
+      reconciler.sweep(new Set()),
+      failure => failure === error
+    )
+
+    expect(list).toHaveBeenCalledTimes(2)
+    expect(docker.getContainer).not.toHaveBeenCalled()
+    expect(docker.getVolume).not.toHaveBeenCalled()
+    await reconciler.sweep(new Set())
+    expect(list).toHaveBeenCalledTimes(3)
+  })
+
+  it('rechecks exclusive ownership before retrying', async () => {
+    const { assertHeld, docker, reconciler } = fixture()
+    const leaseLost = new Error('Compiler exclusive lease is not held')
+    assertHeld
+      .mockImplementationOnce(() => {})
+      .mockImplementationOnce(() => {
+        throw leaseLost
+      })
+    docker.listContainers.mockRejectedValueOnce(reset())
+
+    await assert.rejects(
+      reconciler.sweep(new Set()),
+      failure => failure === leaseLost
+    )
+
+    expect(docker.listContainers).toHaveBeenCalledTimes(1)
+    expect(docker.listVolumes).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    Object.assign(new Error('Docker HTTP error'), { statusCode: 500 }),
+    Object.assign(reset(), { statusCode: 500 }),
+    Object.assign(new Error('broken pipe'), { code: 'EPIPE' }),
+    Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' }),
+  ])('does not retry a different failure: %s', async error => {
+    const { docker, reconciler } = fixture()
+    docker.listContainers.mockRejectedValueOnce(error)
+
+    await assert.rejects(
+      reconciler.sweep(new Set()),
+      failure => failure === error
+    )
+
+    expect(docker.listContainers).toHaveBeenCalledTimes(1)
+    expect(docker.listVolumes).not.toHaveBeenCalled()
   })
 })

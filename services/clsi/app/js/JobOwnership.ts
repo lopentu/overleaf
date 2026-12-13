@@ -119,6 +119,21 @@ export class OwnedJobReconciler {
     })
     return this.pending
   }
+  private async listWithResetRetry<T>(list: () => Promise<T>): Promise<T> {
+    try {
+      return await list()
+    } catch (error) {
+      if (
+        !(error instanceof Error) ||
+        !('code' in error) ||
+        error.code !== 'ECONNRESET' ||
+        'statusCode' in error
+      )
+        throw error
+      this.assertHeld()
+      return list()
+    }
+  }
   private async removeContainer(
     container: Docker.Container,
     identity: string,
@@ -150,7 +165,9 @@ export class OwnedJobReconciler {
     this.assertHeld()
     const failures: unknown[] = []
     const filters = { label: [`${JOB_MANAGER_LABEL}=${JOB_MANAGER}`] }
-    const containers = await this.docker.listContainers({ all: true, filters })
+    const containers = await this.listWithResetRetry(() =>
+      this.docker.listContainers({ all: true, filters })
+    )
     for (const listed of containers) {
       try {
         const identity = candidate(listed.Labels)
@@ -181,7 +198,9 @@ export class OwnedJobReconciler {
       }
     }
     this.assertHeld()
-    const volumes = await this.docker.listVolumes({ filters })
+    const volumes = await this.listWithResetRetry(() =>
+      this.docker.listVolumes({ filters })
+    )
     for (const listed of volumes.Volumes ?? []) {
       try {
         const identity = candidate(listed.Labels)
