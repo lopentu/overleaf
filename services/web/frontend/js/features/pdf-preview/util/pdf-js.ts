@@ -1,12 +1,12 @@
 import '@/utils/abortsignal-polyfill'
-import * as PDFJS from 'pdfjs-dist'
+import * as PDFJS from 'pdfjs-dist/legacy/build/pdf.mjs'
 import type { DocumentInitParameters } from 'pdfjs-dist/types/src/display/api'
 
 export { PDFJS }
 
 PDFJS.GlobalWorkerOptions.workerPort = new Worker(
   /* webpackChunkName: "pdf-worker" */
-  new URL('pdfjs-dist/build/pdf.worker.mjs', import.meta.url) // NOTE: .mjs extension
+  new URL('pdfjs-dist/legacy/build/pdf.worker.mjs', import.meta.url) // NOTE: .mjs extension
 )
 
 export const imageResourcesPath = '/images/pdfjs-dist/'
@@ -32,7 +32,6 @@ export const loadPdfDocumentFromUrl = (
     disableFontFace,
     disableAutoFetch: true, // only fetch the data needed for the displayed pages
     disableStream,
-    isEvalSupported: false,
     enableXfa: false, // default is false (2021-10-12), but set explicitly to be sure
     ...options,
   })

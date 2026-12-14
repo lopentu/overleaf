@@ -1,5 +1,5 @@
 import { PDFJS } from '@/features/pdf-preview/util/pdf-js'
-import { PDFViewer } from 'pdfjs-dist/web/pdf_viewer.mjs'
+import { PDFViewer } from 'pdfjs-dist/legacy/web/pdf_viewer.mjs'
 import { HighlightData } from './types'
 
 export function buildHighlightElement(

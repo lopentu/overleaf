@@ -3,16 +3,16 @@ import { placeSelectionInsideBlock } from '../selection'
 import { isEqual } from 'lodash'
 import { FigureData } from '../../figure-modal'
 import { debugConsole } from '@/utils/debugging'
-import type { PDFDocumentProxy } from 'pdfjs-dist/types/src/display/api'
+import type { PDFDocumentLoadingTask } from 'pdfjs-dist/types/src/display/api'
 import { previewByPathFacet } from '../../file-preview'
 import { PdfDestroyLock } from '../utils/pdf-destroy-lock'
 
 // Module level to synchronize across all GraphicsWidgets
 const pdfDestroyLock = new PdfDestroyLock()
 
-function schedulePdfDestroy(pdf: PDFDocumentProxy) {
+function schedulePdfDestroy(task: PDFDocumentLoadingTask) {
   pdfDestroyLock.schedule(() =>
-    pdf.destroy().catch(() => {
+    task.destroy().catch(() => {
       debugConsole.warn('Failed to destroy PDFjs instance')
     })
   )
@@ -21,7 +21,7 @@ function schedulePdfDestroy(pdf: PDFDocumentProxy) {
 export class GraphicsWidget extends WidgetType {
   destroyed = false
   height = 300 // for estimatedHeight, updated when the image is loaded
-  pdfInstance: PDFDocumentProxy | null = null
+  pdfLoadingTask: PDFDocumentLoadingTask | null = null
 
   constructor(
     public filePath: string,
@@ -67,9 +67,9 @@ export class GraphicsWidget extends WidgetType {
     ) {
       return true
     }
-    if (this.pdfInstance) {
-      schedulePdfDestroy(this.pdfInstance)
-      this.pdfInstance = null
+    if (this.pdfLoadingTask) {
+      schedulePdfDestroy(this.pdfLoadingTask)
+      this.pdfLoadingTask = null
     }
     this.renderGraphic(element, view)
     view.requestMeasure()
@@ -89,9 +89,9 @@ export class GraphicsWidget extends WidgetType {
 
   destroy() {
     this.destroyed = true
-    if (this.pdfInstance) {
-      schedulePdfDestroy(this.pdfInstance)
-      this.pdfInstance = null
+    if (this.pdfLoadingTask) {
+      schedulePdfDestroy(this.pdfLoadingTask)
+      this.pdfLoadingTask = null
     }
   }
 
@@ -279,19 +279,21 @@ export class GraphicsWidget extends WidgetType {
       return
     }
 
-    const pdf = await loadPdfDocumentFromUrl(url).promise
-    this.pdfInstance = pdf
+    const loadingTask = loadPdfDocumentFromUrl(url)
+    this.pdfLoadingTask = loadingTask
+    const page = await loadingTask.promise
+      .then(pdf => {
+        if (this.pdfLoadingTask === loadingTask) {
+          return pdf.getPage(1)
+        }
+      })
+      .catch(error => {
+        if (this.pdfLoadingTask === loadingTask) {
+          throw error
+        }
+      })
 
-    // bail out if loading the PDF took too long
-    if (this.destroyed) {
-      schedulePdfDestroy(pdf)
-      this.pdfInstance = null
-      return
-    }
-
-    const page = await pdf.getPage(1)
-
-    if (this.destroyed) {
+    if (!page || this.pdfLoadingTask !== loadingTask) {
       return
     }
 
@@ -302,7 +304,7 @@ export class GraphicsWidget extends WidgetType {
     canvas.style.width = width
     canvas.style.maxWidth = width
     page.render({
-      canvasContext: canvas.getContext('2d')!,
+      canvas,
       viewport,
     })
     this.height = viewport.height
