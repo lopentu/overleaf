@@ -11,6 +11,7 @@ WORKDIR /overleaf
 # Add required source files for yarn install
 # -------------------------------------------
 COPY --parents libraries/*/package.json .yarn/patches/ services/*/package.json tools/migrations/ package.json yarn.lock .yarnrc.yml .pnp.register.mjs /overleaf/
+COPY --parents services/web/vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz /overleaf/
 COPY server-ce/genScript.js server-ce/services.js /overleaf/
 
 # Pre-install yarn via corepack so it is available at runtime for all users

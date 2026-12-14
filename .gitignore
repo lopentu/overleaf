@@ -27,3 +27,5 @@ services/web/frontend/js/features/source-editor/lezer-bibtex/bibtex.terms.mjs
 
 # Local hook cache.
 .pre-commit/
+
+/services/web/vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz

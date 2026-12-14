@@ -49,6 +49,8 @@ jobs:
           python3 -m venv .lope-tools
           .lope-tools/bin/pip install pre-commit==4.6.2
           corepack yarn --version
+      - name: Materialize pinned PDF.js archive
+        run: tools/lope/fetch-pdfjs-vendor.sh
       # Includes strict types and offline fixture regressions for image-only
       # dependency projection; its physical inventory needs separate local audit.
       - name: Run the same blocking hooks as local commits

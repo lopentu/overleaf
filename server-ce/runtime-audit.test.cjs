@@ -114,6 +114,25 @@ nodeTest(
       )
   }
 )
+nodeTest(
+  'SBOM scans bundled PDF.js even though Yarn prunes the build dependency',
+  () => {
+    const inv = inventory()
+    const pdfjs = { name: 'pdfjs-dist', version: '7.0.0' }
+    const result = projection.sbom({
+      ...inv,
+      bundled_browser_packages: [pdfjs],
+    })
+    const component = result.components.find(entry => entry.name === pdfjs.name)
+    nodeAssert.ok(component)
+    nodeAssert.equal(component.purl, 'pkg:npm/pdfjs-dist@7.0.0')
+    nodeAssert.equal(
+      component.properties[0].value,
+      'bundled-browser-package-manifest'
+    )
+    nodeAssert.equal(result.components.length, inv.packages.length + 1)
+  }
+)
 function bom() {
   return {
     bomFormat: 'CycloneDX',

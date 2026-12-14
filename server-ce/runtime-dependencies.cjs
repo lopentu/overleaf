@@ -805,7 +805,7 @@ function main() {
 }
 
 /** @typedef {{kind:string,name:string,version:string|null,locator:string|null,original_lock_resolution_records?:Array<string|undefined>}} AuditPackage */
-/** @param {{packages:AuditPackage[],nested_package_json_metadata:Array<{name:string|null,version:string|null}>}} census */
+/** @param {{packages:AuditPackage[],nested_package_json_metadata:Array<{name:string|null,version:string|null}>,bundled_browser_packages?:Array<{name:string,version:string}>}} census */
 function sbom(census) {
   const portals = census.packages
     .filter(p => p.kind === 'portal')
@@ -885,6 +885,8 @@ function sbom(census) {
       add(pkg.name, pkg.version, 'original-registry-version')
     }
   }
+  for (const pkg of census.bundled_browser_packages ?? [])
+    add(pkg.name, pkg.version, 'bundled-browser-package-manifest')
   for (const pkg of census.nested_package_json_metadata)
     if (typeof pkg.name === 'string' && typeof pkg.version === 'string')
       add(pkg.name, pkg.version, 'nested-manifest-nominal-candidate')
