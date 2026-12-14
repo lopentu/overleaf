@@ -6,7 +6,7 @@ Base: CE+ ae07e781ab20dac2378420e5cf7a47f7d8bccbb5. Load Node 24.18.1 from
 ```sh
 nvm install
 nvm use
-tools/lope/fetch-pdfjs-vendor.sh
+python3 -IB tools/lope/verify_pdfjs_vendor.py
 corepack yarn install --immutable
 python3 -m venv .lope-tools
 .lope-tools/bin/pip install pre-commit==4.6.2
@@ -295,8 +295,7 @@ their ordinary behavior when the managed setting is absent. The paired
 server-utils egress policy and delivery acceptance are required before
 enabling the managed route. Never log credentials or message content.
 
-The PDF.js archive is checked against the exact size and SHA-256 in
-`tools/lope/pdfjs-vendor.json` before dependencies are installed. For an
-offline checkout, pass the absolute path to the retained release asset
-to `tools/lope/fetch-pdfjs-vendor.sh`. Restore the archive at the same
-path before building a Docker context.
+The vendored PDF.js archive is included in every checkout. The blocking
+dependency check, Docker build, and runtime audit verify its size and
+SHA-256 against `tools/lope/pdfjs-vendor.json`. See the
+[PDF.js notices and update procedure](../../tools/lope/third-party/pdfjs/NOTICE.md).

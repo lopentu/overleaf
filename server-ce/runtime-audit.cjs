@@ -473,18 +473,7 @@ function main() {
     inventory_network_export: false,
   })
   const root = prepare(workspace, temp)
-  run(
-    [
-      '/usr/bin/python3',
-      '-IB',
-      'tools/lope/materialize_pdfjs_vendor.py',
-      '--checkout',
-      root,
-      '--local-tar',
-      sourceInput(workspace, path.join(workspace, PDFJS_ARCHIVE)),
-    ],
-    root
-  )
+  run(['/usr/bin/python3', '-IB', 'tools/lope/verify_pdfjs_vendor.py'], root)
   save(
     path.join(evidence, 'TRACKED-SOURCE.json'),
     json(path.join(temp, 'overleaf-runtime-audit-source/PROVENANCE.json'))

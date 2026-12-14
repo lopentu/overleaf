@@ -1,11 +1,12 @@
 {
   "format": 1,
   "path": "services/web/vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz",
-  "archive_bytes": 9403408,
-  "archive_sha256": "70ed23e7f048033a72edd3fa7a4942af89a0d71672aba6663973592bbfcdfdf8",
+  "archive_bytes": 9406078,
+  "archive_sha256": "142cb6766ec1f1c14c9fcc55e02641c490c4db51603f2bef77cb533f251b42ab",
   "mozilla_merge": "6e0c4dd108483cdd0c3d5e41a7f2b35054cad1de",
   "mozilla_tree": "30bfb8d8763177adeffadaa8f772a2e06025b4bc",
   "patched_source_sha256": "aa6fbf1774ed0d949403af252ccb13560684645f51732a8c7f628ada6b4352bc",
   "distribution_version": "7.0.0",
-  "immutable_public_producer": "https://github.com/lopentu/overleaf/releases/download/lope-pdfjs-7.0.0-6e0c4dd/pdfjs-dist-lope-actualtext-6e0c4dd.tgz"
+  "pinned_pre_notice_archive_sha256": "70ed23e7f048033a72edd3fa7a4942af89a0d71672aba6663973592bbfcdfdf8",
+  "hellbox_source": "3285724f617d0cccde8342a6b0a3161c3f582fdf"
 }

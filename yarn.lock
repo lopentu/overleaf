@@ -24508,13 +24508,13 @@ __metadata:
 
 "pdfjs-dist@file:vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz::locator=%40overleaf%2Fweb%40workspace%3Aservices%2Fweb":
   version: 7.0.0
-  resolution: "pdfjs-dist@file:vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz#vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz::hash=e90859&locator=%40overleaf%2Fweb%40workspace%3Aservices%2Fweb"
+  resolution: "pdfjs-dist@file:vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz#vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz::hash=86cba3&locator=%40overleaf%2Fweb%40workspace%3Aservices%2Fweb"
   dependencies:
     "@napi-rs/canvas": "npm:^1.1.1"
   dependenciesMeta:
     "@napi-rs/canvas":
       optional: true
-  checksum: 10c0/9c52df87bb96bf87c47e345d561bbd211b3cc175f86428e14e310a97636bd7629e5a5588cfce68aeb98b6122d8edd69769fe41819ea6194268b50c94078af859
+  checksum: 10c0/3c8f8a3d41a3c17091e59a18b125186683460bf1601f43207da082b3fc172b8fd46c32705dd788f431e2c234b7676751059177ef341c61c9d2213d8f7ea0c64c
   languageName: node
   linkType: hard
 
