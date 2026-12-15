@@ -400,7 +400,7 @@
     "onnxruntime-web": "1.26.0",
     "p-reflect": "^3.1.0",
     "path-browserify": "^1.0.1",
-    "pdfjs-dist": "5.1.91",
+    "pdfjs-dist": "file:vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz",
     "pirates": "^4.0.1",
     "postcss": "^8.4.31",
     "postcss-loader": "^7.3.4",

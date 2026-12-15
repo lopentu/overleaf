@@ -1001,11 +1001,23 @@ async function _proxyToClsi(
     [0, 100, 1000, 2000, 5000, 10000, 15000, 20000, 30000, 45000, 60000]
   )
   Metrics.inc('proxy_to_clsi', 1, { path: action, status: 'start' })
+  const pdfOutput = action === 'output-file' && file === 'output.pdf'
+  const range = req.headers?.range
+  const headers = pdfOutput
+    ? {
+        'Accept-Encoding': 'identity',
+        ...(typeof range === 'string' &&
+        /^bytes=(?:[0-9]{1,16}-[0-9]{0,16}|-[0-9]{1,16})$/.test(range)
+          ? { Range: range }
+          : {}),
+      }
+    : undefined
   const ac = new AbortController()
   let timeout = setTimeout(() => ac.abort(), 10_000)
   try {
     const { stream, response } = await fetchStreamWithResponse(url.href, {
       method: req.method,
+      headers,
       signal: ac.signal,
     })
     if (req.destroyed) {
@@ -1014,7 +1026,7 @@ async function _proxyToClsi(
         path: action,
         status: 'req-aborted',
       })
-      stream.destroy(new Error('user aborted the request'))
+      stream?.destroy(new Error('user aborted the request'))
       return
     }
     Metrics.inc('proxy_to_clsi', 1, {
@@ -1022,7 +1034,11 @@ async function _proxyToClsi(
       status: response.status,
     })
 
-    for (const key of ['Content-Length', 'Content-Type']) {
+    const responseHeaders = ['Content-Length', 'Content-Type']
+    if (pdfOutput) {
+      responseHeaders.push('Accept-Ranges', 'Content-Range')
+    }
+    for (const key of responseHeaders) {
       if (response.headers.has(key)) {
         res.setHeader(key, response.headers.get(key))
       }
@@ -1038,7 +1054,11 @@ async function _proxyToClsi(
     res.setHeader('X-Accel-Buffering', 'no')
 
     res.writeHead(response.status)
-    await pipeline(stream, res)
+    if (pdfOutput && req.method === 'HEAD') {
+      res.end()
+    } else {
+      await pipeline(stream, res)
+    }
     timer.labels.status = 'success'
     timer.done()
   } catch (err) {
@@ -1060,6 +1080,12 @@ async function _proxyToClsi(
     const streamingStarted = Boolean(res.headersSent)
     if (!streamingStarted) {
       if (err instanceof RequestFailedError) {
+        if (pdfOutput && err.response.status === 416) {
+          const contentRange = err.response.headers.get('Content-Range')
+          if (contentRange !== null) {
+            res.setHeader('Content-Range', contentRange)
+          }
+        }
         res.status(err.response.status).end()
       } else {
         res.status(500).end()

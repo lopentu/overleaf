@@ -6,8 +6,8 @@ import {
   EventBus,
   PDFLinkService,
   LinkTarget,
-} from 'pdfjs-dist/web/pdf_viewer.mjs'
-import 'pdfjs-dist/web/pdf_viewer.css'
+} from 'pdfjs-dist/legacy/web/pdf_viewer.mjs'
+import 'pdfjs-dist/legacy/web/pdf_viewer.css'
 import browser from '@/features/source-editor/extensions/browser'
 import { PDFFile } from '@ol-types/compile'
 
@@ -20,7 +20,6 @@ export default class PDFJSWrapper {
   private readonly pdfCachingTransportFactory: any
   private url?: string
 
-  // eslint-disable-next-line no-useless-constructor
   constructor(public container: HTMLDivElement) {
     // create the event bus
     this.eventBus = new EventBus()

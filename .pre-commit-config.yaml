@@ -6,6 +6,7 @@ repos:
       - id: check-merge-conflict
       - id: check-added-large-files
         args: ['--maxkb=1024']
+        exclude: '^services/web/vendor/pdfjs-dist-lope-actualtext-6e0c4dd\.tgz$'
       - id: check-yaml
   - repo: local
     hooks:
@@ -25,7 +26,9 @@ repos:
         always_run: true
       - id: immutable-dependencies
         name: CE+ dependency graph is immutable
-        entry: env npm_config_cache_folder=node_modules/.cache/lope-yarn-v1 corepack yarn install --immutable --mode=skip-build
+        entry: >-
+          bash -eu -c 'python3 -IB tools/lope/verify_pdfjs_vendor.py &&
+          exec env npm_config_cache_folder=node_modules/.cache/lope-yarn-v1 corepack yarn install --immutable --mode=skip-build'
         language: system
         pass_filenames: false
         always_run: true

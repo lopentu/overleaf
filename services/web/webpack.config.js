@@ -487,6 +487,24 @@ module.exports = {
           context: pdfjsDir,
         },
         {
+          from: 'NOTICE.md',
+          to: 'js/pdfjs-dist/NOTICE.md',
+          toType: 'file',
+          context: pdfjsDir,
+        },
+        {
+          from: 'LICENSE',
+          to: 'js/pdfjs-dist/LICENSE',
+          toType: 'file',
+          context: pdfjsDir,
+        },
+        {
+          from: 'rtl-actual-text-order.patch',
+          to: 'js/pdfjs-dist/rtl-actual-text-order.patch',
+          toType: 'file',
+          context: pdfjsDir,
+        },
+        {
           from: 'standard_fonts',
           to: 'fonts/pdfjs-dist',
           context: pdfjsDir,

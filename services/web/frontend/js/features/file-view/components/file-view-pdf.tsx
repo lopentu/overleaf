@@ -60,7 +60,7 @@ const FileViewPdf: FC<{
 
           element.append(canvas)
           page.render({
-            canvasContext: canvas.getContext('2d')!,
+            canvas,
             viewport,
           })
         }

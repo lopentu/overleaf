@@ -14,6 +14,8 @@ const POSITIVE_CONTROL = {
   id: 'GHSA-35jh-r3h4-6jhm',
 }
 const EMPTY_CONFIG = '# No ignores or overrides.\n'
+const PDFJS_ARCHIVE =
+  'services/web/vendor/pdfjs-dist-lope-actualtext-6e0c4dd.tgz'
 const GiB = 1024 ** 3
 /** @typedef {{name:string,version:string,id:string,severity:string}} Finding */
 class AuditRefusal extends Error {}
@@ -342,6 +344,17 @@ function prepare(workspace, temp) {
   }
   return root
 }
+/** @param {string} root */
+function bundledPdfjs(root) {
+  const archive = path.join(root, PDFJS_ARCHIVE)
+  const { name, version } = object(
+    JSON.parse(
+      run(['/bin/tar', '-xOzf', archive, 'package/package.json'], root)
+    )
+  )
+  check(name === 'pdfjs-dist' && version === '7.0.0', 'pinned-pdfjs-identity')
+  return { name, version, archive_sha256: projection.digest(archive) }
+}
 /** @param {string} file */
 function json(file) {
   check(fs.statSync(file).size <= 32 * 1024 ** 2, 'audit-json-bound')
@@ -460,12 +473,17 @@ function main() {
     inventory_network_export: false,
   })
   const root = prepare(workspace, temp)
+  run(['/usr/bin/python3', '-IB', 'tools/lope/verify_pdfjs_vendor.py'], root)
   save(
     path.join(evidence, 'TRACKED-SOURCE.json'),
     json(path.join(temp, 'overleaf-runtime-audit-source/PROVENANCE.json'))
   )
+  const bundledBrowserPackages = [bundledPdfjs(root)]
   projection.focus(root) // Establish the same production baseline as the image build.
-  const receipt = projection.project(root)
+  const receipt = {
+    ...projection.project(root),
+    bundled_browser_packages: bundledBrowserPackages,
+  }
   save(path.join(evidence, 'runtime-inventory.json'), receipt)
   const bom = projection.sbom(receipt)
   const { name, version } = POSITIVE_CONTROL
@@ -508,6 +526,7 @@ module.exports = {
   assertClean,
   assertPositive,
   prepare,
+  bundledPdfjs,
   copy,
   scan,
 }

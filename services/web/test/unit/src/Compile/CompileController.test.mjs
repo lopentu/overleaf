@@ -774,6 +774,34 @@ describe('CompileController', function () {
       ctx.ProjectGetter.promises.getProject = sinon.stub().resolves(ctx.project)
     })
 
+    it('advertises and proxies byte ranges for the compiled PDF', async function (ctx) {
+      ctx.req.method = 'GET'
+      ctx.req.headers = {}
+      ctx.clsiResponse.status = 200
+      ctx.clsiResponse.headers = new Headers({
+        'Accept-Ranges': 'bytes',
+        'Content-Type': 'application/pdf',
+        'Content-Length': '200000',
+      })
+      await ctx.CompileController.downloadPdf(ctx.req, ctx.res, ctx.next)
+      expect(ctx.res.headers['Accept-Ranges']).toBe('bytes')
+      expect(ctx.res.statusCode).toBe(200)
+
+      ctx.req.headers = { range: 'bytes=65536-131071' }
+      ctx.clsiResponse.status = 206
+      ctx.clsiResponse.headers.set('Content-Length', '65536')
+      ctx.clsiResponse.headers.set('Content-Range', 'bytes 65536-131071/200000')
+      await ctx.CompileController.downloadPdf(ctx.req, ctx.res, ctx.next)
+      expect(
+        ctx.fetchUtils.fetchStreamWithResponse.lastCall.args[1].headers
+      ).toEqual({
+        'Accept-Encoding': 'identity',
+        Range: 'bytes=65536-131071',
+      })
+      expect(ctx.res.headers['Content-Range']).toBe('bytes 65536-131071/200000')
+      expect(ctx.res.statusCode).toBe(206)
+    })
+
     describe('logged-in', function () {
       beforeEach(async function (ctx) {
         await ctx.CompileController.downloadPdf(ctx.req, ctx.res, ctx.next)

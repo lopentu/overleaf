@@ -1,0 +1,149 @@
+--- a/src/core/text_extraction.js
++++ b/src/core/text_extraction.js
+@@ -23,7 +23,12 @@
+   roundTextGap,
+   TextLayerFonts,
+ } from "./text_layer_font.js";
+-import { bidi, getLogicalDirection, getVisualPositions } from "./bidi.js";
++import {
++  bidi,
++  getLogicalDirection,
++  getVisualPositions,
++  isRtlCodePoint,
++} from "./bidi.js";
+ import { stringToPDFString } from "./string_utils.js";
+
+ // These scripts can be fitted using the generated font's advances and the
+@@ -898,6 +903,123 @@
+   items.push(item);
+ }
+
++// Modified by LOPE. A writer may emit adjacent ActualText words in increasing drawing order
++// even though each replacement string is already logical RTL. Keep whole
++// anonymous spans intact and reverse only an unambiguous visual sequence.
++function readRtlActualTextSpan(items, index) {
++  const begin = items[index];
++  const entry = items[index + 1];
++  const end = items[index + 2];
++  if (
++    begin?.type !== "beginMarkedContentProps" ||
++    begin.id !== null ||
++    begin.tag !== "Span" ||
++    !entry?.run?.isActualText ||
++    end?.type !== "endMarkedContent"
++  ) {
++    return null;
++  }
++  const { dir, str, transform, width } = entry.item;
++  const [a, b, c, d] = transform;
++  if (
++    dir !== "rtl" ||
++    !(a > 0 && b === 0 && c === 0 && d > 0 && width > 0) ||
++    !/^\p{L}[\p{L}\p{M}]*$/u.test(str) ||
++    ![...str].every(
++      char => /\p{M}/u.test(char) || isRtlCodePoint(char.codePointAt(0))
++    )
++  ) {
++    return null;
++  }
++  return { begin, entry, end };
++}
++
++function sameHorizontalRtlLine(left, right) {
++  const { item, run } = left.entry;
++  const next = right.entry.item;
++  return (
++    !run.hasEOL &&
++    Math.abs(item.transform[5] - next.transform[5]) <= EDGE_TOLERANCE
++  );
++}
++
++function hasForwardRtlWordGap(left, right) {
++  const { item } = left.entry;
++  const next = right.entry.item;
++  const space = right.entry.run.leadingSpace;
++  const gap = next.transform[4] - item.transform[4] - item.width;
++  return (
++    item.fontName === next.fontName &&
++    hasSameAxes(item.transform, next.transform) &&
++    space?.str === " " &&
++    gap > 0 &&
++    gap <= (MAX_INLINE_SPACE / 1000) * item.transform[0] &&
++    Math.abs(gap - space.width) <= EDGE_TOLERANCE
++  );
++}
++
++function orderRtlActualText(items) {
++  let result = null;
++  let depth = 0;
++  for (let index = 0; index < items.length;) {
++    const first = depth === 0 ? readRtlActualTextSpan(items, index) : null;
++    if (first) {
++      const sequence = [first];
++      let nextIndex = index + 3;
++      for (;;) {
++        const next = readRtlActualTextSpan(items, nextIndex);
++        if (!next || !sameHorizontalRtlLine(sequence.at(-1), next)) {
++          break;
++        }
++        sequence.push(next);
++        nextIndex += 3;
++      }
++      if (
++        sequence.length > 1 &&
++        sequence.every(
++          (span, i) => i === 0 || hasForwardRtlWordGap(sequence[i - 1], span)
++        )
++      ) {
++        result ??= items.slice(0, index);
++        const leading = first.entry.run.leadingSpace;
++        if (leading) {
++          result.push(leading);
++        }
++        const last = sequence.length - 1;
++        for (let i = last; i >= 0; i--) {
++          const { begin, entry, end } = sequence[i];
++          const run = {
++            ...entry.run,
++            leadingSpace: null,
++            hasEOL: i === 0 && sequence[last].entry.run.hasEOL,
++          };
++          result.push(begin, { ...entry, run }, end);
++          if (i > 0) {
++            result.push(entry.run.leadingSpace);
++          }
++        }
++      } else if (result) {
++        for (const { begin, entry, end } of sequence) {
++          result.push(begin, entry, end);
++        }
++      }
++      index = nextIndex;
++      continue;
++    }
++    const item = items[index++];
++    if (
++      item.type === "beginMarkedContentProps" ||
++      item.type === "beginMarkedContent"
++    ) {
++      depth++;
++    } else if (item.type === "endMarkedContent") {
++      depth = Math.max(0, depth - 1);
++    }
++    result?.push(item);
++  }
++  return result ?? items;
++}
++
+ function layoutRun(entry, font, items) {
+   const { run, item, text, unmirrored } = entry;
+   const { glyphs, hasLigatures } = run;
+@@ -1359,7 +1481,7 @@
+
+   #layoutItems(items, getMetrics) {
+     const result = [];
+-    for (const entry of items) {
++    for (const entry of orderRtlActualText(items)) {
+       const { run } = entry;
+       if (!run) {
+         result.push(entry);
