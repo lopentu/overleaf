@@ -45,6 +45,10 @@ const profile: TrustedCompilerProfile = {
 const compileView = z.object({
   compile: z.object({
     status: z.string(),
+    timings: z.object({
+      compile: z.number().int().nonnegative(),
+      compileE2E: z.number().int().nonnegative(),
+    }),
     outputFiles: z.array(
       z.object({ path: z.string(), build: z.string(), url: z.string() })
     ),
@@ -114,6 +118,9 @@ test('actual workflow HTTP routes preserve compile URLs/conflicts, wordcount, ne
         assert.equal(compiled.status, 200)
         const result = compileView.parse(await compiled.json())
         assert.equal(result.compile.status, 'success')
+        assert.ok(
+          result.compile.timings.compileE2E >= result.compile.timings.compile
+        )
         assert.deepEqual(
           result.compile.outputFiles
             .filter(file => file.path === 'output.pdf')

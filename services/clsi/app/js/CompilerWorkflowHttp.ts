@@ -198,7 +198,7 @@ export function createCompilerWorkflowRouter(
               compile: {
                 status,
                 stats: {},
-                timings: {},
+                timings: result.timings,
                 buildId: result.buildId,
                 ...(result.baseHistoryVersion === undefined
                   ? {}
