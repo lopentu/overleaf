@@ -35,7 +35,8 @@ export default function GitSyncDelegationModal({
       !member.pendingEditor &&
       !member.pendingReviewer
   )
-  const [selectedIds, setSelectedIds] = useState(settings.editorIds)
+  const [editorSelection, setEditorSelection] = useState<string[] | null>(null)
+  const selectedIds = editorSelection ?? settings.editorIds
   const editorIds =
     eligibleEditors
       ?.filter(member => selectedIds.includes(member._id))
@@ -47,7 +48,7 @@ export default function GitSyncDelegationModal({
   const accessChanged =
     error?.response?.status === 403 || error?.response?.status === 409
   const canSave =
-    editorIds.length > 0 &&
+    (editorIds.length > 0 || editorSelection?.length === 0) &&
     (editorIds.length !== settings.editorIds.length ||
       editorIds.some(id => !settings.editorIds.includes(id)))
 
@@ -96,11 +97,12 @@ export default function GitSyncDelegationModal({
                   checked={selectedIds.includes(member._id)}
                   onChange={event => {
                     const checked = event.target.checked
-                    setSelectedIds(ids =>
-                      checked
+                    setEditorSelection(selection => {
+                      const ids = selection ?? settings.editorIds
+                      return checked
                         ? [...ids, member._id]
                         : ids.filter(id => id !== member._id)
-                    )
+                    })
                   }}
                 />
               )
@@ -152,7 +154,9 @@ export default function GitSyncDelegationModal({
         <OLButton
           variant="primary"
           disabled={!canSave || isLoading || accessChanged}
-          onClick={() => updateDelegation('save')}
+          onClick={() =>
+            updateDelegation(editorIds.length > 0 ? 'save' : 'revoke')
+          }
         >
           {t('save_changes', { defaultValue: 'Save Changes' })}
         </OLButton>
