@@ -1,3 +1,4 @@
+import { performance } from 'node:perf_hooks'
 import type {
   CompilerAdmission,
   WorkflowScope,
@@ -81,6 +82,7 @@ export async function openCompilerWorkflow(
       assertActiveWorkflowScope(scope, manager, true)
       if (scope.metadata.kind !== 'compile')
         throw new Error('Invalid compile workflow')
+      const endToEndStart = performance.now()
       const plan = await parseFullSourcePlan(scope, decodedBytes)
       await materializeFullSource(scope, plan, sourceConfiguration)
       await cache.install(scope, plan)
@@ -94,6 +96,7 @@ export async function openCompilerWorkflow(
             compiler: prepared.options.compiler,
             preparedInput: prepared,
           })
+          const compileStart = performance.now()
           const execution = await scope.runArtifacts({
             ...command,
             inputDirectory: prepared.inputDirectory,
@@ -101,6 +104,7 @@ export async function openCompilerWorkflow(
           })
           return {
             execution,
+            compileMs: Math.round(performance.now() - compileStart),
             buildId: prepared.options.buildId,
             check: prepared.options.check,
             stopOnFirstError: prepared.options.stopOnFirstError,
@@ -114,6 +118,10 @@ export async function openCompilerWorkflow(
       const baseHistoryVersion = materializedHistoryVersion(scope, plan)
       return Object.freeze({
         ...published,
+        timings: {
+          compile: result.compileMs,
+          compileE2E: Math.round(performance.now() - endToEndStart),
+        },
         exitCode: result.execution.exitCode,
         check: result.check,
         stopOnFirstError: result.stopOnFirstError,
