@@ -686,6 +686,9 @@ describe('GitHub project sync access', function () {
       name: 'Invited Editor (editor@example.invalid)',
     })
     expect(editor).to.have.property('checked', false)
+    expect(
+      screen.getByRole('button', { name: 'Save Changes' })
+    ).to.have.property('disabled', true)
     fireEvent.click(editor)
     fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
     await waitFor(() =>
@@ -723,6 +726,53 @@ describe('GitHub project sync access', function () {
         name: 'Invited Editor (editor@example.invalid)',
       })
     ).to.have.property('checked', false)
+  })
+
+  it('revokes the current revision when the owner clears the last editor and saves', async function () {
+    let revision = grantRevision
+    let editorIds = [eligibleEditor._id]
+    const revokedRevision = 'ee112233-4455-4677-8899-aabbccddeeff'
+    const path = `${projectUrl}/delegation`
+    fetchMock.get(`${projectUrl}/state`, () => ({
+      ...projectSyncState,
+      capability: {
+        personal: 'ready',
+        delegated: null,
+        manage: { revision, editorIds },
+      },
+    }))
+    fetchMock.get(`${projectUrl}/merge/overview`, emptyPreview)
+    fetchMock.delete(path, () => {
+      revision = revokedRevision
+      editorIds = []
+      return { revision }
+    })
+
+    renderGitSyncModal([eligibleEditor])
+    const manage = () =>
+      screen.findByRole('button', { name: 'Manage editor access' })
+    const save = () => screen.getByRole('button', { name: 'Save Changes' })
+    const editor = () =>
+      screen.getByRole('checkbox', {
+        name: 'Invited Editor (editor@example.invalid)',
+      })
+
+    fireEvent.click(await manage())
+    expect(editor()).to.have.property('checked', true)
+    expect(save()).to.have.property('disabled', true)
+    fireEvent.click(editor())
+    expect(save()).to.have.property('disabled', false)
+    fireEvent.click(save())
+
+    fireEvent.click(await manage())
+    expect(editor()).to.have.property('checked', false)
+    expect(save()).to.have.property('disabled', true)
+    expect(fetchMock.callHistory.calls(path)).to.have.length(1)
+    const request = fetchMock.callHistory.lastCall(path)
+    expect(request?.options?.method).to.equal('delete')
+    expect(request?.options?.body).to.equal(
+      JSON.stringify({ expectedRevision: grantRevision })
+    )
   })
 
   it('previews pending mixed recovery read-only and requires an owner action to settle', async function () {
