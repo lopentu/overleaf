@@ -728,51 +728,101 @@ describe('GitHub project sync access', function () {
     ).to.have.property('checked', false)
   })
 
-  it('revokes the current revision when the owner clears the last editor and saves', async function () {
-    let revision = grantRevision
-    let editorIds = [eligibleEditor._id]
-    const revokedRevision = 'ee112233-4455-4677-8899-aabbccddeeff'
+  for (const testCase of [
+    {
+      description:
+        'revokes the current revision when the owner clears the last editor and saves',
+      removedEditorIds: [],
+    },
+    {
+      description:
+        'revokes when the owner clears the last eligible editor and an old grant remains',
+      removedEditorIds: ['000000000000000000000003'],
+    },
+  ]) {
+    it(testCase.description, async function () {
+      let revision = grantRevision
+      let editorIds = [eligibleEditor._id, ...testCase.removedEditorIds]
+      const revokedRevision = 'ee112233-4455-4677-8899-aabbccddeeff'
+      const path = `${projectUrl}/delegation`
+      fetchMock.get(`${projectUrl}/state`, () => ({
+        ...projectSyncState,
+        capability: {
+          personal: 'ready',
+          delegated: null,
+          manage: { revision, editorIds },
+        },
+      }))
+      fetchMock.get(`${projectUrl}/merge/overview`, emptyPreview)
+      fetchMock.delete(path, () => {
+        revision = revokedRevision
+        editorIds = []
+        return { revision }
+      })
+
+      renderGitSyncModal([eligibleEditor])
+      const manage = () =>
+        screen.findByRole('button', { name: 'Manage editor access' })
+      const save = () => screen.getByRole('button', { name: 'Save Changes' })
+      const editor = () =>
+        screen.getByRole('checkbox', {
+          name: 'Invited Editor (editor@example.invalid)',
+        })
+
+      fireEvent.click(await manage())
+      expect(editor()).to.have.property('checked', true)
+      expect(save()).to.have.property(
+        'disabled',
+        testCase.removedEditorIds.length === 0
+      )
+      screen.getByRole('button', { name: 'Revoke project access' })
+      fireEvent.click(editor())
+      expect(save()).to.have.property('disabled', false)
+      fireEvent.click(editor())
+      expect(save()).to.have.property(
+        'disabled',
+        testCase.removedEditorIds.length === 0
+      )
+      fireEvent.click(editor())
+      fireEvent.click(save())
+
+      fireEvent.click(await manage())
+      expect(editor()).to.have.property('checked', false)
+      expect(save()).to.have.property('disabled', true)
+      expect(fetchMock.callHistory.calls(path)).to.have.length(1)
+      const request = fetchMock.callHistory.lastCall(path)
+      expect(request?.options?.method).to.equal('delete')
+      expect(request?.options?.body).to.equal(
+        JSON.stringify({ expectedRevision: grantRevision })
+      )
+    })
+  }
+
+  it('keeps Save Changes disabled when the dialog has no eligible editors', async function () {
     const path = `${projectUrl}/delegation`
-    fetchMock.get(`${projectUrl}/state`, () => ({
+    fetchMock.get(`${projectUrl}/state`, {
       ...projectSyncState,
       capability: {
         personal: 'ready',
         delegated: null,
-        manage: { revision, editorIds },
+        manage: { revision: grantRevision, editorIds: [eligibleEditor._id] },
       },
-    }))
-    fetchMock.get(`${projectUrl}/merge/overview`, emptyPreview)
-    fetchMock.delete(path, () => {
-      revision = revokedRevision
-      editorIds = []
-      return { revision }
     })
+    fetchMock.get(`${projectUrl}/merge/overview`, emptyPreview)
 
-    renderGitSyncModal([eligibleEditor])
-    const manage = () =>
-      screen.findByRole('button', { name: 'Manage editor access' })
-    const save = () => screen.getByRole('button', { name: 'Save Changes' })
-    const editor = () =>
-      screen.getByRole('checkbox', {
-        name: 'Invited Editor (editor@example.invalid)',
-      })
-
-    fireEvent.click(await manage())
-    expect(editor()).to.have.property('checked', true)
-    expect(save()).to.have.property('disabled', true)
-    fireEvent.click(editor())
-    expect(save()).to.have.property('disabled', false)
-    fireEvent.click(save())
-
-    fireEvent.click(await manage())
-    expect(editor()).to.have.property('checked', false)
-    expect(save()).to.have.property('disabled', true)
-    expect(fetchMock.callHistory.calls(path)).to.have.length(1)
-    const request = fetchMock.callHistory.lastCall(path)
-    expect(request?.options?.method).to.equal('delete')
-    expect(request?.options?.body).to.equal(
-      JSON.stringify({ expectedRevision: grantRevision })
+    renderGitSyncModal()
+    fireEvent.click(
+      await screen.findByRole('button', { name: 'Manage editor access' })
     )
+
+    expect(screen.queryByRole('checkbox')).to.equal(null)
+    expect(
+      screen.getByRole('button', { name: 'Save Changes' })
+    ).to.have.property('disabled', true)
+    expect(
+      screen.getByRole('button', { name: 'Revoke project access' })
+    ).to.have.property('disabled', false)
+    expect(fetchMock.callHistory.called(path)).to.equal(false)
   })
 
   it('previews pending mixed recovery read-only and requires an owner action to settle', async function () {

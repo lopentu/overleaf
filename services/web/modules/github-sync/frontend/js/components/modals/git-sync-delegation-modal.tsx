@@ -48,7 +48,7 @@ export default function GitSyncDelegationModal({
   const accessChanged =
     error?.response?.status === 403 || error?.response?.status === 409
   const canSave =
-    (editorIds.length > 0 || editorSelection?.length === 0) &&
+    (editorIds.length > 0 || editorSelection !== null) &&
     (editorIds.length !== settings.editorIds.length ||
       editorIds.some(id => !settings.editorIds.includes(id)))
 
