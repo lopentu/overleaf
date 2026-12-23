@@ -35,7 +35,9 @@
   },
   "resolutions": {
     "@xmldom/xmldom": "0.8.15",
+    "axios": "1.21.0",
     "cross-spawn": "7.1.1",
+    "domutils@npm:^4.0.2": "npm:4.1.0",
     "ws": "8.23.0",
     "argparse/underscore": "1.13.8",
     "east/underscore": "1.13.8",
