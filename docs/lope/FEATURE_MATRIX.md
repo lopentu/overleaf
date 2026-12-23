@@ -1,8 +1,16 @@
 # Workflow parity and acceptance matrix
 
-CE+ is the development base. [Operations](OPERATIONS.md) records the serving
-image and links to the current promotion checklist. Production acceptance of
-isolated compilation and full hosted workflow parity remain open.
+CE+ is the development base. The lab uses hardware-KVM sandboxed compilation
+in production. Delegated GitHub sync went live on December 24 after provider
+and restore acceptance. The canonical server-utils release checklist tracks the
+serving workflows, their evidence, and the remaining work.
+[Current release status](https://github.com/lopentu/server-utils/blob/main/docs/OVERLEAF_RELEASE_CHECKLIST.md#current-release-gate-summary).
+
+## November 2026 baseline
+
+This table records the candidate evidence and outstanding checks at that
+baseline. See [the verified workflows](https://github.com/lopentu/server-utils/blob/main/docs/OVERLEAF_RELEASE_CHECKLIST.md#verified-workflows)
+for later acceptance.
 
 | Workflow                                     | Candidate evidence                                                                                         | Still required                                                                                                                            |
 | -------------------------------------------- | ---------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
@@ -32,7 +40,7 @@ absence of TeX visual editing. Use the Code/Visual toggle and representative
 round-trip, persistence, actual MathJax/PDF and cross-user tests before claiming
 parity. Do not create a duplicate editor based on that earlier assumption.
 
-## Reviewed limitations
+## Reviewed limitations at the November baseline
 
 The all-project admin fallback now uses a dedicated `/admin/projects` JSON
 endpoint protected by the existing site-admin middleware. Regression tests cover
@@ -65,7 +73,7 @@ acceptance. At that November 13 checkpoint the running lab application was
 stock CE; the later accepted f5 base deployment is recorded in
 [operations](OPERATIONS.md).
 
-## Private image and promotion checkpoint
+## November private image and promotion checkpoint
 
 The v6 image built and passed unprivileged module loading and synthetic review
 workflows. Its test runtime was removed by exact identity. Requested Compose
