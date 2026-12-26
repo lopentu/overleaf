@@ -1,0 +1,140 @@
+$overlope-roles: paper, surface, ink, subtle, accent, border, muted, scheme;
+$overlope-wordmark: url(../../../public/img/ol-brand/overlope-editorial.png);
+
+body[data-overlope] {
+  @each $role in $overlope-roles {
+    --overlope-#{$role}: var(--overlope-base-#{$role});
+  }
+
+  &[data-initial-theme='system'] {
+    @media (prefers-color-scheme: dark) {
+      @each $role in $overlope-roles {
+        --overlope-#{$role}: var(--overlope-system-dark-#{$role});
+      }
+    }
+  }
+
+  // Keep branded text, actions and focus indicators legible on all surfaces.
+  --overlope-accent-text: color-mix(
+    in srgb,
+    var(--overlope-accent) 46%,
+    var(--overlope-ink)
+  );
+  --bg-primary-themed: var(--overlope-paper);
+  --bg-secondary-themed: var(--overlope-surface);
+  --bg-tertiary-themed: var(--overlope-muted);
+  --content-primary-themed: var(--overlope-ink);
+  --content-secondary-themed: var(--overlope-subtle);
+  --border-primary-themed: var(--overlope-border);
+  --border-divider-themed: var(--overlope-border);
+  --border-active-themed: var(--overlope-accent-text);
+  --link-web-themed: var(--overlope-accent-text);
+  --link-web-hover-themed: var(--overlope-ink);
+  --link-ui-themed: var(--overlope-accent-text);
+  --link-ui-hover-themed: var(--overlope-ink);
+  --ds-nav-active-bg: var(--overlope-muted);
+  --ds-nav-active-color: var(--overlope-accent-text);
+  --ds-nav-content-bg-primary: var(--overlope-paper);
+  --ds-nav-content-bg-secondary: var(--overlope-surface);
+  --ds-nav-color-scheme: var(--overlope-scheme);
+
+  color-scheme: var(--overlope-scheme);
+  background-color: var(--overlope-paper);
+  color: var(--overlope-ink);
+
+  .navbar {
+    --navbar-bg: var(--overlope-paper);
+    --navbar-link-color: var(--overlope-ink);
+    --navbar-link-hover-color: var(--overlope-ink);
+    --navbar-link-hover-bg: var(--overlope-muted);
+  }
+
+  .btn-primary {
+    --btn-primary-color: var(--overlope-paper);
+    --btn-primary-background: var(--overlope-accent-text);
+    --btn-primary-hover-background: var(--overlope-ink);
+    --btn-primary-hover-border: var(--overlope-ink);
+  }
+
+  .ide-redesign-main,
+  .ide-react-main {
+    --editor-toolbar-bg: var(--overlope-paper);
+    --project-name-color: var(--overlope-ink);
+    --toolbar-alt-bg-color: var(--overlope-surface);
+    --toolbar-border-color: var(--overlope-border);
+    --toolbar-btn-color: var(--overlope-ink);
+    --toolbar-btn-hover-bg-color: var(--overlope-muted);
+    --toolbar-btn-hover-color: var(--overlope-ink);
+    --toolbar-header-bg-color: var(--overlope-paper);
+    --toolbar-header-btn-border-color: var(--overlope-border);
+    --toolbar-filetree-bg-color: var(--overlope-surface);
+    --file-tree-bg: var(--overlope-surface);
+    --file-tree-item-color: var(--overlope-ink);
+    --file-tree-item-hover-bg: var(--overlope-muted);
+    --file-tree-item-selected-bg: var(--overlope-muted);
+    --file-tree-item-selected-color: var(--overlope-accent-text);
+    --file-tree-expand-button-color: var(--overlope-subtle);
+    --file-tree-icon-colour: var(--overlope-subtle);
+  }
+
+  .ide-react-editor-sidebar {
+    color: var(--overlope-subtle);
+  }
+
+  .loading-screen {
+    --loading-screen-bg-color: var(--overlope-paper);
+    --loading-screen-color: var(--overlope-subtle);
+
+    .loading-screen-brand-container {
+      min-width: 0;
+    }
+
+    .overlope-wordmark {
+      width: clamp(10rem, 40vw, 18rem);
+    }
+  }
+
+  .ds-nav-page-switcher-logo .overlope-wordmark {
+    margin-block: var(--spacing-06);
+  }
+}
+
+.overlope-wordmark {
+  display: block;
+  align-self: center;
+  width: min(9rem, 40vw);
+  aspect-ratio: 1064 / 195;
+  background-color: var(--overlope-ink, currentcolor);
+  mask: $overlope-wordmark center / contain no-repeat;
+
+  @media (forced-colors: active) {
+    forced-color-adjust: none;
+    background-color: CanvasText;
+  }
+}
+
+.overlope-theme-control {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-02);
+  padding: var(--bs-dropdown-item-padding-y) var(--bs-dropdown-item-padding-x);
+
+  label {
+    margin-bottom: 0;
+  }
+
+  select {
+    min-height: 2.75rem;
+    min-width: 0;
+    appearance: auto;
+    background-color: var(--overlope-surface);
+    background-image: none;
+    border-color: var(--overlope-border);
+    color: var(--overlope-ink);
+
+    &:focus-visible {
+      outline: 2px solid var(--overlope-accent-text);
+      outline-offset: 2px;
+    }
+  }
+}

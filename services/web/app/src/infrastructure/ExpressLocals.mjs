@@ -17,6 +17,11 @@ import AdminAuthorizationHelper from '../Features/Helpers/AdminAuthorizationHelp
 import { addOptionalCleanupHandlerAfterDrainingConnections } from './GracefulShutdown.mjs'
 import { sanitizeSessionUserForFrontEnd } from './FrontEndUser.mjs'
 import { expressify } from '@overleaf/promise-utils'
+import {
+  getInitialOverlopeAppearance,
+  getOverallThemeOptions,
+  isOverlope,
+} from '../../../shared/overall-themes.mjs'
 
 const {
   canRedirectToAdminDomain,
@@ -308,20 +313,9 @@ export default async function (webRouter, privateApiRouter, publicApiRouter) {
   })
 
   webRouter.use(function (req, res, next) {
-    res.locals.overallThemes = [
-      {
-        name: 'Dark',
-        val: '',
-      },
-      {
-        name: 'Light',
-        val: 'light-',
-      },
-      {
-        name: 'System',
-        val: 'system',
-      },
-    ]
+    res.locals.isOverlope = isOverlope(Settings.appName)
+    res.locals.overallThemes = getOverallThemeOptions(res.locals.isOverlope)
+    res.locals.getInitialOverlopeAppearance = getInitialOverlopeAppearance
     next()
   })
 

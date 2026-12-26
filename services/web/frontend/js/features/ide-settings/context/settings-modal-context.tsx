@@ -1,3 +1,4 @@
+import { getThemeScheme } from '@shared/overall-themes.mjs'
 import {
   createContext,
   FC,
@@ -254,7 +255,9 @@ export const SettingsModalProvider: FC<React.PropsWithChildren> = ({
               },
               {
                 key: 'write-and-cite-settings',
-                component: ReferenceSearchSetting ? <ReferenceSearchSetting /> : null,
+                component: ReferenceSearchSetting ? (
+                  <ReferenceSearchSetting />
+                ) : null,
                 hidden: !ReferenceSearchSetting,
               },
             ],
@@ -280,7 +283,7 @@ export const SettingsModalProvider: FC<React.PropsWithChildren> = ({
               {
                 key: 'pdfDarkMode',
                 component: <DarkModePdfSetting />,
-                hidden: overallTheme === 'light-',
+                hidden: getThemeScheme(overallTheme) === 'light',
               },
               {
                 key: 'fontSize',

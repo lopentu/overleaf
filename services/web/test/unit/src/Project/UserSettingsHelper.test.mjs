@@ -1,4 +1,8 @@
 import { beforeEach, describe, expect, it } from 'vitest'
+import {
+  getInitialOverlopeAppearance,
+  getOverallThemeOptions,
+} from '../../../../shared/overall-themes.mjs'
 const modulePath = '../../../../app/src/Features/Project/UserSettingsHelper.mjs'
 
 describe('UserSettingsHelper', function () {
@@ -88,6 +92,59 @@ describe('UserSettingsHelper', function () {
       )
 
       expect(settings.overallTheme).toBe('')
+    })
+  })
+
+  describe('OverLOPE appearance', function () {
+    it('offers all 11 palettes and a system preference', function () {
+      expect(getOverallThemeOptions(true).map(option => option.name)).toEqual([
+        'LOPE Light',
+        'LOPE Dark',
+        'Warm Paper',
+        'High Contrast',
+        'Dracula',
+        'Catppuccin Latte',
+        'Catppuccin Frappé',
+        'Catppuccin Macchiato',
+        'Catppuccin Mocha',
+        'Nord',
+        'Gruvbox Dark',
+        'System',
+      ])
+      expect(getOverallThemeOptions(false).map(option => option.val)).toEqual([
+        '',
+        'light-',
+        'system',
+      ])
+    })
+
+    it.each([
+      [undefined, 'light-', 'light'],
+      ['', '', 'dark'],
+      ['light-', 'light-', 'light'],
+      ['system', 'system', 'system'],
+      ['catppuccin-latte', 'catppuccin-latte', 'light'],
+      ['dracula', 'dracula', 'dark'],
+      ['constructor', 'light-', 'light'],
+    ])(
+      'uses saved preference %s as %s',
+      async function (preference, expected, scheme) {
+        const { default: helper } = await import(modulePath)
+        const { overallTheme } = await helper.buildUserSettings(
+          {},
+          { locals: { isOverlope: true } },
+          { ace: { overallTheme: preference } }
+        )
+        expect(overallTheme).toBe(expected)
+        expect(helper.getInitialTheme(overallTheme)).toBe(scheme)
+        expect(getInitialOverlopeAppearance(overallTheme).scheme).toBe(scheme)
+      }
+    )
+
+    it('provides both system palettes to the server-rendered page', function () {
+      const { style } = getInitialOverlopeAppearance('system')
+      expect(style['--overlope-base-paper']).toBe('#f8f8f7')
+      expect(style['--overlope-system-dark-paper']).toBe('#212121')
     })
   })
 

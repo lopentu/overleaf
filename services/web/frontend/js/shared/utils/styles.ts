@@ -1,4 +1,8 @@
-export type OverallTheme = '' | 'light-' | 'system'
+import type { overlopePalettes } from '@shared/overlope-palettes.mjs'
+
+type OverlopeTheme = Exclude<keyof typeof overlopePalettes, 'light' | 'dark'>
+
+export type OverallTheme = '' | 'light-' | 'system' | OverlopeTheme
 
 export const fontFamilies = {
   sourcecodepro: [
