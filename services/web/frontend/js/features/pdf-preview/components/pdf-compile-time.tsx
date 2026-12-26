@@ -36,16 +36,23 @@ function PdfCompileTime() {
   }
 
   const seconds = (ms / 1000).toFixed(1)
+  const label = t(
+    compiling ? 'compile_elapsed_duration' : 'last_compile_duration',
+    {
+      seconds,
+    }
+  )
 
   return (
     <OLTooltip
       id="pdf-compile-time"
-      description={t('last_compile_duration', { seconds })}
+      description={label}
       overlayProps={{ placement: 'bottom' }}
     >
       <span
         className="toolbar-pdf-compile-time"
-        aria-label={t('last_compile_duration', { seconds })}
+        role="timer"
+        aria-label={label}
       >
         {compiling ? (
           <MaterialIcon type="hourglass_top" />

@@ -341,6 +341,27 @@ describe('GitHub project sync access', function () {
     })
   }
 
+  it('rechecks status after an unconfirmed sync without sending another write', async function () {
+    const user = userEvent.setup()
+    fetchMock.get(`${projectUrl}/state`, {
+      ...projectSyncState,
+      capability: { personal: 'ready', delegated: null, manage: null },
+    })
+    fetchMock.get(`${projectUrl}/merge/overview`, emptyPreview)
+    fetchMock.post(`${projectUrl}/merge`, 503)
+    sinon.stub(console, 'error')
+
+    renderGitSyncModal()
+    await user.click(await screen.findByRole('button', { name: t('sync') }))
+    await user.click(
+      await screen.findByRole('button', { name: 'Check sync status' })
+    )
+    await screen.findByText(t('no_new_commits_in_github'))
+
+    expect(fetchMock.callHistory.calls(`${projectUrl}/state`)).to.have.length(2)
+    expect(fetchMock.callHistory.calls(`${projectUrl}/merge`)).to.have.length(1)
+  })
+
   it('keeps the action unavailable when the delegated preview diverged', async function () {
     fetchMock.get(`${projectUrl}/state`, cleanDelegatedState)
     fetchMock.get(`${projectUrl}/merge/overview${delegatedQuery}`, {

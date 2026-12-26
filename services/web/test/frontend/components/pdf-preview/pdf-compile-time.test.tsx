@@ -30,7 +30,7 @@ describe('<PdfCompileTime />', function () {
   it('renders when compile duration is available', function () {
     renderComponent(1200)
 
-    screen.getByText('1.2 s')
+    screen.getByLabelText('Last compile = 1.2 s')
   })
 
   it('renders a running timer while compiling', function () {
@@ -47,6 +47,6 @@ describe('<PdfCompileTime />', function () {
       </DetachCompileContext.Provider>
     )
 
-    screen.getByText('0.0 s')
+    screen.getByLabelText(/^Compile in progress/)
   })
 })

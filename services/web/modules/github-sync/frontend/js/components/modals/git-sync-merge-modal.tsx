@@ -152,9 +152,9 @@ const GitSyncMergeModal = ({
       </OLModalBody>
 
       <OLModalFooter>
-        {problem && (
+        {error && (
           <OLButton variant="primary" onClick={() => setModalStatus('loading')}>
-            {t('refresh')}
+            {t(problem ? 'refresh' : 'github_sync_check_status')}
           </OLButton>
         )}
         <OLButton variant="secondary" onClick={handleHide}>
