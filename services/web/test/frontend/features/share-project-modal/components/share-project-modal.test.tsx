@@ -124,13 +124,13 @@ describe('<ShareProjectModal/>', function () {
     fetchMock.removeRoutes().clearHistory()
   })
 
-  it('renders the modal', async function () {
+  it('renders the modal with an accessible name', async function () {
     renderWithEditorContext(
       <ShareProjectModal {...modalProps} />,
       createContextProps()
     )
 
-    await screen.findByText('Share Project')
+    await screen.findByRole('dialog', { name: 'Share Project' })
   })
 
   it('calls handleHide when a Close button is pressed', async function () {
