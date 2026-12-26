@@ -1,6 +1,7 @@
 import { useCallback, useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import useAsync from '@/shared/hooks/use-async'
+import getMeta from '@/utils/meta'
 import { FetchError, getJSON } from '@/infrastructure/fetch-json'
 import { OLModalBody, OLModalFooter } from '@/shared/components/ol/ol-modal'
 import OLForm from '@/shared/components/ol/ol-form'
@@ -60,7 +61,7 @@ const GitSyncMergeOverviewModal = ({
   setCommitMessage,
 }: GitSyncMergeOverviewModalProps) => {
   const { t } = useTranslation()
-  const appName = 'Overleaf'
+  const appName = getMeta('ol-ExposedSettings')?.appName ?? 'Overleaf'
 
   const { data, setData, error, isSuccess, isLoading, runAsync } = useAsync<
     UnmergedCommitsResponse | null,
@@ -143,7 +144,7 @@ const GitSyncMergeOverviewModal = ({
                 data-testid="ol-spinner"
                 className="spinner-border spinner-border-sm"
               ></div>
-              {t('loading')}
+              {t('checking_project_github_status')}
             </div>
           </>
         )}
@@ -284,9 +285,9 @@ const GitSyncMergeOverviewModal = ({
           </div>
 
           <div className="d-flex gap-2">
-            {problem && (
+            {error && (
               <OLButton variant="secondary" onClick={loadUnmergedCommits}>
-                {t('refresh')}
+                {t(problem ? 'refresh' : 'github_sync_check_status')}
               </OLButton>
             )}
             <OLButton
