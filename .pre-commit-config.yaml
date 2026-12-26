@@ -250,9 +250,11 @@ repos:
           test/frontend/features/history/components/restore-project-error-modal.test.tsx
           test/frontend/features/history/components/restore-selected-file.test.tsx
           test/frontend/features/ide-react/context/editor-manager-initial-document.test.tsx
+          test/frontend/features/ide-react/components/toolbar/project-save-status.test.tsx
           test/frontend/features/review-panel/review-mode-switcher.test.tsx
           test/frontend/features/ide-settings/settings/font-family-setting.test.tsx
           test/frontend/features/source-editor/commands/insert-citation.test.ts
+          test/frontend/components/pdf-preview/pdf-output-status.test.tsx
           modules/github-sync/test/frontend/modal-state.test.tsx
           modules/reference-picker/test/frontend/*.test.ts
           modules/reference-picker/test/frontend/*.test.tsx

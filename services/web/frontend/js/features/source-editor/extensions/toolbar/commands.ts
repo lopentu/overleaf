@@ -22,6 +22,7 @@ import { snippets } from './snippets'
 import { minimumListDepthForSelection } from '../../utils/tree-operations/ancestors'
 import { isVisual } from '../visual/visual'
 import { sendSearchEvent } from '@/features/event-tracking/search-events'
+import { requestCitationPicker } from '../../utils/citation-picker'
 
 export const toggleBold = toggleRanges('\\textbf')
 export const toggleItalic = toggleRanges('\\textit')
@@ -93,15 +94,14 @@ ${(
   return true
 }
 
-export const insertCite: Command = view => {
+export const insertCite = (
+  view: EditorView,
+  returnFocus?: () => HTMLElement
+) => {
   if (view.state.readOnly) return false
   // Only a mounted reference picker claims the request. Otherwise preserve
   // the ordinary citation snippet.
-  if (
-    !window.dispatchEvent(
-      new CustomEvent('reference:openPicker', { cancelable: true })
-    )
-  ) {
+  if (requestCitationPicker({ returnFocus })) {
     return true
   }
   const { state, dispatch } = view

@@ -1,4 +1,11 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import React, {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import {
   OLModal,
   OLModalBody,
@@ -102,6 +109,7 @@ export default function ReferencePickerModal({
   show,
   onClose,
   onApply,
+  returnFocus,
   initialKeys,
   zoteroEnabled = false,
   zoteroCanWrite = false,
@@ -111,6 +119,7 @@ export default function ReferencePickerModal({
   show: boolean
   onClose: () => void
   onApply: (selectedKeys: string[]) => boolean | void
+  returnFocus?: (applied: boolean) => HTMLElement
   initialKeys: string[]
   zoteroEnabled?: boolean
   zoteroCanWrite?: boolean
@@ -119,6 +128,8 @@ export default function ReferencePickerModal({
 }) {
   const { t } = useTranslation()
   const { searchLocalReferences } = useReferencesContext()
+  const titleId = useId()
+  const applied = useRef(false)
 
   const [query, setQuery] = useState('')
   const [zoteroActive, setZoteroActive] = useState(false)
@@ -255,12 +266,13 @@ export default function ReferencePickerModal({
       setApplyError(true)
       return
     }
+    applied.current = true
     onClose()
   }, [selectedKeys, onApply, onClose])
 
   useEffect(() => {
     if (show) {
-      setTimeout(() => searchRef.current?.focus(), 0)
+      applied.current = false
       setFocusArea('search')
       setFocusedIndex(null)
     }
@@ -386,9 +398,18 @@ export default function ReferencePickerModal({
   const sourceIndex = drag ? (drag.from ?? selectedKeys.length) : null
 
   return (
-    <OLModal show={show} onHide={onClose} size="lg" themed>
+    <OLModal
+      show={show}
+      onHide={onClose}
+      aria-labelledby={titleId}
+      initialFocus={() => searchRef.current ?? undefined}
+      restoreFocus={!returnFocus}
+      setReturnFocus={returnFocus && (() => returnFocus(applied.current))}
+      size="lg"
+      themed
+    >
       <OLModalHeader>
-        <OLModalTitle>{t('references_picker_title')}</OLModalTitle>
+        <OLModalTitle id={titleId}>{t('references_picker_title')}</OLModalTitle>
       </OLModalHeader>
       {zoteroEnabled && onZoteroImport && (
         <div className="px-3 pt-2">

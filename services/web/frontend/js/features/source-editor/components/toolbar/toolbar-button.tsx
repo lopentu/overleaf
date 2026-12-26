@@ -10,7 +10,7 @@ export const ToolbarButton = memo<{
   id: string
   className?: string
   label: string
-  command?: (view: EditorView) => void
+  command?: (view: EditorView, trigger: HTMLButtonElement) => void
   active?: boolean
   disabled?: boolean
   icon: string
@@ -36,11 +36,11 @@ export const ToolbarButton = memo<{
   }, [])
 
   const handleClick = useCallback(
-    (event: React.MouseEvent) => {
+    (event: React.MouseEvent<HTMLButtonElement>) => {
       emitToolbarEvent(view, id)
       if (command) {
         event.preventDefault()
-        command(view)
+        command(view, event.currentTarget)
         view.focus()
       }
     },

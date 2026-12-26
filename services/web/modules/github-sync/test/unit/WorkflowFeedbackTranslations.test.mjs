@@ -37,6 +37,11 @@ describe('OverLOPE workflow feedback translations', function () {
           'The import could not be confirmed. Check your project list before trying again.',
         github_sync_check_status: 'Check sync status',
         compile_elapsed_duration: 'Compile in progress (__seconds__ s elapsed)',
+        download_last_compiled_pdf: 'Download last compiled PDF',
+        recompile_to_include_latest_changes:
+          'Recompile to include your latest changes in the PDF.',
+        showing_last_compiled_pdf:
+          'Showing the last compiled PDF while compilation runs.',
       })
       for (const key of [
         'checking_project_github_status',

@@ -17,6 +17,7 @@ import { syncCreateEntity } from '@/features/file-tree/util/sync-mutation'
 import { findDocEntityById } from '@/features/ide-react/util/find-doc-entity-by-id'
 import getMeta from '@/utils/meta'
 import { signalWithTimeout } from '@/utils/abort-signal'
+import type { CitationPickerInvocation } from '@/features/source-editor/utils/citation-picker'
 import {
   bibliographyPaths,
   hasCitationKey,
@@ -36,6 +37,7 @@ type Picker = {
   document: Text
   docId: string | null
   importedKeys: Set<string>
+  returnFocus?: () => HTMLElement
 }
 
 const MAX_BIB_CHECK = 8 * 1024 * 1024
@@ -90,8 +92,8 @@ export default function ReferencePickerController() {
 
     const open = (event: Event) => {
       if (view.state.readOnly) return
-      const detail = (event as CustomEvent).detail
-      const range = detail?.braceFrom != null ? detail : citationRange(view)
+      const detail = (event as CustomEvent<CitationPickerInvocation>).detail
+      const range = detail?.range ?? citationRange(view)
       const from = range?.braceFrom ?? view.state.selection.main.head
       const to = range?.braceTo ?? from
       const content = view.state.doc.sliceString(from, to)
@@ -105,6 +107,7 @@ export default function ReferencePickerController() {
         document: view.state.doc,
         docId: live.current.currentDocumentId,
         importedKeys: new Set<string>(),
+        returnFocus: detail?.returnFocus,
       }
       event.preventDefault()
       pickerRef.current = next
@@ -164,7 +167,6 @@ export default function ReferencePickerController() {
         },
       })
     }
-    view.focus()
     return true
   }
 
@@ -321,6 +323,9 @@ export default function ReferencePickerController() {
       show
       onClose={close}
       onApply={save}
+      returnFocus={applied =>
+        applied ? view.contentDOM : (picker.returnFocus?.() ?? view.contentDOM)
+      }
       initialKeys={picker.initialKeys}
       zoteroEnabled={zoteroEnabled}
       zoteroCanWrite={canImport}
