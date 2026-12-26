@@ -2,6 +2,9 @@ import { expect } from 'chai'
 import { EditorState } from '@codemirror/state'
 import { EditorView } from '@codemirror/view'
 import { insertCite } from '@/features/source-editor/extensions/toolbar/commands'
+import { LaTeXLanguage } from '@/features/source-editor/languages/latex/latex-language'
+import { extension as referencePicker } from '../../../../../modules/reference-picker/frontend/js/extensions/reference-picker-keybinding'
+import { isMac } from '@/shared/utils/os'
 
 describe('Insert citation toolbar command', function () {
   let view: EditorView
@@ -62,6 +65,41 @@ describe('Insert citation toolbar command', function () {
       expect(insertCite(view)).to.be.false
       expect(opened).to.be.false
       expect(view.state.doc.toString()).to.equal('Text')
+    } finally {
+      window.removeEventListener('reference:openPicker', open)
+    }
+  })
+
+  it('opens the picker from inside a citation with the alternate shortcut', function () {
+    const doc = 'Text \\cite{Smith2026}'
+    view = new EditorView({
+      parent: container,
+      state: EditorState.create({
+        doc,
+        selection: { anchor: doc.indexOf('Smith2026') + 1 },
+        extensions: [LaTeXLanguage, referencePicker()],
+      }),
+    })
+    let opened = false
+    const open = (event: Event) => {
+      opened = true
+      event.preventDefault()
+    }
+    window.addEventListener('reference:openPicker', open)
+    try {
+      view.contentDOM.dispatchEvent(
+        new KeyboardEvent('keydown', {
+          key: ' ',
+          code: 'Space',
+          ctrlKey: !isMac,
+          metaKey: isMac,
+          shiftKey: true,
+          cancelable: true,
+          bubbles: true,
+        })
+      )
+      expect(opened).to.be.true
+      expect(view.state.doc.toString()).to.equal(doc)
     } finally {
       window.removeEventListener('reference:openPicker', open)
     }

@@ -1,5 +1,6 @@
 import { ComponentType, FC, memo } from 'react'
 import { EditorState } from '@codemirror/state'
+import { EditorView } from '@codemirror/view'
 import { useEditorContext } from '../../../../shared/context/editor-context'
 import { ToolbarButton } from './toolbar-button'
 import * as commands from '../../extensions/toolbar/commands'
@@ -17,6 +18,7 @@ import { useProjectContext } from '@/shared/context/project-context'
 import { useEditorPropertiesContext } from '@/features/ide-react/context/editor-properties-context'
 import { usePermissionsContext } from '@/features/ide-react/context/permissions-context'
 import { isCursorOnEmptyLine } from '@/features/source-editor/utils/is-cursor-on-empty-line'
+import { citationPickerShortcutLabel } from '@/features/source-editor/utils/citation-picker'
 import importOverleafModules from '../../../../../macros/import-overleaf-module.macro'
 
 const sourceEditorToolbarButtonGroups = importOverleafModules(
@@ -27,6 +29,32 @@ const sourceEditorToolbarButtonGroups = importOverleafModules(
 }[]
 
 const addCommentFromToolbar = () => commands.addComment('toolbar')
+
+function insertCitationFromToolbar(
+  view: EditorView,
+  trigger: HTMLButtonElement
+) {
+  const openedFromOverflow = Boolean(
+    trigger.closest('#popover-toolbar-overflow')
+  )
+  const overflowToggle =
+    view.dom.querySelector<HTMLButtonElement>('#toolbar-more')
+  commands.insertCite(view, () => {
+    const overflowClosing =
+      openedFromOverflow &&
+      overflowToggle?.getAttribute('aria-expanded') !== 'true'
+    if (
+      !overflowClosing &&
+      trigger.isConnected &&
+      !trigger.closest('.overflow-hidden')
+    ) {
+      return trigger
+    }
+    return overflowToggle?.getClientRects().length
+      ? overflowToggle
+      : view.contentDOM
+  })
+}
 
 export const ToolbarItems: FC<{
   state: EditorState
@@ -157,7 +185,8 @@ export const ToolbarItems: FC<{
                 <ToolbarButton
                   id="toolbar-cite"
                   label={t('toolbar_insert_citation')}
-                  command={commands.insertCite}
+                  command={insertCitationFromToolbar}
+                  shortcut={citationPickerShortcutLabel}
                   icon={t('citation')}
                   textIcon
                   className="ol-cm-toolbar-button-wide"

@@ -21,6 +21,8 @@ import useIsNetworkStalled from '@/features/ide-react/hooks/use-is-network-stall
 import OLIconButton from '@/shared/components/ol/ol-icon-button'
 import OLTooltip from '@/shared/components/ol/ol-tooltip'
 import OfflineIndicator from './offline-indicator'
+import ProjectSaveStatus from './project-save-status'
+import { isOverlope } from '@shared/overall-themes.mjs'
 
 const [publishModalModules] = importOverleafModules('publishModalToolbarButton')
 const SubmitProjectButton = publishModalModules?.import.default
@@ -37,6 +39,15 @@ export const Toolbar = () => {
   const { t } = useTranslation()
 
   const isOfflineDueToNetworkStall = useIsNetworkStalled()
+  const connectionIndicator = isOverlope(
+    getMeta('ol-ExposedSettings')?.appName
+  ) ? (
+    <ProjectSaveStatus />
+  ) : (
+    improvedFlakyConnections && (
+      <OfflineIndicator isOffline={isOfflineDueToNetworkStall} />
+    )
+  )
   const shouldDisplaySubmitButton =
     (permissionsLevel === 'owner' || permissionsLevel === 'readAndWrite') &&
     SubmitProjectButton
@@ -70,9 +81,7 @@ export const Toolbar = () => {
         </div>
         <ToolbarProjectTitle />
         <div className="ide-redesign-toolbar-actions-wrapper">
-          {improvedFlakyConnections && (
-            <OfflineIndicator isOffline={isOfflineDueToNetworkStall} />
-          )}
+          {connectionIndicator}
           <div className="ide-redesign-toolbar-actions">
             {showViewSwitcher && (
               <div className="ide-redesign-toolbar-button-container">
@@ -132,9 +141,7 @@ export const Toolbar = () => {
       </div>
       <ToolbarProjectTitle />
       <div className="ide-redesign-toolbar-actions-wrapper">
-        {improvedFlakyConnections && (
-          <OfflineIndicator isOffline={isOfflineDueToNetworkStall} />
-        )}
+        {connectionIndicator}
         <div className="ide-redesign-toolbar-actions">
           {!isOfflineDueToNetworkStall && <OnlineUsers />}
           <RequestAccessButton />

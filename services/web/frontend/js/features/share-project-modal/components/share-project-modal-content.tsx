@@ -56,8 +56,11 @@ export default function ShareProjectModalContent({
   error,
   projectName,
 }: ShareProjectModalContentProps) {
+  const { t } = useTranslation()
+
   return (
     <OLModal
+      aria-label={t('share_project')}
       show={show}
       onShow={onShow}
       onHide={cancel}

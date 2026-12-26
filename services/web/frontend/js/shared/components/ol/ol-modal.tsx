@@ -22,6 +22,7 @@ type OLModalProps = ModalProps & {
     | 'escapeDeactivates'
     | 'clickOutsideDeactivates'
     | 'returnFocusOnDeactivate'
+    | 'setReturnFocus'
     | 'initialFocus'
   >
 
@@ -34,6 +35,7 @@ export function OLModal({
   show = false,
   onHide,
   returnFocusOnDeactivate = true, // Return focus to trigger element when modal closes
+  setReturnFocus,
   escapeDeactivates = false, // Let React-Bootstrap Modal handle Escape key to avoid double Escape key handling
   clickOutsideDeactivates = true, // Allow focus trap to deactivate on outside click and let React-Bootstrap Modal handle it
   initialFocus,
@@ -59,6 +61,7 @@ export function OLModal({
           escapeDeactivates,
           clickOutsideDeactivates,
           returnFocusOnDeactivate,
+          setReturnFocus,
           initialFocus,
         }}
       >
