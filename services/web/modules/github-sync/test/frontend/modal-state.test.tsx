@@ -13,6 +13,7 @@ import { ErrorBoundary } from 'react-error-boundary'
 import { t } from 'i18next'
 import { useState } from 'react'
 import { ReferencesContext } from '@/features/ide-react/context/references-context'
+import getMeta from '@/utils/meta'
 import type { UserId } from '../../../../types/user'
 import type { ProjectMember } from '@/shared/context/types/project-metadata'
 import GitSyncModal from '../../frontend/js/components/modals/git-sync-modal'
@@ -62,6 +63,7 @@ describe('GitHub sync modal response handling', function () {
   })
 
   it('filters the GitHub import repository list by name or owner and restores it when cleared', async function () {
+    getMeta('ol-ExposedSettings').appName = 'OverLOPE'
     fetchMock.get('/user/github-sync/repos', {
       repos: [
         {
@@ -81,6 +83,9 @@ describe('GitHub sync modal response handling', function () {
       name: /search github repositories/i,
     })
     await screen.findByText('dachenlian/ROCLING-2026')
+    expect(
+      screen.getAllByRole('button', { name: 'Import to OverLOPE' })
+    ).to.have.length(2)
     screen.getByText('lope-lab/paper')
     fireEvent.change(input, { target: { value: '  rocling ' } })
     screen.getByText('dachenlian/ROCLING-2026')
@@ -94,6 +99,64 @@ describe('GitHub sync modal response handling', function () {
     fireEvent.change(input, { target: { value: '' } })
     screen.getByText('dachenlian/ROCLING-2026')
     screen.getByText('lope-lab/paper')
+  })
+
+  it('reloads repositories after the repository list fails', async function () {
+    const path = '/user/github-sync/repos'
+    fetchMock.getOnce(path, 503, { name: 'repository-list-failure' })
+    fetchMock.getOnce(
+      path,
+      {
+        repos: [
+          {
+            name: 'paper',
+            fullName: 'lope-lab/paper',
+            defaultBranchName: 'main',
+          },
+        ],
+      },
+      { name: 'repository-list-recovery' }
+    )
+    sinon.stub(console, 'error')
+    render(<ImportFromGitHubModal onHide={() => {}} />)
+
+    await screen.findByText('Could not load your GitHub repositories.')
+    await userEvent.click(
+      screen.getByRole('button', { name: 'Reload repositories' })
+    )
+    await screen.findByText('lope-lab/paper')
+    expect(fetchMock.callHistory.calls(path)).to.have.length(2)
+    expect(
+      screen.queryByText('Could not load your GitHub repositories.')
+    ).to.equal(null)
+  })
+
+  it('offers the project list after an unconfirmed import without sending another write', async function () {
+    const user = userEvent.setup()
+    const path = '/project/new/github-sync'
+    fetchMock.get('/user/github-sync/repos', {
+      repos: [
+        {
+          name: 'paper',
+          fullName: 'lope-lab/paper',
+          defaultBranchName: 'main',
+        },
+      ],
+    })
+    fetchMock.post(path, 503)
+    sinon.stub(console, 'error')
+    render(<ImportFromGitHubModal onHide={() => {}} />)
+
+    await user.click(await screen.findByRole('button', { name: /^Import to/ }))
+    const projectList = await screen.findByRole('link', {
+      name: 'Check project list',
+    })
+    expect(projectList.getAttribute('href')).to.equal('/project')
+    screen.getByText(
+      'The import could not be confirmed. Check your project list before trying again.'
+    )
+    expect(screen.queryByRole('button', { name: /^Import to/ })).to.equal(null)
+    expect(fetchMock.callHistory.calls(path)).to.have.length(1)
   })
 
   it('shows a translated export error', async function () {

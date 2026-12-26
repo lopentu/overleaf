@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react'
+import React, { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import useAsync from '@/shared/hooks/use-async'
 import { debugConsole } from '@/utils/debugging'
@@ -37,11 +37,13 @@ function ImportFromGitHubModalContent({
   const { isLoading, isSuccess, isError, data, runAsync } =
     useAsync<GitSyncReposResponse>()
 
-  useEffect(() => {
-    runAsync(getJSON('/user/github-sync/repos')).catch(err =>
-      debugConsole.error(err?.data?.message || err?.message || err)
+  const loadRepositories = useCallback(() => {
+    runAsync(getJSON<GitSyncReposResponse>('/user/github-sync/repos')).catch(
+      err => debugConsole.error(err?.data?.message || err?.message || err)
     )
   }, [runAsync])
+
+  useEffect(loadRepositories, [loadRepositories])
 
   const reposExist = data?.repos != null
   const repos = data?.repos ?? []
@@ -59,6 +61,7 @@ function ImportFromGitHubModalContent({
     isError: isErrorImport,
     runAsync: runAsyncImport,
   } = useAsync<{ projectId: string }>()
+  const importStarted = useRef(false)
 
   useEffect(() => {
     if (isImported) {
@@ -66,12 +69,17 @@ function ImportFromGitHubModalContent({
     }
   }, [handleHide, isImported])
 
-  const showLinkToGitHub = !isImporting && isSuccess && !reposExist
-  const showRepos = !isImporting && isSuccess && reposExist
+  const canChooseRepository =
+    isSuccess && !isImporting && !isImported && !isErrorImport
+  const showLinkToGitHub = canChooseRepository && !reposExist
+  const showRepos = canChooseRepository && reposExist
 
   const handleImport = (repo: GitSyncRepo) => {
+    // An interrupted response can leave a project that was already created.
+    if (importStarted.current) return
+    importStarted.current = true
     runAsyncImport(
-      postJSON('/project/new/github-sync', {
+      postJSON<{ projectId: string }>('/project/new/github-sync', {
         body: repo,
       })
     )
@@ -108,7 +116,14 @@ function ImportFromGitHubModalContent({
           <div className="notification-list">
             <Notification
               type="error"
-              content={t('something_went_wrong_server')}
+              ariaLive="polite"
+              content={t('github_import_repositories_unavailable')}
+              isActionBelowContent
+              action={
+                <OLButton variant="secondary" onClick={loadRepositories}>
+                  {t('github_import_reload_repositories')}
+                </OLButton>
+              }
             />
           </div>
         )}
@@ -169,9 +184,7 @@ function ImportFromGitHubModalContent({
                                 variant="primary"
                                 onClick={() => handleImport(repo)}
                               >
-                                {t('import_to_sharelatex', {
-                                  appName: 'Overleaf',
-                                })}
+                                {t('import_to_sharelatex', { appName })}
                               </OLButton>
                             </td>
                           </tr>
@@ -189,7 +202,14 @@ function ImportFromGitHubModalContent({
           <div className="notification-list">
             <Notification
               type="error"
-              content={t('something_went_wrong_server')}
+              ariaLive="polite"
+              content={t('github_import_unconfirmed')}
+              isActionBelowContent
+              action={
+                <OLButton variant="secondary" href="/project">
+                  {t('github_import_check_projects')}
+                </OLButton>
+              }
             />
           </div>
         )}
