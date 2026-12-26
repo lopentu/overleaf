@@ -5,6 +5,8 @@ import { useUserSettingsContext } from '@/shared/context/user-settings-context'
 import getMeta from '@/utils/meta'
 import { OverallThemeMeta } from '@ol-types/project-settings'
 import { useTranslation } from 'react-i18next'
+import { useId } from 'react'
+import { isOverlope } from '@shared/overall-themes.mjs'
 
 const getIcon = (theme: OverallThemeMeta) => {
   switch (theme.val) {
@@ -24,6 +26,39 @@ export default function ThemeToggle() {
   const setOverallTheme = useSetOverallTheme()
   const overallThemes = getMeta('ol-overallThemes')
   const { t } = useTranslation()
+  const themeSelectId = useId()
+
+  if (isOverlope(getMeta('ol-ExposedSettings')?.appName)) {
+    return (
+      <div className="overlope-theme-control">
+        <label htmlFor={themeSelectId}>{t('theme')}</label>
+        <select
+          id={themeSelectId}
+          className="form-select"
+          value={overallTheme}
+          onChange={event => {
+            const theme = overallThemes.find(
+              option => option.val === event.currentTarget.value
+            )
+            if (theme) setOverallTheme(theme.val)
+          }}
+          onKeyDown={event => {
+            // The account menu also handles arrow keys. Leave native select
+            // navigation and typeahead with the focused control.
+            if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+              event.stopPropagation()
+            }
+          }}
+        >
+          {overallThemes.map(theme => (
+            <option key={theme.val} value={theme.val}>
+              {theme.name}
+            </option>
+          ))}
+        </select>
+      </div>
+    )
+  }
 
   return (
     <fieldset className="dropdown-item theme-toggle">

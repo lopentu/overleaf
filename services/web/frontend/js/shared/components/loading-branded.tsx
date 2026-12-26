@@ -1,3 +1,6 @@
+import getMeta from '@/utils/meta'
+import { isOverlope } from '@shared/overall-themes.mjs'
+
 type LoadingBrandedTypes = {
   loadProgress: number // Percentage
   label?: string
@@ -12,10 +15,14 @@ export default function LoadingBranded({
   return (
     <>
       <div className="loading-screen-brand-container">
-        <div
-          className="loading-screen-brand"
-          style={{ height: `${loadProgress}%` }}
-        />
+        {isOverlope(getMeta('ol-ExposedSettings')?.appName) ? (
+          <span className="overlope-wordmark" aria-hidden="true" />
+        ) : (
+          <div
+            className="loading-screen-brand"
+            style={{ height: `${loadProgress}%` }}
+          />
+        )}
       </div>
 
       {!hasError && (

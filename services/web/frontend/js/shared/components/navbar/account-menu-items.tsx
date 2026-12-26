@@ -1,6 +1,7 @@
 import { OLDropdownItem } from '@/shared/components/ol/ol-dropdown-menu'
 import { useTranslation } from 'react-i18next'
 import getMeta from '@/utils/meta'
+import { isOverlope } from '@shared/overall-themes.mjs'
 import type { NavbarSessionUser } from '@/shared/components/types/navbar'
 import DropdownListItem from '@/shared/components/dropdown/dropdown-list-item'
 import NavDropdownDivider from './nav-dropdown-divider'
@@ -24,6 +25,9 @@ export function AccountMenuItems({
   const logOutFormId = 'logOutForm'
   const dsNavStyle = useDsNavStyle()
   const hasOverallThemes = Boolean(getMeta('ol-overallThemes'))
+  const showAppearance =
+    hasOverallThemes &&
+    (showThemeToggle || isOverlope(getMeta('ol-ExposedSettings')?.appName))
 
   return (
     <>
@@ -39,7 +43,7 @@ export function AccountMenuItems({
           {t('subscription')}
         </NavDropdownLinkItem>
       ) : null}
-      {showThemeToggle && hasOverallThemes && (
+      {showAppearance && (
         <DropdownListItem>
           <ThemeToggle />
         </DropdownListItem>

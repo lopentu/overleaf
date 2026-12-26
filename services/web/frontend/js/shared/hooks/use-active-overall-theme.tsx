@@ -3,6 +3,7 @@ import { OverallTheme } from '@/shared/utils/styles'
 import { isIEEEBranded } from '@/utils/is-ieee-branded'
 import { useEffect, useMemo, useState } from 'react'
 import { useSplitTestContext } from '../context/split-test-context'
+import { getThemeScheme } from '@shared/overall-themes.mjs'
 
 export type ActiveOverallTheme = 'dark' | 'light'
 
@@ -13,13 +14,8 @@ function getTheme(
   if (isIEEEBranded()) {
     return 'dark'
   }
-  if (overallTheme === 'light-') {
-    return 'light'
-  }
-  if (overallTheme === 'system') {
-    return prefersDark ? 'dark' : 'light'
-  }
-  return 'dark'
+  const scheme = getThemeScheme(overallTheme)
+  return scheme === 'system' ? (prefersDark ? 'dark' : 'light') : scheme
 }
 
 export const useActiveOverallTheme = (

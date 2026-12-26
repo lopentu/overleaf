@@ -1,5 +1,6 @@
 import type { DefaultNavbarMetadata } from '@/shared/components/types/default-navbar-metadata'
 import getMeta from '@/utils/meta'
+import { isOverlope } from '@shared/overall-themes.mjs'
 
 export default function HeaderLogoOrTitle({
   overleafLogo,
@@ -9,6 +10,14 @@ export default function HeaderLogoOrTitle({
   overleafLogo?: string
 }) {
   const { appName } = getMeta('ol-ExposedSettings')
+  if (isOverlope(appName)) {
+    return (
+      <a href="/" aria-label={appName} className="navbar-brand">
+        <span className="overlope-wordmark" aria-hidden="true" />
+      </a>
+    )
+  }
+
   const logoUrl = customLogo ?? overleafLogo
   return (
     <a href="/" aria-label={appName} className="navbar-brand">

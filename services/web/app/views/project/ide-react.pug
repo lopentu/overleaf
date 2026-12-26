@@ -16,7 +16,10 @@ block content
 	main#ide-root
 		div(class=['loading-screen', `loading-screen-init-${initialLoadingScreenTheme}`])
 			.loading-screen-brand-container
-				.loading-screen-brand(style='height: 20%')
+				if isOverlope
+					span.overlope-wordmark(aria-hidden='true')
+				else
+					.loading-screen-brand(style='height: 20%')
 			h3.loading-screen-label #{translate("loading")}
 				span.loading-screen-ellip .
 				span.loading-screen-ellip .

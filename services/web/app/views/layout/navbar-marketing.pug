@@ -11,12 +11,15 @@ nav.navbar.navbar-default.navbar-main.navbar-expand-lg(
 		.navbar-header
 			- var customLogo = settings.nav.custom_logo_light || settings.nav.custom_logo
 			a.navbar-brand(href='/' aria-label=settings.appName)
-				if customLogo
-					.navbar-logo(style=`background-image:url("${customLogo}")`)
-				if nav.title
-					.navbar-title #{nav.title}
-				if !nav.title && !customLogo
-					.navbar-logo
+				if isOverlope
+					span.overlope-wordmark(aria-hidden='true')
+				else
+					if customLogo
+						.navbar-logo(style=`background-image:url("${customLogo}")`)
+					if nav.title
+						.navbar-title #{nav.title}
+					if !nav.title && !customLogo
+						.navbar-logo
 
 			- var enableUpgradeButton = projectDashboardReact && usersBestSubscription && (usersBestSubscription.type === 'free' || usersBestSubscription.type === 'standalone-ai-add-on')
 			if enableUpgradeButton
