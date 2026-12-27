@@ -4,6 +4,7 @@ import OLTooltip from '@/shared/components/ol/ol-tooltip'
 import OLIconButton, {
   OLIconButtonProps,
 } from '@/shared/components/ol/ol-icon-button'
+import getMeta from '@/utils/meta'
 import useIsMounted from '@/shared/hooks/use-is-mounted'
 import { useUserListContext } from '../../../../context/user-list-context'
 import { User } from '../../../../../../../types/user/api'
@@ -42,6 +43,12 @@ function FlagUserButton({ user, action, children }: FlagUserButtonProps) {
   )
 
   if (user.deleted) return null
+  if (action === 'set_admin' || action === 'unset_admin') {
+    if (!user.allowUpdateIsAdmin || getMeta('ol-user_id') === user.id) {
+      return null
+    }
+    if (action === 'set_admin' && user.suspended) return null
+  }
   if (action === 'suspend' && user.suspended) return null
   if (action === 'resume' && !user.suspended) return null
 

@@ -74,6 +74,26 @@ function ActionsDropdown({ user }: ActionsDropdownProps) {
         </UpdateUserButton>
         {!isSelf && (
           <>
+            <FlagUserButton
+              user={user}
+              action={user.isAdmin ? 'unset_admin' : 'set_admin'}
+            >
+              {(text, handleOpenModal) => (
+                <li role="none">
+                  <OLDropdownItem
+                    as="button"
+                    tabIndex={-1}
+                    onClick={handleOpenModal}
+                    leadingIcon={
+                      user.isAdmin ? 'remove_moderator' : 'add_moderator'
+                    }
+                    unfilled
+                  >
+                    {text}
+                  </OLDropdownItem>
+                </li>
+              )}
+            </FlagUserButton>
             {flagActions.map(({ action, icon, unfilled }) => (
               <FlagUserButton key={action} user={user} action={action}>
                 {(text, handleOpenModal) => (
