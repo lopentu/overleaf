@@ -127,9 +127,7 @@ function ShowUserInfoModal({
               {user.isAdmin && (
                 <InfoRow
                   label={t('role')}
-                  value={
-                    <OLBadge bg="danger">{t('user_category_admin')}</OLBadge>
-                  }
+                  value={<OLBadge bg="primary">{t('site_admin_role')}</OLBadge>}
                 />
               )}
               {passwordLink && (

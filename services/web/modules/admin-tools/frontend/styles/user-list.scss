@@ -299,13 +299,6 @@ ul.user-list-filters {
     }
   }
 
-  .dash-row-admin {
-    font-weight: bold;
-    a {
-      color: var(--content-danger) !important;
-    }
-  }
-
   .dash-cell-name {
     hyphens: auto;
     width: 30%;
@@ -557,8 +550,5 @@ form.user-search {
   .dash-cell-email a,
   .dash-cell-email-date a {
     color: var(--green-40);
-  }
-  .dash-row-admin a {
-    color: var(--content-danger-dark) !important;
   }
 }
