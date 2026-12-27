@@ -33,6 +33,9 @@ below.
 
 ## Grant site administrator access
 
+In **Manage Users**, a **Site admin** badge appears beside each site
+administrator’s name.
+
 In **Manage Users**, find the existing account and choose **Grant site admin**
 using the shield button on desktop or **Actions** on a narrow screen. Check
 the account's email in the confirmation and choose **Grant site admin**.

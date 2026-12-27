@@ -8,8 +8,9 @@ import {
   waitFor,
   within,
 } from '@testing-library/react'
-import ActionsCell from '../../../../../modules/admin-tools/frontend/js/user-list/components/table/cells/actions-cell'
+import UserListTableRow from '../../../../../modules/admin-tools/frontend/js/user-list/components/table/user-list-table-row'
 import ActionsDropdown from '../../../../../modules/admin-tools/frontend/js/user-list/components/dropdown/actions-dropdown'
+import { UsersPageProvider } from '../../../../../modules/admin-tools/frontend/js/users-page-context'
 import {
   UserListProvider,
   useUserListContext,
@@ -46,14 +47,20 @@ function renderActions(user: User, mobile = false) {
     return mobile ? (
       <ActionsDropdown user={currentUser} />
     ) : (
-      <ActionsCell user={currentUser} />
+      <table>
+        <tbody>
+          <UserListTableRow user={currentUser} selected={false} filter="all" />
+        </tbody>
+      </table>
     )
   }
 
   render(
-    <UserListProvider>
-      <UserActions />
-    </UserListProvider>
+    <UsersPageProvider>
+      <UserListProvider>
+        <UserActions />
+      </UserListProvider>
+    </UsersPageProvider>
   )
 }
 
@@ -71,6 +78,7 @@ describe('site administrator role actions', function () {
       })
     )
     renderActions(member)
+    expect(screen.queryByText('Site admin')).to.equal(null)
     const action = screen.getByRole('button', { name: 'Grant site admin' })
 
     fireEvent.click(action)
@@ -93,6 +101,22 @@ describe('site administrator role actions', function () {
     expect(JSON.parse(String(options?.body))).to.deep.equal({ isAdmin: true })
     await waitFor(() => expect(screen.queryByRole('dialog')).to.equal(null))
     expect(screen.getByRole('button', { name: 'Revoke site admin' })).to.exist
+    const nameCell = within(
+      screen.getByRole('cell', { name: 'Lab Member Site admin' })
+    )
+    expect(nameCell.getByText('Site admin')).to.exist
+
+    fetch.resolves(
+      new Response(JSON.stringify({ isAdmin: false }), {
+        headers: { 'Content-Type': 'application/json' },
+      })
+    )
+    fireEvent.click(screen.getByRole('button', { name: 'Revoke site admin' }))
+    dialog = within(await screen.findByRole('dialog'))
+    fireEvent.click(dialog.getByRole('button', { name: 'Revoke site admin' }))
+    await waitFor(() => expect(screen.queryByRole('dialog')).to.equal(null))
+    expect(screen.getByRole('button', { name: 'Grant site admin' })).to.exist
+    expect(screen.queryByText('Site admin')).to.equal(null)
   })
 
   it('shows the matching role action in the mobile actions menu', async function () {
