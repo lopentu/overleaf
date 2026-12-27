@@ -1,10 +1,13 @@
 mixin bookmarkable-tabset-header(id, title, active)
 	li(role='presentation')
 		a.nav-link(
+			id=id + '-tab'
 			href='#' + id
 			class={active}
 			aria-controls=id
+			aria-selected=active ? 'true' : 'false'
 			role='tab'
-			data-toggle='tab'
+			tabindex=active ? 0 : -1
+			data-bs-toggle='tab'
 			data-ol-bookmarkable-tab
 		) #{title}
