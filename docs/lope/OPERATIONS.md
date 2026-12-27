@@ -31,6 +31,15 @@ its new candidate image. Candidate promotion, provider feature activation
 and remaining workflow acceptance continue under the fleet release checklist
 below.
 
+## Grant site administrator access
+
+In **Manage Users**, find the existing account and choose **Grant site admin**
+using the shield button on desktop or **Actions** on a narrow screen. Check
+the account's email in the confirmation and choose **Grant site admin**.
+Use **Revoke site admin** from the same controls for an existing site
+administrator. The action changes the selected account's role. It preserves
+its projects, password and project access.
+
 ## Build and local checks
 
 Follow the [development guide](DEVELOPMENT.md) for the pinned toolchain and

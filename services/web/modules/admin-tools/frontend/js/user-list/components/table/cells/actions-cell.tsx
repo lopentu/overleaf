@@ -16,17 +16,18 @@ export default function ActionsCell({ user }: ActionsCellProps) {
   const isSelf = getMeta('ol-user_id') === user.id
   return (
     <div className="d-flex flex-wrap justify-content-end">
-      <span style={isSelf ? { visibility: 'hidden' } : undefined} >
+      <span style={isSelf ? { visibility: 'hidden' } : undefined}>
         <SendRegEmailButtonTooltip user={user} />
       </span>
       <span>
         <ShowUserInfoButtonTooltip user={user} />
         <UpdateUserButtonTooltip user={user} />
+        <FlagUserButtonTooltip user={user} flag="isAdmin" />
       </span>
-      <span style={isSelf ? { visibility: 'hidden' } : undefined} >
+      <span style={isSelf ? { visibility: 'hidden' } : undefined}>
         <FlagUserButtonTooltip user={user} flag="suspended" />
       </span>
-      <span style={isSelf ? { visibility: 'hidden' } : undefined} >
+      <span style={isSelf ? { visibility: 'hidden' } : undefined}>
         <DeleteUserButtonTooltip user={user} />
         <RestoreUserButtonTooltip user={user} />
         <PurgeUserButtonTooltip user={user} />

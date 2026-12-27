@@ -14,6 +14,7 @@
     "modules/reference-picker/test/frontend/*.test.ts",
     "modules/reference-picker/test/frontend/*.test.tsx",
     "test/frontend/modules/admin-tools/unit/*.test.ts",
+    "test/frontend/modules/admin-tools/unit/*.test.tsx",
     "test/frontend/modules/template-gallery/unit/*.test.tsx",
     "types/**/*.*"
   ]
