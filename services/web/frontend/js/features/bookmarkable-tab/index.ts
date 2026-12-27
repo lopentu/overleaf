@@ -1,29 +1,28 @@
 import { Tab } from 'bootstrap'
 
-function bookmarkableTab(tabEl: HTMLElement) {
-  tabEl.addEventListener('click', () => {
-    window.location.hash = tabEl.getAttribute('href') as string
+const links = Array.from(
+  document.querySelectorAll<HTMLAnchorElement>('[data-ol-bookmarkable-tab]')
+)
+const defaultLink = links.find(link => link.classList.contains('active'))
+
+function showBookmarkedTab() {
+  const hash = window.location.hash
+  const link = hash ? links.find(link => link.hash === hash) : defaultLink
+  if (link) {
+    Tab.getOrCreateInstance(link).show()
+  }
+}
+
+for (const link of links) {
+  Tab.getOrCreateInstance(link)
+  link.addEventListener('shown.bs.tab', () => {
+    const { hash } = window.location
+    if (link.hash !== hash && (hash || link !== defaultLink)) {
+      // Preserve tab history without scrolling the active tab panel into view.
+      window.history.pushState(null, '', link.hash)
+    }
   })
 }
 
-function handleHashChange() {
-  const hash = window.location.hash
-  if (!hash) return
-
-  // Find the bookmarkable tab that links to the hash
-  const tabEl = document.querySelector(
-    `[data-ol-bookmarkable-tab][href="${hash}"]`
-  )
-
-  if (!tabEl) return
-
-  const tab = new Tab(tabEl)
-  tab.show()
-}
-
-document
-  .querySelectorAll('[data-ol-bookmarkable-tab]')
-  .forEach(tabEl => bookmarkableTab(tabEl as HTMLElement))
-
-window.addEventListener('hashchange', handleHashChange)
-handleHashChange()
+window.addEventListener('hashchange', showBookmarkedTab)
+showBookmarkedTab()
