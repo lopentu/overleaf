@@ -45,8 +45,21 @@ body[data-overlope] {
   .navbar {
     --navbar-bg: var(--overlope-paper);
     --navbar-link-color: var(--overlope-ink);
+    --navbar-link-border-color: var(--overlope-border);
     --navbar-link-hover-color: var(--overlope-ink);
     --navbar-link-hover-bg: var(--overlope-muted);
+    --navbar-link-hover-border-color: var(--overlope-border);
+    --navbar-subdued-color: var(--navbar-link-color);
+    --navbar-subdued-hover-color: var(--navbar-link-hover-color);
+    --navbar-subdued-hover-bg: var(--navbar-link-hover-bg);
+    --navbar-toggler-expanded-color: var(--navbar-link-color);
+    --navbar-toggler-expanded-bg: var(--navbar-link-hover-bg);
+    --navbar-hamburger-submenu-bg: var(--overlope-surface);
+    --navbar-hamburger-submenu-item-color: var(--navbar-link-color);
+    --navbar-hamburger-submenu-item-hover-color: var(--navbar-link-hover-color);
+    --navbar-hamburger-submenu-item-hover-bg: var(--navbar-link-hover-bg);
+
+    background-image: none;
   }
 
   .btn-primary {
