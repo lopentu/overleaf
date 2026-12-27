@@ -4,10 +4,11 @@ mixin bookmarkable-tabset-header(id, title, active)
 			id=id + '-tab'
 			href='#' + id
 			class={active}
-			aria-controls=id
+			aria-controls=id + '-panel'
 			aria-selected=active ? 'true' : 'false'
 			role='tab'
 			tabindex=active ? 0 : -1
 			data-bs-toggle='tab'
+			data-bs-target='#' + id + '-panel'
 			data-ol-bookmarkable-tab
 		) #{title}
